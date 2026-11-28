@@ -69,17 +69,25 @@
     "express-rate-limit": "^8.0.1",
     "fuzzball": "^2.2.0",
     "helmet": "^8.0.0",
-    "i18next": "^25.4.2",
+    "i18next": "^26.7.2",
     "i18next-http-middleware": "3.9.7",
     "joi": "^18.0.1",
     "joi-to-swagger": "^6.2.0",
     "mysql2": "^3.11.5",
-    "nodemailer": "10.2.1",
+    "nodemailer": "10.6.1",
     "prisma": "7.10.1",
     "swagger-ui-express": "^5.0.1",
     "ts-node": "^10.9.2"
   },
   "engines": {
     "node": "^20.19.0 || ^22.12.0 || ^24.0.0"
+  },
+  "overrides": {
+    "@prisma/config": {
+      "effect": "3.22.5"
+    },
+    "nodemon": {
+      "minimatch": "11.0.9"
+    }
   }
 }
