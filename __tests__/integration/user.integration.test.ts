@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { afterAll, afterEach, beforeEach, describe, expect, test } from 'vitest';
 import { prisma } from '../../src/config/prisma.js';
 import { UserErrorCodes } from '../../src/errorHandling/apiError.js';
@@ -120,6 +121,75 @@ describe('User tests', () => {
       expect(balances.find((a) => a.name === 'BBank - Savings').balance).toBeCloseTo(2500.0);
       expect(balances.find((a) => a.name === 'XYZ Capital').balance).toBeCloseTo(0.0);
       expect(balances.find((a) => a.name === 'SAFU Credit').balance).toBeCloseTo(-911.79);
+    });
+
+    test('Backup and restore endpoints preserve transaction tags and accept older backups', async () => {
+      const app = (await import('../../src/app.js')).default;
+      const server = app.listen(0, '127.0.0.1');
+      try {
+        await once(server, 'listening');
+        const address = server.address();
+        if (!address || typeof address === 'string') throw new Error('Missing test server port');
+        const baseUrl = `http://127.0.0.1:${address.port}/user`;
+
+        const restore = async (username: string, backup: string) => {
+          const session = await UserService.attemptLogin(username, '123', false);
+          const response = await fetch(`${baseUrl}/restore`, {
+            method: 'PUT',
+            headers: {
+              authusername: session.username,
+              sessionkey: session.sessionkey,
+              'Content-Type': 'application/json',
+            },
+            body: backup,
+          });
+          expect(response.status, await response.text()).toBe(200);
+        };
+
+        await restore(user.username, JSON.stringify(userBackupMock));
+        const [tag] = await prisma.tags.findMany({ where: { users_user_id: user.user_id } });
+        const trxs = await prisma.transactions.findMany({
+          where: {
+            accounts_transactions_accounts_account_from_idToaccounts: {
+              users_user_id: user.user_id,
+            },
+          },
+          take: 3,
+        });
+        await prisma.transaction_has_tags.createMany({
+          data: trxs.map((trx) => ({
+            transactions_transaction_id: trx.transaction_id,
+            tags_tag_id: tag.tag_id,
+          })),
+        });
+
+        const sourceSession = await UserService.attemptLogin(user.username, '123', false);
+        const download = await fetch(`${baseUrl}/backup`, {
+          headers: { authusername: sourceSession.username, sessionkey: sourceSession.sessionkey },
+        });
+        const backup = await download.text();
+        expect(download.status, backup).toBe(200);
+
+        const other = await UserService.createUser({
+          username: 'other',
+          password: '123',
+          email: 'other@afaneca.com',
+        });
+        await restore(other.username, backup);
+
+        const restoredLinks = await prisma.transaction_has_tags.findMany({
+          where: { tags: { users_user_id: other.user_id } },
+          include: { tags: true, transactions: true },
+        });
+        expect(restoredLinks.map((link) => link.transactions.description).sort()).toEqual(
+          trxs.map((trx) => trx.description).sort()
+        );
+        expect(restoredLinks.every((link) => link.tags.name === tag.name)).toBe(true);
+      } finally {
+        await new Promise<void>((resolve, reject) => {
+          server.close((error) => (error ? reject(error) : resolve()));
+        });
+      }
     });
 
     test('If backup file is from different major version, an error should be thrown', async () => {

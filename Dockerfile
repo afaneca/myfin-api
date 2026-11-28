@@ -1,5 +1,5 @@
 # Build stage
-FROM node:22.23.4-alpine AS builder
+FROM node:22.23.5-alpine AS builder
 
 WORKDIR /app
 
@@ -18,9 +18,9 @@ RUN npm run build && \
     npm prune --production
 
 # Production stage
-FROM node:22.23.4-alpine
+FROM node:22.23.5-alpine
 
-ARG VERSION="5.5.2"
+ARG VERSION="5.5.3"
 
 # Add metadata
 LABEL maintainer="José Valdiviesso <me@zmiguel.me>"

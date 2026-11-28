@@ -200,6 +200,15 @@ const restoreUserSchema = joi.object({
   goals: joi.array().items(joi.object().pattern(joi.string(), joi.any())).required(),
   goal_has_accounts: joi.array().items(joi.object().pattern(joi.string(), joi.any())).required(),
   transactions: joi.array().items(joi.object().pattern(joi.string(), joi.any())).required(),
+  transaction_has_tags: joi
+    .array()
+    .items(
+      joi.object({
+        transactions_transaction_id: joi.number().integer().positive().strict().required(),
+        tags_tag_id: joi.number().integer().positive().strict().required(),
+      })
+    )
+    .optional(),
 });
 
 export enum RestoreUserErrorCodes {
