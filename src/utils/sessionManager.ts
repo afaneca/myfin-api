@@ -6,30 +6,9 @@ import Logger from './Logger.js';
 
 const User = prisma.users;
 
-const updateUserSessionKeyValue = async (
-  username: string,
-  newSessionKey: string,
-  mobile = false
-) => {
-  const sessionKeyAttr = mobile ? 'sessionkey_mobile' : 'sessionkey';
-  if (!mobile) {
-    await User.update({
-      where: { username },
-      data: { [sessionKeyAttr]: newSessionKey },
-    });
-  }
-};
-
-const updateUserTrustlimitValue = async (
-  username: string,
-  newTrustLimit: number,
-  mobile = false
-) => {
-  const trustLimitAttr = mobile ? 'trustlimit_mobile' : 'trustlimit';
-  await User.update({
-    where: { username },
-    data: { [trustLimitAttr]: newTrustLimit },
-  });
+const getNewTrustLimit = (mobile: boolean) => {
+  const renewTimeInSeconds = mobile ? 30 * 24 * 60 * 60 /* 30 days */ : 30 * 60; /* 30 minutes */
+  return DateTimeUtils.getCurrentUnixTimestamp() + renewTimeInSeconds;
 };
 
 /**
@@ -38,10 +17,11 @@ const updateUserTrustlimitValue = async (
  * @param mobile
  */
 const extendUserSession = async (username: string, mobile = false) => {
-  const renewTimeInSeconds = mobile ? 30 * 24 * 60 * 60 /* 30 days */ : 30 * 60; /* 30 minutes */
-  const newTrustLimit = DateTimeUtils.getCurrentUnixTimestamp() + renewTimeInSeconds;
-  await updateUserTrustlimitValue(username, newTrustLimit, mobile);
-  return newTrustLimit;
+  const trustlimit = getNewTrustLimit(mobile);
+  await User.update({
+    where: { username },
+    data: mobile ? { trustlimit_mobile: trustlimit } : { trustlimit },
+  });
 };
 
 const checkIfUserExists = async (username: string, key: string) => {
@@ -61,10 +41,15 @@ const checkIfTrustLimitHasExpired = (trustlimit: number) => {
 };
 
 const generateNewSessionKeyForUser = async (username: string, mobile = false) => {
-  const newKey = generateUuid();
-  await updateUserSessionKeyValue(username, newKey, mobile);
-  const newTrustlimit = await extendUserSession(username, mobile);
-  return { sessionkey: newKey, trustlimit: newTrustlimit };
+  const sessionkey = generateUuid();
+  const trustlimit = getNewTrustLimit(mobile);
+  await User.update({
+    where: { username },
+    data: mobile
+      ? { sessionkey_mobile: sessionkey, trustlimit_mobile: trustlimit }
+      : { sessionkey, trustlimit },
+  });
+  return { sessionkey, trustlimit };
 };
 
 const checkIfSessionKeyIsValid = async (

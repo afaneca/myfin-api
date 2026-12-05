@@ -9,6 +9,14 @@ export function apiErrorHandler(
   res: Response,
   next: NextFunction
 ) {
+  const isLoginRequest = req.method === 'POST' && /^\/auth\/?$/i.test(req.path);
+  if (isLoginRequest) {
+    Logger.addStringifiedLog({
+      event: 'login_failed',
+      sessionType: req.get('mobile') === 'true' ? 'mobile' : 'web',
+    });
+  }
+
   const errorMessage = err.message ? err.message : 'Something went wrong.';
 
   if (err instanceof APIError) {
@@ -18,7 +26,7 @@ export function apiErrorHandler(
     });
     return;
   }
-  Logger.addStringifiedLog(err);
+  if (!isLoginRequest) Logger.addStringifiedLog(err);
   if (err.type === 'entity.too.large') {
     return res.status(413).json({ rationale: CommonApiErrorCode.RequestPayloadTooLarge });
   }

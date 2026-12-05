@@ -5,7 +5,6 @@ import type { Prisma } from '../generated/prisma/client.js';
 import type { Translator } from '../middlewares/i18n.js';
 import * as cryptoUtils from '../utils/CryptoUtils.js';
 import DateTimeUtils from '../utils/DateTimeUtils.js';
-import Logger from '../utils/Logger.js';
 import BackupManager, { type BackupData } from '../utils/backupManager.js';
 import ConvertUtils from '../utils/convertUtils.js';
 import DemoDataManager from '../utils/demoDataManager.js';
@@ -33,9 +32,6 @@ type LoginUserRecord = {
   password: string;
   email: string;
   sessionkey: string | null;
-  sessionkey_mobile: string | null;
-  trustlimit: number | null;
-  trustlimit_mobile: number | null;
   last_update_timestamp: bigint;
   currency: string;
   is_demo: boolean;
@@ -71,9 +67,6 @@ const getLoginUserRecordByUsername = async (
         password,
         email,
         sessionkey,
-        sessionkey_mobile,
-        trustlimit,
-        trustlimit_mobile,
         last_update_timestamp,
         currency,
         is_demo
@@ -154,38 +147,25 @@ const userService = {
   },
   attemptLogin: async (username: string, password: string, mobile: boolean, dbClient = prisma) => {
     const data = await getLoginUserRecordByUsername(username, dbClient);
-    let userAccounts = [];
-    const isValid = cryptoUtils.verifyPassword(password, data.password);
-
-    if (isValid) {
-      const newSessionData = await SessionManager.generateNewSessionKeyForUser(username, mobile);
-      if (mobile) {
-        data.sessionkey_mobile = newSessionData.sessionkey;
-        data.trustlimit_mobile = newSessionData.trustlimit;
-      } else {
-        data.sessionkey = newSessionData.sessionkey;
-        data.trustlimit = newSessionData.trustlimit;
-      }
-
-      userAccounts = await AccountService.getAccountsForUser(data.user_id, undefined, dbClient);
-      Logger.addStringifiedLog(userAccounts);
-    } else {
+    if (!cryptoUtils.verifyPassword(password, data.password)) {
       throw APIError.notAuthorized('Wrong Credentials');
     }
+
+    const userAccounts = await AccountService.getAccountsForUser(data.user_id, undefined, dbClient);
+    const accounts = userAccounts.map((account) => ({
+      ...account,
+      balance: ConvertUtils.convertBigIntegerToFloat(account.current_balance ?? 0n),
+    }));
+    const { sessionkey } = await SessionManager.generateNewSessionKeyForUser(username, mobile);
 
     return {
       user_id: data.user_id,
       username: data.username,
       email: data.email,
-      sessionkey: data.sessionkey,
-      sessionkey_mobile: data.sessionkey_mobile,
+      sessionkey: mobile ? data.sessionkey : sessionkey,
+      sessionkey_mobile: mobile ? sessionkey : null,
       last_update_timestamp: data.last_update_timestamp,
-      accounts: userAccounts.map((account) => {
-        return {
-          ...account,
-          balance: ConvertUtils.convertBigIntegerToFloat(account.current_balance ?? 0),
-        };
-      }),
+      accounts,
       currency: data.currency,
       is_demo: data.is_demo,
     };

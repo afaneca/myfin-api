@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { afterAll, afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { prisma } from '../../src/config/prisma.js';
 import { UserErrorCodes } from '../../src/errorHandling/apiError.js';
 import { i18n } from '../../src/middlewares/i18n.js';
@@ -9,6 +9,7 @@ import UserService from '../../src/services/userService.js';
 import BackupManager from '../../src/utils/backupManager.js';
 import DemoAccountScheduler from '../../src/utils/demoAccountScheduler.js';
 import DemoDataManager from '../../src/utils/demoDataManager.js';
+import Logger from '../../src/utils/Logger.js';
 import userBackupMock from './mock/user-backup.mock.json';
 import userBackupHugeVersionMock from './mock/user-backup_999999_major_version.mock.json';
 import { expectThrowErrorCode, expectThrowErrorRationale } from './utils/testUtils.js';
@@ -39,6 +40,83 @@ describe('User tests', () => {
       expect(result.username).toBe('demo');
       expect(result.is_demo).toBe(false);
     });
+
+    test.each([false, true])(
+      'Mobile login issues a usable token with an existing web session: %s',
+      async (hasWebSession) => {
+        const webSession = hasWebSession
+          ? await UserService.attemptLogin(user.username, '123', false)
+          : null;
+        const app = (await import('../../src/app.js')).default;
+        const server = app.listen(0, '127.0.0.1');
+        const logEvent = vi.spyOn(Logger, 'addStringifiedLog');
+        try {
+          await once(server, 'listening');
+          const address = server.address();
+          if (!address || typeof address === 'string') throw new Error('Missing test server port');
+          const baseUrl = `http://127.0.0.1:${address.port}`;
+          const credentials = JSON.stringify({ username: user.username, password: '123' });
+
+          const login = await fetch(`${baseUrl}/auth`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', mobile: 'true' },
+            body: credentials,
+          });
+          expect(login.status).toBe(200);
+          const session = await login.json();
+          expect(session.sessionkey).toBe(webSession?.sessionkey ?? null);
+          expect(session.sessionkey_mobile).toEqual(expect.any(String));
+
+          const accounts = await fetch(`${baseUrl}/accounts`, {
+            headers: {
+              authusername: user.username,
+              sessionkey: session.sessionkey_mobile,
+              mobile: 'true',
+            },
+          });
+          expect(accounts.status, await accounts.text()).toBe(200);
+
+          if (webSession) {
+            const legacyAccounts = await fetch(`${baseUrl}/accounts`, {
+              headers: {
+                authusername: user.username,
+                sessionkey: session.sessionkey,
+                mobile: 'true',
+              },
+            });
+            expect(legacyAccounts.status, await legacyAccounts.text()).toBe(200);
+          }
+
+          const webLogin = await fetch(`${baseUrl}/auth`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: credentials,
+          });
+          expect(webLogin.status).toBe(200);
+          const newWebSession = await webLogin.json();
+          expect(newWebSession.sessionkey).toEqual(expect.any(String));
+          expect(newWebSession.sessionkey_mobile).toBeNull();
+
+          const invalidLogin = await fetch(`${baseUrl}/auth`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: 'synthetic-password' }),
+          });
+          expect(invalidLogin.ok).toBe(false);
+          await invalidLogin.text();
+          expect(logEvent.mock.calls).toEqual([
+            [{ event: 'login_succeeded', sessionType: 'mobile' }],
+            [{ event: 'login_succeeded', sessionType: 'web' }],
+            [{ event: 'login_failed', sessionType: 'web' }],
+          ]);
+        } finally {
+          logEvent.mockRestore();
+          await new Promise<void>((resolve, reject) => {
+            server.close((error) => (error ? reject(error) : resolve()));
+          });
+        }
+      }
+    );
 
     test('Login should be unsuccessful when given incorrect credentials', async () => {
       await expectThrowErrorCode(() => UserService.attemptLogin('demo', '1234', false), 401);
