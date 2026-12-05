@@ -37,17 +37,10 @@ const attemptLogin = async (req: Request, res: Response, next: NextFunction) => 
   try {
     const mobile = req.get('mobile') === 'true';
     const userData = await attemptLoginSchema.validateAsync(req.body);
-    await UserService.attemptLogin(userData.username, userData.password, mobile)
-      .then((sessionData) => {
-        Logger.addLog('-----------------');
-        Logger.addStringifiedLog(sessionData);
-        res.json(sessionData);
-      })
-      .catch((err) => {
-        throw err;
-      });
+    const sessionData = await UserService.attemptLogin(userData.username, userData.password, mobile);
+    Logger.addStringifiedLog({ event: 'login_succeeded', sessionType: mobile ? 'mobile' : 'web' });
+    res.json(sessionData);
   } catch (err) {
-    Logger.addLog(err);
     next(err || APIError.internalServerError());
   }
 };
