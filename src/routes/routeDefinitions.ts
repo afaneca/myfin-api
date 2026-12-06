@@ -116,6 +116,7 @@ export const routeGroups: RouteGroup[] = [
       { method: 'post', path: '/step0', handlerName: 'addBudgetStep0' },
       { method: 'post', path: '/step1', handlerName: 'createBudget' },
       { method: 'get', path: '/matrix', handlerName: 'getBudgetMatrix' },
+      { method: 'get', path: '/annual/:year/summary', handlerName: 'getBudgetYearSummary' },
       {
         method: 'put',
         path: '/:id/description',

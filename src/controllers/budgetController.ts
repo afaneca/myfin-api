@@ -4,6 +4,7 @@ import { MYFIN } from '../consts.js';
 import APIError from '../errorHandling/apiError.js';
 import BudgetMatrixService from '../services/budgetMatrixService.js';
 import BudgetService from '../services/budgetService.js';
+import BudgetYearSummaryService from '../services/budgetYearSummaryService.js';
 import Logger from '../utils/Logger.js';
 import CommonsController from './commonsController.js';
 
@@ -87,6 +88,22 @@ const getBudgetMatrix = async (req, res, next) => {
       .split(',')
       .map((budgetId) => BigInt(budgetId));
     const data = await BudgetMatrixService.getBudgetMatrix(sessionData.userId, budgetIds);
+    res.json(data);
+  } catch (err) {
+    Logger.addLog(err);
+    next(err || APIError.internalServerError());
+  }
+};
+
+const getBudgetYearSummarySchema = joi.object({
+  year: joi.number().integer().min(1900).max(9999).required(),
+});
+
+const getBudgetYearSummary = async (req, res, next) => {
+  try {
+    const sessionData = await CommonsController.checkAuthSessionValidity(req);
+    const input = await getBudgetYearSummarySchema.validateAsync(req.params);
+    const data = await BudgetYearSummaryService.getYearSummary(sessionData.userId, input.year);
     res.json(data);
   } catch (err) {
     Logger.addLog(err);
@@ -310,6 +327,7 @@ export default {
   getFilteredBudgetsForUserByPage,
   addBudgetStep0,
   createBudget,
+  getBudgetYearSummary,
   getBudgetMatrix,
   getBudget,
   updateBudget,
