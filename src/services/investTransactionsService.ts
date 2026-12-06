@@ -120,13 +120,13 @@ const updateTransaction = async (
   type: invest_transactions_type,
   dbClient = undefined
 ) => {
+  let oldDateTimestamp = dateTimestamp;
   await performDatabaseRequest(async (prismaTx) => {
-    if (
-      !(await InvestAssetService.doesAssetBelongToUser(userId, assetId, prismaTx)) ||
-      !(await getTransactionForUser(userId, trxId, prismaTx))
-    ) {
+    const oldTrx = await getTransactionForUser(userId, trxId, prismaTx);
+    if (!(await InvestAssetService.doesAssetBelongToUser(userId, assetId, prismaTx)) || !oldTrx) {
       throw APIError.notAuthorized();
     }
+    oldDateTimestamp = BigInt(oldTrx.date_timestamp);
 
     await prismaTx.invest_transactions.update({
       where: { transaction_id: trxId },
@@ -144,10 +144,12 @@ const updateTransaction = async (
     });
   }, dbClient);
 
-  // Recalculate snapshot
+  // Recalculate snapshot from the earlier of the old and new dates, so a trx moved
+  // to a later date is removed from the months it no longer belongs to
+  const fromTimestamp = dateTimestamp < oldDateTimestamp ? dateTimestamp : oldDateTimestamp;
   const latestSnapshot = await InvestAssetService.recalculateSnapshotForAssetsIncrementally(
     assetId,
-    Number(dateTimestamp) - 1,
+    Number(fromTimestamp) - 1,
     DateTimeUtils.getCurrentUnixTimestamp() + 1,
     prisma
   );

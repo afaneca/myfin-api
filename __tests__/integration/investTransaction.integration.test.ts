@@ -808,6 +808,45 @@ describe('Invest Transaction tests', () => {
     expect(assetResults.relative_roi_percentage).toBeLessThan(50);
   });
 
+  test('Moving a buy to a later date keeps units and invested value', async () => {
+    await InvestTransactionsService.createTransaction(
+      user.user_id,
+      simpleAsset.asset_id,
+      DateTimeUtils.getUnixTimestampFromDate(new Date(2025, 2, 10)),
+      'buy',
+      1_000,
+      10,
+      0,
+      0,
+      MYFIN.INVEST.TRX_TYPE.BUY as invest_transactions_type
+    );
+    const [trx] = (await InvestTransactionsService.getAllTransactionsForUser(
+      user.user_id
+    )) as Array<{
+      transaction_id: bigint;
+    }>;
+
+    // Only the date changes, two months later
+    await InvestTransactionsService.updateTransaction(
+      user.user_id,
+      trx.transaction_id,
+      simpleAsset.asset_id,
+      DateTimeUtils.getUnixTimestampFromDate(new Date(2025, 4, 10)),
+      'buy',
+      1_000,
+      10,
+      0,
+      0,
+      MYFIN.INVEST.TRX_TYPE.BUY as invest_transactions_type
+    );
+
+    const statResults = await InvestAssetService.getAssetStatsForUser(user.user_id);
+    const assetResults = statResults.top_performing_assets[0] as InvestAssetWithCalculatedAmounts;
+
+    expect(Number(assetResults.units)).toBe(10);
+    expect(assetResults.currently_invested_value).toBe(1_000);
+  });
+
   test('Asset with losses - negative ROI', async () => {
     const YEAR = 2024;
 
