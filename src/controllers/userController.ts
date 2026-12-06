@@ -155,6 +155,21 @@ const changeCurrency = async (req: Request, res: Response, next: NextFunction) =
   }
 };
 
+const setAnnualPlanningSchema = joi.object({
+  enabled: joi.boolean().required(),
+});
+const setAnnualPlanning = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const sessionData = await CommonsController.checkAuthSessionValidity(req);
+    const input = await setAnnualPlanningSchema.validateAsync(req.body);
+    await UserService.setAnnualPlanningEnabled(sessionData.userId, input.enabled);
+    res.json({ annual_planning_enabled: input.enabled });
+  } catch (err) {
+    Logger.addLog(err);
+    next(err || APIError.internalServerError());
+  }
+};
+
 const backupUser = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const sessionData = await CommonsController.checkAuthSessionValidity(req);
@@ -232,6 +247,7 @@ export default {
   sendOtpForRecovery,
   setNewPassword,
   changeCurrency,
+  setAnnualPlanning,
   backupUser,
   restoreUser,
 };

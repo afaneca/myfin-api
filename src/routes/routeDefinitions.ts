@@ -44,6 +44,7 @@ export const routeGroups: RouteGroup[] = [
       { method: 'put', path: '/changePW/', handlerName: 'changeUserPassword' },
       { method: 'post', path: '/demo/', handlerName: 'autoPopulateDemoData' },
       { method: 'put', path: '/changeCurrency', handlerName: 'changeCurrency' },
+      { method: 'put', path: '/annual-planning', handlerName: 'setAnnualPlanning' },
     ],
   },
   {
@@ -117,6 +118,9 @@ export const routeGroups: RouteGroup[] = [
       { method: 'post', path: '/step1', handlerName: 'createBudget' },
       { method: 'get', path: '/matrix', handlerName: 'getBudgetMatrix' },
       { method: 'get', path: '/annual/:year/summary', handlerName: 'getBudgetYearSummary' },
+      { method: 'get', path: '/annual/:year/config', handlerName: 'getAnnualPlanConfig' },
+      { method: 'put', path: '/annual/:year/config', handlerName: 'saveAnnualPlanConfig' },
+      { method: 'get', path: '/annual/:year', handlerName: 'getAnnualPlanOverview' },
       {
         method: 'put',
         path: '/:id/description',

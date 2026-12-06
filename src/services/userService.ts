@@ -35,6 +35,7 @@ type LoginUserRecord = {
   last_update_timestamp: bigint;
   currency: string;
   is_demo: boolean;
+  annual_planning_enabled: boolean;
 };
 
 type PasswordUserRecord = {
@@ -69,7 +70,8 @@ const getLoginUserRecordByUsername = async (
         sessionkey,
         last_update_timestamp,
         currency,
-        is_demo
+        is_demo,
+        annual_planning_enabled
       FROM users
       WHERE username = ${username}
       LIMIT 1
@@ -168,6 +170,7 @@ const userService = {
       accounts,
       currency: data.currency,
       is_demo: data.is_demo,
+      annual_planning_enabled: normalizeDbBoolean(data.annual_planning_enabled),
     };
   },
   getUserIdFromUsername: async (username: string): Promise<bigint> => {
@@ -417,6 +420,13 @@ const userService = {
       });
     }, dbClient);
   },
+  setAnnualPlanningEnabled: async (userId: bigint, enabled: boolean, dbClient = undefined) =>
+    performDatabaseRequest(async (prismaTx) => {
+      await prismaTx.users.update({
+        where: { user_id: userId },
+        data: { annual_planning_enabled: enabled },
+      });
+    }, dbClient),
   backupUser: async (userId: bigint, dbClient = undefined) => {
     return performDatabaseRequest(
       async (prismaTx) => {
@@ -439,6 +449,11 @@ const userService = {
     return performDatabaseRequest(
       async (prismaTx) => {
         const promises = [];
+
+        // Delete annual planning configuration (margins and routes also cascade from categories)
+        await prismaTx.category_surplus_routes.deleteMany({ where: { users_user_id: userId } });
+        await prismaTx.category_annual_plans.deleteMany({ where: { users_user_id: userId } });
+        await prismaTx.annual_plan_years.deleteMany({ where: { users_user_id: userId } });
 
         // Delete all current budgets
         await prismaTx.budgets_has_categories.deleteMany({

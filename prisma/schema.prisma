@@ -108,6 +108,9 @@ model categories {
   budgets_has_categories budgets_has_categories[]
   users                  users                    @relation(fields: [users_user_id], references: [user_id], onDelete: NoAction, onUpdate: NoAction, map: "categories_users_user_id_fk")
   transactions           transactions[]
+  annual_plans           category_annual_plans[]
+  surplus_routes_out     category_surplus_routes[] @relation("surplus_route_source")
+  surplus_routes_in      category_surplus_routes[] @relation("surplus_route_destination")
 
   @@unique([users_user_id, type, name], map: "uq_name_type_user_id")
   @@index([users_user_id], map: "fk_category_users_idx")
@@ -262,6 +265,10 @@ model users {
   tags                       tags[]
   goals                      goals[]
   currency                   String                       @default("EUR")
+  annual_planning_enabled    Boolean                      @default(false)
+  annual_plan_years          annual_plan_years[]
+  category_annual_plans      category_annual_plans[]
+  category_surplus_routes    category_surplus_routes[]
 }
 
 model tags {
@@ -336,3 +343,45 @@ model goal_has_account {
   @@index([accounts_account_id], map: "fk_goal_has_account_accounts1_idx")
 }
 
+/// One row per user and year with annual planning configuration; `version` is used for optimistic locking.
+model annual_plan_years {
+  users_user_id     BigInt
+  year              Int
+  version           Int    @default(0)
+  updated_timestamp BigInt @default(0)
+  users             users  @relation(fields: [users_user_id], references: [user_id], onDelete: Cascade, onUpdate: NoAction, map: "annual_plan_years_users_user_id_fk")
+
+  @@id([users_user_id, year])
+}
+
+/// Yearly margin (in cents) of a category with annual planning. Having a row enables annual planning for that category.
+model category_annual_plans {
+  users_user_id          BigInt
+  categories_category_id BigInt
+  year                   Int
+  margin_amount          BigInt     @default(0)
+  categories             categories @relation(fields: [categories_category_id], references: [category_id], onDelete: Cascade, onUpdate: NoAction, map: "category_annual_plans_category_fk")
+  users                  users      @relation(fields: [users_user_id], references: [user_id], onDelete: Cascade, onUpdate: NoAction, map: "category_annual_plans_users_user_id_fk")
+
+  @@id([users_user_id, categories_category_id, year])
+  @@index([users_user_id, year], map: "category_annual_plans_user_year_idx")
+  @@index([categories_category_id], map: "category_annual_plans_category_idx")
+}
+
+/// Share of a category's monthly surplus sent to another category, or to savings when the destination is null.
+model category_surplus_routes {
+  route_id                BigInt      @id @default(autoincrement())
+  users_user_id           BigInt
+  year                    Int
+  source_category_id      BigInt
+  destination_category_id BigInt?
+  percent                 Int
+  sort_order              Int         @default(0)
+  source                  categories  @relation("surplus_route_source", fields: [source_category_id], references: [category_id], onDelete: Cascade, onUpdate: NoAction, map: "category_surplus_routes_source_fk")
+  destination             categories? @relation("surplus_route_destination", fields: [destination_category_id], references: [category_id], onDelete: Cascade, onUpdate: NoAction, map: "category_surplus_routes_destination_fk")
+  users                   users       @relation(fields: [users_user_id], references: [user_id], onDelete: Cascade, onUpdate: NoAction, map: "category_surplus_routes_users_user_id_fk")
+
+  @@unique([users_user_id, year, source_category_id, destination_category_id], map: "category_surplus_routes_unique_route")
+  @@index([source_category_id], map: "category_surplus_routes_source_idx")
+  @@index([destination_category_id], map: "category_surplus_routes_destination_idx")
+}

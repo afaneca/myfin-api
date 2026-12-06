@@ -201,6 +201,103 @@ const monthBucketSql = (year: number) =>
     ' '
   )} ELSE 12 END`;
 
+export type YearAmounts = Omit<YearSummaryInput, 'lastMonthToDate'>;
+
+/**
+ * Loads, for one year, the active categories, the months that have a budget, the planned expense amounts
+ * and the actual expense amounts per month (same spending rules as the budget matrix), all in cents.
+ */
+export const loadYearAmounts = async (
+  userId: bigint,
+  year: number,
+  dbClient = prisma
+): Promise<YearAmounts> => {
+  const from = monthStart(year, 1);
+  const to = monthStart(year + 1, 1);
+  const bucket = monthBucketSql(year);
+
+  const [categories, budgets, plannedRows, actualRows, investmentRows] = await Promise.all([
+    dbClient.categories.findMany({
+      where: { users_user_id: userId, status: MYFIN.CATEGORY_STATUS.ACTIVE },
+      select: {
+        category_id: true,
+        name: true,
+        type: true,
+        color_gradient: true,
+        icon_key: true,
+        exclude_from_budgets: true,
+      },
+      orderBy: [{ name: 'asc' }],
+    }),
+    dbClient.budgets.findMany({
+      where: { users_user_id: userId, year },
+      select: { budget_id: true, month: true },
+    }),
+    dbClient.budgets_has_categories.findMany({
+      where: { budgets_users_user_id: userId, budgets: { year } },
+      select: {
+        categories_category_id: true,
+        planned_amount_debit: true,
+        budgets: { select: { month: true } },
+      },
+    }),
+    dbClient.$queryRaw<RawMonthAmountRow[]>`
+        SELECT
+          ${bucket} AS month,
+          transactions.categories_category_id,
+          SUM(IF(${budgetDebitSql(userId)}, transactions.amount, 0)) AS category_balance_debit
+        FROM transactions
+        WHERE transactions.date_timestamp >= ${from}
+          AND transactions.date_timestamp < ${to}
+          AND transactions.categories_category_id IS NOT NULL
+          AND ${userOwnedTransactionSql(userId)}
+        GROUP BY month, transactions.categories_category_id`,
+    dbClient.$queryRaw<RawMonthAmountRow[]>`
+        SELECT
+          ${bucket} AS month,
+          transactions.categories_category_id,
+          SUM(IF(${investmentDebitSql()}, transactions.amount, 0)) AS category_balance_debit
+        FROM transactions
+        ${investmentAccountJoinSql(userId)}
+          AND transactions.date_timestamp >= ${from}
+          AND transactions.date_timestamp < ${to}
+          AND transactions.categories_category_id IS NOT NULL
+        GROUP BY month, transactions.categories_category_id`,
+  ]);
+
+  const toMonthRows = (rows: RawMonthAmountRow[]) =>
+    rows.map((row) => ({
+      month: Number(row.month),
+      category_id: row.categories_category_id,
+      amount: row.category_balance_debit,
+    }));
+
+  return {
+    year,
+    categories,
+    budgetMonths: budgets.map((budget) => budget.month),
+    planned: plannedRows.map((row) => ({
+      month: row.budgets.month,
+      category_id: row.categories_category_id,
+      amount: row.planned_amount_debit,
+    })),
+    actual: toMonthRows(actualRows),
+    investment: toMonthRows(investmentRows),
+  };
+};
+
+/** Planned and actual expense cents per `month:category` key; actual is net of investment account movements. */
+export const getMonthlyCents = (amounts: YearAmounts) => {
+  const planned = sumByKey(amounts.planned);
+  const actual = sumByKey(amounts.actual);
+  const investment = sumByKey(amounts.investment);
+  const netActual = new Map<string, bigint>();
+  for (const rowKey of new Set([...actual.keys(), ...investment.keys()])) {
+    netActual.set(rowKey, absolute((actual.get(rowKey) ?? 0n) - (investment.get(rowKey) ?? 0n)));
+  }
+  return { planned, actual: netActual };
+};
+
 class BudgetYearSummaryService {
   static async getYearSummary(
     userId: bigint,
@@ -208,79 +305,8 @@ class BudgetYearSummaryService {
     now: Date = new Date(),
     dbClient = prisma
   ): Promise<YearSummary> {
-    const from = monthStart(year, 1);
-    const to = monthStart(year + 1, 1);
-    const bucket = monthBucketSql(year);
-
-    const [categories, budgets, plannedRows, actualRows, investmentRows] = await Promise.all([
-      dbClient.categories.findMany({
-        where: { users_user_id: userId, status: MYFIN.CATEGORY_STATUS.ACTIVE },
-        select: {
-          category_id: true,
-          name: true,
-          type: true,
-          color_gradient: true,
-          icon_key: true,
-          exclude_from_budgets: true,
-        },
-        orderBy: [{ name: 'asc' }],
-      }),
-      dbClient.budgets.findMany({
-        where: { users_user_id: userId, year },
-        select: { budget_id: true, month: true },
-      }),
-      dbClient.budgets_has_categories.findMany({
-        where: { budgets_users_user_id: userId, budgets: { year } },
-        select: {
-          categories_category_id: true,
-          planned_amount_debit: true,
-          budgets: { select: { month: true } },
-        },
-      }),
-      dbClient.$queryRaw<RawMonthAmountRow[]>`
-          SELECT
-            ${bucket} AS month,
-            transactions.categories_category_id,
-            SUM(IF(${budgetDebitSql(userId)}, transactions.amount, 0)) AS category_balance_debit
-          FROM transactions
-          WHERE transactions.date_timestamp >= ${from}
-            AND transactions.date_timestamp < ${to}
-            AND transactions.categories_category_id IS NOT NULL
-            AND ${userOwnedTransactionSql(userId)}
-          GROUP BY month, transactions.categories_category_id`,
-      dbClient.$queryRaw<RawMonthAmountRow[]>`
-          SELECT
-            ${bucket} AS month,
-            transactions.categories_category_id,
-            SUM(IF(${investmentDebitSql()}, transactions.amount, 0)) AS category_balance_debit
-          FROM transactions
-          ${investmentAccountJoinSql(userId)}
-            AND transactions.date_timestamp >= ${from}
-            AND transactions.date_timestamp < ${to}
-            AND transactions.categories_category_id IS NOT NULL
-          GROUP BY month, transactions.categories_category_id`,
-    ]);
-
-    const toMonthRows = (rows: RawMonthAmountRow[]) =>
-      rows.map((row) => ({
-        month: Number(row.month),
-        category_id: row.categories_category_id,
-        amount: row.category_balance_debit,
-      }));
-
-    return buildYearSummary({
-      year,
-      lastMonthToDate: getLastMonthToDate(year, now),
-      categories,
-      budgetMonths: budgets.map((budget) => budget.month),
-      planned: plannedRows.map((row) => ({
-        month: row.budgets.month,
-        category_id: row.categories_category_id,
-        amount: row.planned_amount_debit,
-      })),
-      actual: toMonthRows(actualRows),
-      investment: toMonthRows(investmentRows),
-    });
+    const amounts = await loadYearAmounts(userId, year, dbClient);
+    return buildYearSummary({ ...amounts, lastMonthToDate: getLastMonthToDate(year, now) });
   }
 }
 
