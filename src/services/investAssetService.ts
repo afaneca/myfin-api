@@ -1640,6 +1640,9 @@ class InvestAssetService {
 
       await Promise.all(addCustomBalanceSnapshotsPromises);
 
+      const recalcStartMonth = beginMonth;
+      const recalcStartYear = beginYear;
+
       if (beginMonth > 1) beginMonth--;
       else {
         beginMonth = 12;
@@ -1686,56 +1689,14 @@ class InvestAssetService {
         };
       }
 
+      const startingState = { ...initialSnapshot };
+
       for (const trx of trxList) {
         const trxDate = Number(trx.date_timestamp);
         const month = DateTimeUtils.getMonthNumberFromTimestamp(trxDate);
         const year = DateTimeUtils.getYearFromTimestamp(trxDate);
 
-        const trxType = trx.type;
-        const changeInAmounts = trx.total_price;
-        const changeInUnits = trx.units;
-        if (trx.fees_taxes_amount > 0 && trx.fees_taxes_units <= Decimal(0)) {
-          initialSnapshot.fees_taxes =
-            BigInt(initialSnapshot.fees_taxes) + BigInt(trx.fees_taxes_amount);
-        } else if (trx.fees_taxes_units > Decimal(0)) {
-          initialSnapshot.units = Decimal(initialSnapshot.units).minus(trx.fees_taxes_units);
-        }
-        switch (trxType) {
-          case MYFIN.INVEST.TRX_TYPE.BUY:
-            // BUY: +units, +invested_amount, +fees_taxes
-            initialSnapshot.invested_amount =
-              BigInt(initialSnapshot.invested_amount) + BigInt(changeInAmounts);
-            initialSnapshot.units = Decimal(initialSnapshot.units).add(changeInUnits);
-            break;
-
-          case MYFIN.INVEST.TRX_TYPE.SELL:
-            // SELL: -units, +withdrawn_amount, +fees_taxes
-            initialSnapshot.withdrawn_amount =
-              BigInt(initialSnapshot.withdrawn_amount) + BigInt(changeInAmounts);
-            initialSnapshot.units = Decimal(initialSnapshot.units).minus(changeInUnits);
-            break;
-
-          case MYFIN.INVEST.TRX_TYPE.INCOME:
-            // INCOME: +units (if > 0), +income_amount (if total_price > 0)
-            if (changeInUnits > Decimal(0)) {
-              initialSnapshot.units = Decimal(initialSnapshot.units).add(changeInUnits);
-            }
-            if (BigInt(changeInAmounts) > 0) {
-              initialSnapshot.income_amount =
-                BigInt(initialSnapshot.income_amount ?? 0) + BigInt(changeInAmounts);
-            }
-            break;
-
-          case MYFIN.INVEST.TRX_TYPE.COST:
-            // COST: -units (if > 0), +cost_amount (if total_price > 0)
-            if (changeInUnits > Decimal(0)) {
-              initialSnapshot.units = Decimal(initialSnapshot.units).minus(changeInUnits);
-            } else if (BigInt(changeInAmounts) > 0) {
-              initialSnapshot.cost_amount =
-                BigInt(initialSnapshot.cost_amount ?? 0) + BigInt(changeInAmounts);
-            }
-            break;
-        }
+        InvestAssetService.applyTransactionToSnapshot(initialSnapshot, trx);
 
         /* Automatically add snapshots for current & next 6 months in order to create a buffer*/
         addCustomBalanceSnapshotsPromises = [];
@@ -1779,8 +1740,133 @@ class InvestAssetService {
         await Promise.all(addCustomBalanceSnapshotsPromises);
       }
 
+      // The buffers above only cover 6 months after each trx, so snapshots left over from a trx
+      // that was deleted or moved could keep stale amounts. Bring every later snapshot in line.
+      await InvestAssetService.rewriteSnapshotsAfterMonth(
+        assetId,
+        recalcStartMonth,
+        recalcStartYear,
+        startingState,
+        fromDate,
+        prismaTx
+      );
+
       return initialSnapshot;
     }, dbClient);
+  }
+
+  private static applyTransactionToSnapshot(
+    snapshot: InvestAssetEvoSnapshot,
+    trx: Prisma.Invest_transactionsMaxAggregateOutputType
+  ) {
+    const trxType = trx.type;
+    const changeInAmounts = trx.total_price;
+    const changeInUnits = trx.units;
+    if (trx.fees_taxes_amount > 0 && trx.fees_taxes_units <= Decimal(0)) {
+      snapshot.fees_taxes = BigInt(snapshot.fees_taxes) + BigInt(trx.fees_taxes_amount);
+    } else if (trx.fees_taxes_units > Decimal(0)) {
+      snapshot.units = Decimal(snapshot.units).minus(trx.fees_taxes_units);
+    }
+    switch (trxType) {
+      case MYFIN.INVEST.TRX_TYPE.BUY:
+        // BUY: +units, +invested_amount, +fees_taxes
+        snapshot.invested_amount = BigInt(snapshot.invested_amount) + BigInt(changeInAmounts);
+        snapshot.units = Decimal(snapshot.units).add(changeInUnits);
+        break;
+
+      case MYFIN.INVEST.TRX_TYPE.SELL:
+        // SELL: -units, +withdrawn_amount, +fees_taxes
+        snapshot.withdrawn_amount = BigInt(snapshot.withdrawn_amount) + BigInt(changeInAmounts);
+        snapshot.units = Decimal(snapshot.units).minus(changeInUnits);
+        break;
+
+      case MYFIN.INVEST.TRX_TYPE.INCOME:
+        // INCOME: +units (if > 0), +income_amount (if total_price > 0)
+        if (changeInUnits > Decimal(0)) {
+          snapshot.units = Decimal(snapshot.units).add(changeInUnits);
+        }
+        if (BigInt(changeInAmounts) > 0) {
+          snapshot.income_amount = BigInt(snapshot.income_amount ?? 0) + BigInt(changeInAmounts);
+        }
+        break;
+
+      case MYFIN.INVEST.TRX_TYPE.COST:
+        // COST: -units (if > 0), +cost_amount (if total_price > 0)
+        if (changeInUnits > Decimal(0)) {
+          snapshot.units = Decimal(snapshot.units).minus(changeInUnits);
+        } else if (BigInt(changeInAmounts) > 0) {
+          snapshot.cost_amount = BigInt(snapshot.cost_amount ?? 0) + BigInt(changeInAmounts);
+        }
+        break;
+    }
+  }
+
+  /**
+   * Sets the units and amounts of every existing snapshot after the given month to the cumulative
+   * state at that month, starting from startingState and applying the asset's transactions since fromDate.
+   * Valuations (current_value and valuation_source) are left untouched.
+   */
+  private static async rewriteSnapshotsAfterMonth(
+    assetId: bigint,
+    month: number,
+    year: number,
+    startingState: InvestAssetEvoSnapshot,
+    fromDate: bigint | number,
+    dbClient = prisma
+  ) {
+    const laterSnapshots =
+      (await dbClient.$queryRaw`SELECT month, year, units, invested_amount, withdrawn_amount,
+                                                            income_amount, cost_amount, fees_taxes
+                                                     FROM invest_asset_evo_snapshot
+                                                     WHERE invest_assets_asset_id = ${assetId}
+                                                       AND (year > ${year} OR (year = ${year} AND month > ${month}))
+                                                     ORDER BY year ASC, month ASC`) as Array<InvestAssetEvoSnapshot>;
+    if (laterSnapshots.length < 1) return;
+
+    const lastSnapshot = laterSnapshots[laterSnapshots.length - 1];
+    const endOfLastSnapshotMonth =
+      DateTimeUtils.getUnixTimestampFromDate(new Date(lastSnapshot.year, lastSnapshot.month, 1)) -
+      1;
+    const trxList = await InvestAssetService.getAllTransactionsForAssetBetweenDates(
+      assetId,
+      fromDate,
+      endOfLastSnapshotMonth,
+      dbClient
+    );
+
+    const state: InvestAssetEvoSnapshot = { ...startingState };
+    let trxIndex = 0;
+    for (const snapshot of laterSnapshots) {
+      const snapshotMonthIndex = getMonthIndex(snapshot.year, snapshot.month);
+      while (
+        trxIndex < trxList.length &&
+        getMonthIndexFromTimestamp(trxList[trxIndex].date_timestamp) <= snapshotMonthIndex
+      ) {
+        InvestAssetService.applyTransactionToSnapshot(state, trxList[trxIndex]);
+        trxIndex++;
+      }
+
+      const isUpToDate =
+        new Decimal(snapshot.units ?? 0).equals(new Decimal(state.units ?? 0)) &&
+        Number(snapshot.invested_amount ?? 0) === Number(state.invested_amount ?? 0) &&
+        Number(snapshot.withdrawn_amount ?? 0) === Number(state.withdrawn_amount ?? 0) &&
+        Number(snapshot.income_amount ?? 0) === Number(state.income_amount ?? 0) &&
+        Number(snapshot.cost_amount ?? 0) === Number(state.cost_amount ?? 0) &&
+        Number(snapshot.fees_taxes ?? 0) === Number(state.fees_taxes ?? 0);
+      if (isUpToDate) continue;
+
+      await dbClient.$queryRaw`UPDATE invest_asset_evo_snapshot
+                               SET units            = ${Number(state.units ?? 0)},
+                                   invested_amount  = ${Number(state.invested_amount ?? 0)},
+                                   withdrawn_amount = ${Number(state.withdrawn_amount ?? 0)},
+                                   income_amount    = ${Number(state.income_amount ?? 0)},
+                                   cost_amount      = ${Number(state.cost_amount ?? 0)},
+                                   fees_taxes       = ${Number(state.fees_taxes ?? 0)},
+                                   updated_at       = ${DateTimeUtils.getCurrentUnixTimestamp()}
+                               WHERE invest_assets_asset_id = ${assetId}
+                                 AND year = ${snapshot.year}
+                                 AND month = ${snapshot.month}`;
+    }
   }
 
   static async deleteAllAssetEvoSnapshotsForUser(userId: bigint, dbClient = prisma) {
