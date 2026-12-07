@@ -62,6 +62,11 @@ export type AnnualPlanComputationInput = {
   estimatePlanned: Map<string, bigint>;
   plans: PlanCents[];
   routes: RouteDef[];
+  /**
+   * Categories excluded from budgets that can receive surplus. Money sent to them leaves the budget,
+   * like Savings, but is tracked under the category so it can be allocated there later.
+   */
+  setAsideCategories?: YearSummaryCategoryInput[];
 };
 
 export type AnnualPlanMonth = {
@@ -92,6 +97,17 @@ export type AnnualPlanCategory = YearSummaryCategoryInput & {
   months: AnnualPlanMonth[];
 };
 
+export type AnnualPlanSetAside = {
+  /** Null for money set aside outside the budget without a category. */
+  category_id: bigint | null;
+  name: string | null;
+  color_gradient: string | null;
+  icon_key: string | null;
+  amount: number;
+  from: Array<{ category_id: bigint; amount: number }>;
+  months: Array<{ month: number; amount: number }>;
+};
+
 export type AnnualPlanOverview = {
   enabled: true;
   year: number;
@@ -100,6 +116,7 @@ export type AnnualPlanOverview = {
   year_fraction: number;
   inherited: boolean;
   categories: AnnualPlanCategory[];
+  set_aside: AnnualPlanSetAside[];
   totals: {
     free_now: number;
     categories_to_watch: number;
@@ -132,10 +149,21 @@ export const computeAnnualPlan = (input: AnnualPlanComputationInput) => {
   );
   const plans = input.plans.filter((plan) => categoriesById.has(idKey(plan.categoryId)));
   const plannedIds = new Set(plans.map((plan) => idKey(plan.categoryId)));
+  const setAsideById = new Map(
+    (input.setAsideCategories ?? [])
+      .filter((category) => !plannedIds.has(idKey(category.category_id)))
+      .map((category) => [idKey(category.category_id), category])
+  );
   const routesBySource = new Map<string, RouteDef[]>();
   for (const route of input.routes) {
     if (!plannedIds.has(idKey(route.source))) continue;
-    if (route.destination !== null && !plannedIds.has(idKey(route.destination))) continue;
+    if (
+      route.destination !== null &&
+      !plannedIds.has(idKey(route.destination)) &&
+      !setAsideById.has(idKey(route.destination))
+    ) {
+      continue;
+    }
     if (route.destination !== null && route.destination === route.source) continue;
     const list = routesBySource.get(idKey(route.source)) ?? [];
     list.push(route);
@@ -147,6 +175,9 @@ export const computeAnnualPlan = (input: AnnualPlanComputationInput) => {
   const routedTo = new Map<string, Map<string, bigint>>();
   const monthRouted = new Map<string, bigint>();
   const monthReceived = new Map<string, bigint>();
+  /** Money that left the budget, per destination ('savings' or a set-aside category), source and month. */
+  const setAsideFrom = new Map<string, Map<string, bigint>>();
+  const setAsideMonths = new Map<string, Map<string, bigint>>();
   const plannedOf = (month: number, id: string) =>
     budgetMonths.has(month) ? (input.planned.get(`${month}:${id}`) ?? 0n) : 0n;
   const actualOf = (month: number, id: string) => input.actual.get(`${month}:${id}`) ?? 0n;
@@ -179,7 +210,12 @@ export const computeAnnualPlan = (input: AnnualPlanComputationInput) => {
           routedOut += amount;
           const destination = idKey(route.destination);
           addTo(routedTo, id, destination, amount);
-          if (route.destination !== null) incoming.push({ destination, source: id, amount });
+          if (plannedIds.has(destination)) {
+            incoming.push({ destination, source: id, amount });
+          } else {
+            addTo(setAsideFrom, destination, id, amount);
+            addTo(setAsideMonths, destination, String(month), amount);
+          }
         }
       }
       pool.set(id, before + surplus - routedOut);
@@ -276,7 +312,39 @@ export const computeAnnualPlan = (input: AnnualPlanComputationInput) => {
       months,
       _freeNowCents: freeNow,
       _routedCents: routedOutTotal,
-      _savingsCents: routedMap.get('savings') ?? 0n,
+      _savingsCents: [...routedMap.entries()]
+        .filter(([destination]) => !plannedIds.has(destination))
+        .reduce((sum, [, amount]) => sum + amount, 0n),
+    };
+  });
+
+  // Every destination outside the budget that has a route, even before any money reached it.
+  const setAsideKeys = new Set<string>();
+  for (const routes of routesBySource.values()) {
+    for (const route of routes) {
+      const destination = idKey(route.destination);
+      if (!plannedIds.has(destination)) setAsideKeys.add(destination);
+    }
+  }
+  const setAside: AnnualPlanSetAside[] = [...setAsideKeys].map((key) => {
+    const category = setAsideById.get(key);
+    const from = setAsideFrom.get(key) ?? new Map<string, bigint>();
+    const byMonth = setAsideMonths.get(key) ?? new Map<string, bigint>();
+    const total = [...from.values()].reduce((sum, value) => sum + value, 0n);
+    return {
+      category_id: category ? category.category_id : null,
+      name: category ? category.name : null,
+      color_gradient: category ? category.color_gradient : null,
+      icon_key: category ? category.icon_key : null,
+      amount: toEuros(total),
+      from: [...from.entries()].map(([source, amount]) => ({
+        category_id: BigInt(source),
+        amount: toEuros(amount),
+      })),
+      months: MONTHS.map((month) => ({
+        month,
+        amount: toEuros(byMonth.get(String(month)) ?? 0n),
+      })),
     };
   });
 
@@ -294,6 +362,7 @@ export const computeAnnualPlan = (input: AnnualPlanComputationInput) => {
     categories: categories.map(
       ({ _freeNowCents, _routedCents, _savingsCents, ...category }) => category
     ),
+    set_aside: setAside,
     totals: {
       free_now: toEuros(totals.freeNow),
       categories_to_watch: totals.watch,
@@ -421,20 +490,27 @@ class AnnualPlanService {
           .filter((id) => id !== null)
           .map(String),
       ]);
-      const validCategories = referencedIds.size
+      const activeCategories = referencedIds.size
         ? await db.categories.findMany({
             where: {
               users_user_id: userId,
               category_id: { in: [...referencedIds].map((id) => BigInt(id)) },
               status: MYFIN.CATEGORY_STATUS.ACTIVE,
-              exclude_from_budgets: 0,
             },
-            select: { category_id: true },
+            select: { category_id: true, exclude_from_budgets: true },
           })
         : [];
-      if (validCategories.length !== referencedIds.size) {
+      if (activeCategories.length !== referencedIds.size) {
+        throw APIError.badRequest('Annual planning only works with your active categories.');
+      }
+      const excludedIds = new Set(
+        activeCategories
+          .filter((category) => Number(category.exclude_from_budgets) === 1)
+          .map((category) => category.category_id.toString())
+      );
+      if ([...plannedIds].some((id) => excludedIds.has(id))) {
         throw APIError.badRequest(
-          'Annual planning only works with your active categories that are not excluded from budgets.'
+          'Categories excluded from budgets cannot have a yearly margin; they can only receive surplus.'
         );
       }
 
@@ -448,7 +524,11 @@ class AnnualPlanService {
             'A category needs annual planning before it can send its surplus.'
           );
         }
-        if (route.destination !== null && !plannedIds.has(destination)) {
+        if (
+          route.destination !== null &&
+          !plannedIds.has(destination) &&
+          !excludedIds.has(destination)
+        ) {
           throw APIError.badRequest(
             'A category needs annual planning before it can receive surplus.'
           );
@@ -530,6 +610,27 @@ class AnnualPlanService {
     ]);
     const { planned, actual } = getMonthlyCents(amounts);
     const progress = getYearProgress(year, now);
+    const destinationIds = config.routes
+      .map((route) => route.destination_category_id)
+      .filter((id): id is bigint => id !== null);
+    const setAsideCategories = destinationIds.length
+      ? await dbClient.categories.findMany({
+          where: {
+            users_user_id: userId,
+            category_id: { in: destinationIds },
+            status: MYFIN.CATEGORY_STATUS.ACTIVE,
+            exclude_from_budgets: 1,
+          },
+          select: {
+            category_id: true,
+            name: true,
+            type: true,
+            color_gradient: true,
+            icon_key: true,
+            exclude_from_budgets: true,
+          },
+        })
+      : [];
     const result = computeAnnualPlan({
       year,
       ...progress,
@@ -551,6 +652,12 @@ class AnnualPlanService {
         source: route.source_category_id,
         destination: route.destination_category_id,
         percent: route.percent,
+      })),
+      setAsideCategories: setAsideCategories.map((category) => ({
+        ...category,
+        type: String(category.type),
+        icon_key: category.icon_key ?? 'category',
+        exclude_from_budgets: Number(category.exclude_from_budgets),
       })),
     });
 

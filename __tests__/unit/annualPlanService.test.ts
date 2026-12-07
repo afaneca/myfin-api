@@ -266,6 +266,71 @@ describe('computeAnnualPlan', () => {
     expect(result.categories[0]).toMatchObject({ closed_pool: 100, routed_out: 0 });
   });
 
+  test('tracks money sent to a category excluded from budgets as set aside', () => {
+    const investment = { ...category(9, 'Investimento'), exclude_from_budgets: 1 };
+    const result = computeAnnualPlan(
+      baseInput({
+        closedMonths: 2,
+        currentMonth: 3,
+        categories: [category(1, 'Compras')],
+        setAsideCategories: [investment],
+        planned: amounts([
+          [1, 1, 500],
+          [2, 1, 500],
+        ]),
+        actual: amounts([
+          [1, 1, 400],
+          [2, 1, 450],
+        ]),
+        plans: [{ categoryId: 1n, margin: 0n }],
+        routes: [
+          { source: 1n, destination: 9n, percent: 60 },
+          { source: 1n, destination: null, percent: 40 },
+        ],
+      })
+    );
+    expect(result.categories[0]).toMatchObject({
+      closed_pool: 0,
+      routed_out: 150,
+      routed_to: [
+        { category_id: 9n, amount: 90 },
+        { category_id: null, amount: 60 },
+      ],
+    });
+    expect(result.set_aside).toEqual([
+      {
+        category_id: 9n,
+        name: 'Investimento',
+        color_gradient: null,
+        icon_key: 'category',
+        amount: 90,
+        from: [{ category_id: 1n, amount: 90 }],
+        months: expect.arrayContaining([
+          { month: 1, amount: 60 },
+          { month: 2, amount: 30 },
+          { month: 3, amount: 0 },
+        ]),
+      },
+      expect.objectContaining({ category_id: null, name: null, amount: 60 }),
+    ]);
+    expect(result.totals.set_aside_to_savings).toBe(150);
+  });
+
+  test('ignores routes to categories excluded from budgets that were not loaded', () => {
+    const result = computeAnnualPlan(
+      baseInput({
+        closedMonths: 1,
+        currentMonth: 2,
+        categories: [category(1, 'Compras')],
+        planned: amounts([[1, 1, 100]]),
+        plans: [{ categoryId: 1n, margin: 0n }],
+        routes: [{ source: 1n, destination: 9n, percent: 100 }],
+      })
+    );
+    expect(result.categories[0]).toMatchObject({ closed_pool: 100, routed_out: 0 });
+    expect(result.set_aside).toEqual([]);
+  });
+
   test('has no pace before the year starts or in its last month', () => {
     const future = computeAnnualPlan(
       baseInput({

@@ -154,6 +154,24 @@ describe('Annual planning', () => {
     expect(overview.totals).toMatchObject({ routed: 100, set_aside_to_savings: 50 });
   });
 
+  test('sends surplus to a category excluded from budgets as money set aside', async () => {
+    await AnnualPlanService.saveConfig(userId, 2026, {
+      version: 0,
+      plans: [{ category_id: groceriesId, margin: 0 }],
+      routes: [
+        { source_category_id: groceriesId, destination_category_id: excludedId, percent: 100 },
+      ],
+    });
+    await UserService.setAnnualPlanningEnabled(userId, true);
+    const overview = await AnnualPlanService.getOverview(userId, 2026, new Date(2026, 1, 15));
+    if (!overview.enabled) throw new Error('expected an enabled overview');
+    expect(overview.categories.map((category) => category.name)).toEqual(['Groceries']);
+    expect(overview.set_aside).toEqual([
+      expect.objectContaining({ category_id: excludedId, name: 'Excluded', amount: 100 }),
+    ]);
+    expect(overview.totals).toMatchObject({ routed: 100, set_aside_to_savings: 100 });
+  });
+
   test('inherits the previous year until the new year is saved', async () => {
     await saveExampleConfig();
     const next = await AnnualPlanService.getConfig(userId, 2027);
