@@ -2,8 +2,10 @@ import type { NextFunction, Request, Response } from 'express';
 import joi from 'joi';
 import { MYFIN } from '../consts.js';
 import APIError from '../errorHandling/apiError.js';
+import AnnualPlanService from '../services/annualPlanService.js';
 import BudgetMatrixService from '../services/budgetMatrixService.js';
 import BudgetService from '../services/budgetService.js';
+import BudgetYearSummaryService from '../services/budgetYearSummaryService.js';
 import Logger from '../utils/Logger.js';
 import CommonsController from './commonsController.js';
 
@@ -87,6 +89,111 @@ const getBudgetMatrix = async (req, res, next) => {
       .split(',')
       .map((budgetId) => BigInt(budgetId));
     const data = await BudgetMatrixService.getBudgetMatrix(sessionData.userId, budgetIds);
+    res.json(data);
+  } catch (err) {
+    Logger.addLog(err);
+    next(err || APIError.internalServerError());
+  }
+};
+
+const getBudgetYearSummarySchema = joi.object({
+  year: joi.number().integer().min(1900).max(9999).required(),
+});
+
+const getBudgetYearSummary = async (req, res, next) => {
+  try {
+    const sessionData = await CommonsController.checkAuthSessionValidity(req);
+    const input = await getBudgetYearSummarySchema.validateAsync(req.params);
+    const data = await BudgetYearSummaryService.getYearSummary(sessionData.userId, input.year);
+    res.json(data);
+  } catch (err) {
+    Logger.addLog(err);
+    next(err || APIError.internalServerError());
+  }
+};
+
+const annualPlanYearSchema = joi.object({
+  year: joi.number().integer().min(1900).max(9999).required(),
+});
+
+const getAnnualPlanOverview = async (req, res, next) => {
+  try {
+    const sessionData = await CommonsController.checkAuthSessionValidity(req);
+    const input = await annualPlanYearSchema.validateAsync(req.params);
+    const data = await AnnualPlanService.getOverview(sessionData.userId, input.year);
+    res.json(data);
+  } catch (err) {
+    Logger.addLog(err);
+    next(err || APIError.internalServerError());
+  }
+};
+
+const getAnnualPlanConfig = async (req, res, next) => {
+  try {
+    const sessionData = await CommonsController.checkAuthSessionValidity(req);
+    const input = await annualPlanYearSchema.validateAsync(req.params);
+    const data = await AnnualPlanService.getConfig(sessionData.userId, input.year);
+    res.json(data);
+  } catch (err) {
+    Logger.addLog(err);
+    next(err || APIError.internalServerError());
+  }
+};
+
+const annualPlanCategoryId = joi.number().integer().min(1).max(Number.MAX_SAFE_INTEGER);
+
+const saveAnnualPlanConfigSchema = joi.object({
+  version: joi.number().integer().min(0).required(),
+  plans: joi
+    .array()
+    .items(
+      joi.object({
+        category_id: annualPlanCategoryId.required(),
+        margin: joi
+          .alternatives()
+          .try(joi.number().min(0), joi.string().pattern(/^\d+(?:\.\d{1,2})?$/))
+          .required(),
+        // Optional so older clients keep the saved value
+        keep_surplus: joi.boolean().optional(),
+      })
+    )
+    .max(1000)
+    .required(),
+  routes: joi
+    .array()
+    .items(
+      joi.object({
+        source_category_id: annualPlanCategoryId.required(),
+        destination_category_id: annualPlanCategoryId.required(),
+        percent: joi.number().integer().min(1).max(100).required(),
+      })
+    )
+    .max(1000)
+    .default([]),
+  // Optional so older clients keep the saved moves; when sent, it replaces them all
+  moves: joi
+    .array()
+    .items(
+      joi.object({
+        source_category_id: annualPlanCategoryId.required(),
+        destination_category_id: annualPlanCategoryId.allow(null).required(),
+        amount: joi
+          .alternatives()
+          .try(joi.number().greater(0), joi.string().pattern(/^\d+(?:\.\d{1,2})?$/))
+          .required(),
+        moved_timestamp: joi.number().integer().min(0).optional(),
+      })
+    )
+    .max(1000)
+    .optional(),
+});
+
+const saveAnnualPlanConfig = async (req, res, next) => {
+  try {
+    const sessionData = await CommonsController.checkAuthSessionValidity(req);
+    const params = await annualPlanYearSchema.validateAsync(req.params);
+    const input = await saveAnnualPlanConfigSchema.validateAsync(req.body);
+    const data = await AnnualPlanService.saveConfig(sessionData.userId, params.year, input);
     res.json(data);
   } catch (err) {
     Logger.addLog(err);
@@ -310,6 +417,10 @@ export default {
   getFilteredBudgetsForUserByPage,
   addBudgetStep0,
   createBudget,
+  getBudgetYearSummary,
+  getAnnualPlanOverview,
+  getAnnualPlanConfig,
+  saveAnnualPlanConfig,
   getBudgetMatrix,
   getBudget,
   updateBudget,

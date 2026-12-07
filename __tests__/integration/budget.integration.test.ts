@@ -3,6 +3,7 @@ import { prisma } from '../../src/config/prisma.js';
 import { MYFIN } from '../../src/consts.js';
 import BudgetMatrixService from '../../src/services/budgetMatrixService.js';
 import BudgetService from '../../src/services/budgetService.js';
+import BudgetYearSummaryService from '../../src/services/budgetYearSummaryService.js';
 import UserService from '../../src/services/userService.js';
 
 describe('Budget list tests', () => {
@@ -565,5 +566,30 @@ describe('Budget list tests', () => {
     await expect(
       BudgetMatrixService.getBudgetMatrix(userId, [999999999999n])
     ).rejects.toMatchObject({ code: 404 });
+  });
+
+  test('summarizes planned vs actual expenses for the year with the matrix spending rules', async () => {
+    const summary = await BudgetYearSummaryService.getYearSummary(userId, 2026, new Date(2026, 2, 15));
+
+    expect(summary.last_month_to_date).toBe(3);
+    expect(summary.budget_months).toEqual([1, 2, 3]);
+    expect(summary.categories.map((category) => category.name)).toEqual(['Expense', 'Ignored']);
+
+    const expense = summary.categories.find((category) => category.name === 'Expense');
+    expect(expense).toMatchObject({ planned_ytd: 500, actual_ytd: 300, unbudgeted_actual_ytd: 0 });
+    expect(expense?.months[0]).toEqual({ month: 1, has_budget: true, planned: 0, actual: 300 });
+    expect(summary.totals).toMatchObject({ planned_ytd: 500, actual_ytd: 300 });
+
+    const otherUser = await UserService.createUser({
+      username: 'budget-other-user',
+      password: '123',
+      email: 'budget-other-user@myfinbudget.com',
+    });
+    const otherSummary = await BudgetYearSummaryService.getYearSummary(
+      otherUser.user_id,
+      2026,
+      new Date(2026, 2, 15)
+    );
+    expect(otherSummary.categories).toEqual([]);
   });
 });
