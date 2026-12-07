@@ -299,6 +299,7 @@ describe('computeAnnualPlan', () => {
     expect(result.categories[0].months[1]).toMatchObject({ received: 0, received_from: [] });
     expect(result.left_budget).toEqual({
       total: -30,
+      moved: 0,
       months: [
         { month: 1, amount: 50, categories: [{ category_id: 1n, amount: 50 }] },
         {
@@ -380,6 +381,106 @@ describe('computeAnnualPlan', () => {
       })
     );
     expect(december.categories[0].pace).toBe('none');
+  });
+
+  test('a category that does not keep its surplus lets it leave the budget after refilling its pool', () => {
+    const result = computeAnnualPlan(
+      baseInput({
+        categories: [category(1, 'Dining'), category(2, 'Fuel')],
+        planned: amounts([...everyMonth(1, 100), ...everyMonth(2, 100)]),
+        actual: amounts([...monthly(1, [150, 20, 100, 60]), ...monthly(2, [150, 20, 100, 100])]),
+        plans: [
+          { categoryId: 1n, margin: cents(300), keepSurplus: false },
+          { categoryId: 2n, margin: 0n, keepSurplus: false },
+        ],
+      })
+    );
+    const categories = byName(result);
+    expect(categories.Dining).toMatchObject({
+      keep_surplus: false,
+      closed_pool: 250,
+      account: { margin: 300, kept_surplus: 0, overspent: 50, left_budget: 120 },
+    });
+    // Fuel refills the 50 it overspent in January and lets only the other 30 go.
+    expect(categories.Fuel).toMatchObject({
+      closed_pool: 0,
+      account: { kept_surplus: 50, overspent: 50, left_budget: 30 },
+    });
+    expect(result.left_budget.total).toBe(150);
+    expect(result.left_budget.months[1]).toEqual({
+      month: 2,
+      amount: 110,
+      categories: [
+        { category_id: 1n, amount: 80 },
+        { category_id: 2n, amount: 30 },
+      ],
+    });
+  });
+
+  test('keeps the surplus by default and explains the account', () => {
+    const result = computeAnnualPlan(
+      baseInput({
+        categories: [category(1, 'Dining')],
+        planned: amounts(everyMonth(1, 100)),
+        actual: amounts(monthly(1, [150, 20, 100, 60, 30])),
+        plans: [{ categoryId: 1n, margin: cents(300) }],
+      })
+    );
+    expect(result.categories[0]).toMatchObject({
+      keep_surplus: true,
+      closed_pool: 370,
+      free_now: 440,
+      account: {
+        margin: 300,
+        kept_surplus: 120,
+        overspent: 50,
+        left_budget: 0,
+        received: 0,
+        routed_out: 0,
+        moves: [],
+        this_month_remaining: 70,
+        free_now: 440,
+      },
+    });
+    expect(result.left_budget).toMatchObject({ total: 0, moved: 0 });
+  });
+
+  test('moves take money from the source and give it to the destination or out of the budget', () => {
+    const result = computeAnnualPlan(
+      baseInput({
+        categories: [category(1, 'Dining'), category(2, 'Travel'), category(3, 'Groceries')],
+        planned: amounts([...everyMonth(1, 100), ...everyMonth(2, 100)]),
+        actual: amounts([...monthly(1, [100, 100, 100, 100]), ...monthly(2, [100, 100, 100, 100])]),
+        plans: [
+          { categoryId: 1n, margin: cents(300) },
+          { categoryId: 2n, margin: 0n },
+        ],
+        moves: [
+          { id: 1n, source: 1n, destination: 2n, amount: cents(100), timestamp: 10 },
+          { id: 2n, source: 1n, destination: null, amount: cents(50), timestamp: 20 },
+          // Groceries has no annual planning, so this one is ignored
+          { id: 3n, source: 1n, destination: 3n, amount: cents(25), timestamp: 30 },
+        ],
+      })
+    );
+    const categories = byName(result);
+    expect(categories.Dining).toMatchObject({
+      closed_pool: 150,
+      free_now: 250,
+      envelope: 1350,
+      account: {
+        moves: [
+          { move_id: 1n, category_id: 2n, amount: -100, moved_timestamp: 10 },
+          { move_id: 2n, category_id: null, amount: -50, moved_timestamp: 20 },
+        ],
+      },
+    });
+    expect(categories.Travel).toMatchObject({
+      closed_pool: 100,
+      envelope: 1300,
+      account: { moves: [{ move_id: 1n, category_id: 1n, amount: 100, moved_timestamp: 10 }] },
+    });
+    expect(result.left_budget).toMatchObject({ total: 50, moved: 50 });
   });
 });
 

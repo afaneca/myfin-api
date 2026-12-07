@@ -28,6 +28,7 @@ export interface BackupData {
   annual_plan_years?: Prisma.annual_plan_yearsGetPayload<object>[];
   category_annual_plans?: Prisma.category_annual_plansGetPayload<object>[];
   category_surplus_routes?: Prisma.category_surplus_routesGetPayload<object>[];
+  annual_plan_moves?: Prisma.annual_plan_movesGetPayload<object>[];
   categories?: Prisma.categoriesGetPayload<object>[];
   entities?: Prisma.entitiesGetPayload<object>[];
   tags?: Prisma.tagsGetPayload<object>[];
@@ -174,6 +175,10 @@ class BackupManager {
       category_surplus_routes: await dbClient.category_surplus_routes.findMany({
         where: { users_user_id: userId },
         orderBy: [{ year: 'asc' }, { source_category_id: 'asc' }, { sort_order: 'asc' }],
+      }),
+      annual_plan_moves: await dbClient.annual_plan_moves.findMany({
+        where: { users_user_id: userId },
+        orderBy: [{ year: 'asc' }, { move_id: 'asc' }],
       }),
       categories,
       entities,
@@ -663,6 +668,8 @@ class BackupManager {
         categories_category_id: categoryId,
         year,
         margin_amount: validateCents(BigInt(plan.margin_amount)),
+        // Backups made before this setting existed keep the surplus in the category
+        keep_surplus: plan.keep_surplus !== false,
       };
     });
     if (annualPlans.length > 0) {
@@ -699,6 +706,36 @@ class BackupManager {
     });
     if (surplusRoutes.length > 0) {
       await dbClient.category_surplus_routes.createMany({ data: surplusRoutes });
+    }
+    const annualMoves = (data.annual_plan_moves ?? []).map((move) => {
+      const source = categoryIdMap.get(move.source_category_id);
+      const destination =
+        move.destination_category_id === null || move.destination_category_id === undefined
+          ? null
+          : categoryIdMap.get(move.destination_category_id);
+      if (
+        !source ||
+        destination === undefined ||
+        !restoredPlanYears.has(toYear(move.year)) ||
+        !/^\d+$/.test(String(move.amount)) ||
+        BigInt(move.amount) <= 0n
+      ) {
+        throw APIError.notAcceptable(
+          'Invalid annual planning move in backup.',
+          RestoreUserErrorCodes.MalformedBackup
+        );
+      }
+      return {
+        users_user_id: userId,
+        year: toYear(move.year),
+        source_category_id: source,
+        destination_category_id: destination,
+        amount: validateCents(BigInt(move.amount)),
+        moved_timestamp: BigInt(move.moved_timestamp ?? 0),
+      };
+    });
+    if (annualMoves.length > 0) {
+      await dbClient.annual_plan_moves.createMany({ data: annualMoves });
     }
     // endregion
 

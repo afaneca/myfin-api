@@ -23,26 +23,56 @@ export type AnnualPlanConfig = {
   /** True when this year has no saved configuration and the values come from an earlier year. */
   inherited: boolean;
   inherited_from_year: number | null;
-  plans: Array<{ category_id: bigint; margin: number }>;
+  plans: Array<{ category_id: bigint; margin: number; keep_surplus: boolean }>;
   routes: Array<{
     source_category_id: bigint;
     destination_category_id: bigint;
     percent: number;
   }>;
+  /** One-off moves of this year. Never inherited from an earlier year. */
+  moves: AnnualPlanMove[];
+};
+
+export type AnnualPlanMove = {
+  move_id: bigint;
+  source_category_id: bigint;
+  /** Null when the money left the budget. */
+  destination_category_id: bigint | null;
+  amount: number;
+  moved_timestamp: number;
 };
 
 export type AnnualPlanConfigInput = {
   version: number;
-  plans: Array<{ category_id: number | bigint; margin: number | string }>;
+  plans: Array<{
+    category_id: number | bigint;
+    margin: number | string;
+    /** Left out by older clients: the saved value (or true) is kept. */
+    keep_surplus?: boolean;
+  }>;
   routes: Array<{
     source_category_id: number | bigint;
     destination_category_id: number | bigint;
     percent: number;
   }>;
+  /** Left out by older clients: the saved moves are kept. When sent, it replaces them all. */
+  moves?: Array<{
+    source_category_id: number | bigint;
+    destination_category_id: number | bigint | null;
+    amount: number | string;
+    moved_timestamp?: number;
+  }>;
 };
 
-type PlanCents = { categoryId: bigint; margin: bigint };
+type PlanCents = { categoryId: bigint; margin: bigint; keepSurplus?: boolean };
 type RouteDef = { source: bigint; destination: bigint; percent: number };
+type MoveDef = {
+  id: bigint;
+  source: bigint;
+  destination: bigint | null;
+  amount: bigint;
+  timestamp: number;
+};
 
 export type AnnualPlanComputationInput = {
   year: number;
@@ -62,6 +92,7 @@ export type AnnualPlanComputationInput = {
   estimatePlanned: Map<string, bigint>;
   plans: PlanCents[];
   routes: RouteDef[];
+  moves?: MoveDef[];
 };
 
 export type AnnualPlanMonth = {
@@ -91,7 +122,31 @@ export type AnnualPlanCategory = YearSummaryCategoryInput & {
   pace: PaceStatus;
   received_from: Array<{ category_id: bigint; amount: number }>;
   routed_to: Array<{ category_id: bigint; amount: number }>;
+  keep_surplus: boolean;
+  /** How the available amount came to be, all in euros. */
+  account: AnnualPlanAccount;
   months: AnnualPlanMonth[];
+};
+
+export type AnnualPlanAccount = {
+  margin: number;
+  /** Surplus of closed months that stayed in the category. */
+  kept_surplus: number;
+  /** Spending above the monthly budgets in closed months. */
+  overspent: number;
+  /** Surplus of closed months that left the budget because the category does not keep it. */
+  left_budget: number;
+  received: number;
+  routed_out: number;
+  /** Positive when the money came in, negative when it went out. Destination null means out of the budget. */
+  moves: Array<{
+    move_id: bigint;
+    category_id: bigint | null;
+    amount: number;
+    moved_timestamp: number;
+  }>;
+  this_month_remaining: number;
+  free_now: number;
 };
 
 /** Money that left the budget in a closed month: what categories without annual planning did not spend
@@ -110,7 +165,8 @@ export type AnnualPlanOverview = {
   year_fraction: number;
   inherited: boolean;
   categories: AnnualPlanCategory[];
-  left_budget: { total: number; months: AnnualPlanLeftBudgetMonth[] };
+  /** `total` includes `moved`, the money moved out of the budget by hand. */
+  left_budget: { total: number; moved: number; months: AnnualPlanLeftBudgetMonth[] };
   totals: {
     free_now: number;
     categories_to_watch: number;
@@ -132,11 +188,14 @@ const scale = (cents: bigint, basisPoints: bigint) => (cents * basisPoints) / 10
  * surplus = planned - actual (negative when overspent):
  * - a category with annual planning adds the surplus to its pool; a positive surplus first refills
  *   the pool back to zero if it was negative, and only the rest is split by the category's routes;
+ *   what is not sent stays in the pool, or leaves the budget when the category does not keep its surplus;
  * - a category without annual planning has no pool: a positive surplus is split by its routes and
  *   whatever is not sent leaves the budget, like an overspent month's deficit does;
  * - routed amounts are floored to the cent (leftover cents stay with the source), reach the
  *   destinations after every source of that month was processed, and money received is never
  *   routed again, so there are no chains or cycles.
+ * One-off moves are applied after the closed months: they take money from the source pool and add
+ * it to the destination pool, or take it out of the budget when there is no destination.
  */
 export const computeAnnualPlan = (input: AnnualPlanComputationInput) => {
   const budgetMonths = new Set(input.budgetMonths);
@@ -145,6 +204,9 @@ export const computeAnnualPlan = (input: AnnualPlanComputationInput) => {
   );
   const plans = input.plans.filter((plan) => categoriesById.has(idKey(plan.categoryId)));
   const plannedIds = new Set(plans.map((plan) => idKey(plan.categoryId)));
+  const keepsSurplus = new Map(
+    plans.map((plan) => [idKey(plan.categoryId), plan.keepSurplus !== false])
+  );
   const routesBySource = new Map<string, RouteDef[]>();
   for (const route of input.routes) {
     if (!categoriesById.has(idKey(route.source))) continue;
@@ -163,6 +225,11 @@ export const computeAnnualPlan = (input: AnnualPlanComputationInput) => {
   const monthRoutedTo = new Map<string, Map<string, bigint>>();
   const monthReceivedFrom = new Map<string, Map<string, bigint>>();
   const leftBudget = new Map<number, Map<string, bigint>>();
+  const keptSurplus = new Map<string, bigint>();
+  const overspent = new Map<string, bigint>();
+  const plannedLeft = new Map<string, bigint>();
+  const addCents = (map: Map<string, bigint>, id: string, amount: bigint) =>
+    map.set(id, (map.get(id) ?? 0n) + amount);
   const plannedOf = (month: number, id: string) =>
     budgetMonths.has(month) ? (input.planned.get(`${month}:${id}`) ?? 0n) : 0n;
   const actualOf = (month: number, id: string) => input.actual.get(`${month}:${id}`) ?? 0n;
@@ -200,7 +267,14 @@ export const computeAnnualPlan = (input: AnnualPlanComputationInput) => {
         const before = pool.get(id) ?? 0n;
         const refill = surplus > 0n && before < 0n ? (surplus < -before ? surplus : -before) : 0n;
         const routedOut = surplus > 0n ? route(month, id, surplus - refill, incoming) : 0n;
-        pool.set(id, before + surplus - routedOut);
+        const left = surplus > 0n && !keepsSurplus.get(id) ? surplus - refill - routedOut : 0n;
+        if (left > 0n) {
+          addTo(leftBudget, month, id, left);
+          addCents(plannedLeft, id, left);
+        }
+        if (surplus > 0n) addCents(keptSurplus, id, surplus - routedOut - left);
+        else if (surplus < 0n) addCents(overspent, id, -surplus);
+        pool.set(id, before + surplus - routedOut - left);
         monthRouted.set(`${month}:${id}`, routedOut);
       } else {
         const routedOut = route(month, id, surplus, incoming);
@@ -216,6 +290,41 @@ export const computeAnnualPlan = (input: AnnualPlanComputationInput) => {
       monthReceived.set(monthKey, (monthReceived.get(monthKey) ?? 0n) + amount);
       addTo(monthReceivedFrom, monthKey, source, amount);
     }
+  }
+
+  const movesOf = new Map<string, AnnualPlanAccount['moves']>();
+  const movedIn = new Map<string, bigint>();
+  const movedOut = new Map<string, bigint>();
+  let movedOutOfBudget = 0n;
+  for (const move of input.moves ?? []) {
+    const source = idKey(move.source);
+    const destination = move.destination === null ? null : idKey(move.destination);
+    if (!plannedIds.has(source) || move.amount <= 0n) continue;
+    if (destination !== null && (!plannedIds.has(destination) || destination === source)) continue;
+    pool.set(source, (pool.get(source) ?? 0n) - move.amount);
+    addCents(movedOut, source, move.amount);
+    const sourceMoves = movesOf.get(source) ?? [];
+    sourceMoves.push({
+      move_id: move.id,
+      category_id: move.destination,
+      amount: -toEuros(move.amount),
+      moved_timestamp: move.timestamp,
+    });
+    movesOf.set(source, sourceMoves);
+    if (destination === null) {
+      movedOutOfBudget += move.amount;
+      continue;
+    }
+    pool.set(destination, (pool.get(destination) ?? 0n) + move.amount);
+    addCents(movedIn, destination, move.amount);
+    const destinationMoves = movesOf.get(destination) ?? [];
+    destinationMoves.push({
+      move_id: move.id,
+      category_id: move.source,
+      amount: toEuros(move.amount),
+      moved_timestamp: move.timestamp,
+    });
+    movesOf.set(destination, destinationMoves);
   }
 
   const byCategory = (map?: Map<string, bigint>) =>
@@ -275,7 +384,12 @@ export const computeAnnualPlan = (input: AnnualPlanComputationInput) => {
         received_from: byCategory(monthReceivedFrom.get(`${month}:${id}`)),
       };
     });
-    const envelope = plan.margin + plannedYear + receivedTotal;
+    const envelope =
+      plan.margin +
+      plannedYear +
+      receivedTotal +
+      (movedIn.get(id) ?? 0n) -
+      (movedOut.get(id) ?? 0n);
 
     let pace: PaceStatus = 'none';
     if (input.currentMonth > 0 && input.currentMonth < 12) {
@@ -304,6 +418,18 @@ export const computeAnnualPlan = (input: AnnualPlanComputationInput) => {
         category_id: BigInt(destination),
         amount: toEuros(amount),
       })),
+      keep_surplus: keepsSurplus.get(id) !== false,
+      account: {
+        margin: toEuros(plan.margin),
+        kept_surplus: toEuros(keptSurplus.get(id) ?? 0n),
+        overspent: toEuros(overspent.get(id) ?? 0n),
+        left_budget: toEuros(plannedLeft.get(id) ?? 0n),
+        received: toEuros(receivedTotal),
+        routed_out: toEuros(routedOutTotal),
+        moves: movesOf.get(id) ?? [],
+        this_month_remaining: toEuros(thisMonthRemaining),
+        free_now: toEuros(freeNow),
+      },
       months,
       _freeNowCents: freeNow,
     };
@@ -342,7 +468,11 @@ export const computeAnnualPlan = (input: AnnualPlanComputationInput) => {
 
   return {
     categories: categories.map(({ _freeNowCents, ...category }) => category),
-    left_budget: { total: toEuros(leftTotal), months: leftMonths },
+    left_budget: {
+      total: toEuros(leftTotal + movedOutOfBudget),
+      moved: toEuros(movedOutOfBudget),
+      months: leftMonths,
+    },
     totals: {
       free_now: toEuros(totals.freeNow),
       categories_to_watch: totals.watch,
@@ -387,9 +517,9 @@ class AnnualPlanService {
       }),
     ]);
     const sourceYear = ownYear ? year : (previousYear?.year ?? null);
-    const [plans, routes] =
+    const [plans, routes, moves] =
       sourceYear === null
-        ? [[], []]
+        ? [[], [], []]
         : await Promise.all([
             dbClient.category_annual_plans.findMany({
               where: { users_user_id: userId, year: sourceYear },
@@ -399,6 +529,13 @@ class AnnualPlanService {
               where: { users_user_id: userId, year: sourceYear },
               orderBy: [{ source_category_id: 'asc' }, { sort_order: 'asc' }],
             }),
+            // Moves belong to the year they were made in
+            ownYear
+              ? dbClient.annual_plan_moves.findMany({
+                  where: { users_user_id: userId, year },
+                  orderBy: [{ moved_timestamp: 'asc' }, { move_id: 'asc' }],
+                })
+              : Promise.resolve([]),
           ]);
     return {
       year,
@@ -408,6 +545,7 @@ class AnnualPlanService {
       plans: plans.map((plan) => ({
         category_id: plan.categories_category_id,
         margin: toEuros(plan.margin_amount),
+        keep_surplus: plan.keep_surplus,
       })),
       // Rows without a destination come from an earlier draft of this feature and are ignored.
       routes: routes.flatMap((route) =>
@@ -421,6 +559,13 @@ class AnnualPlanService {
               },
             ]
       ),
+      moves: moves.map((move) => ({
+        move_id: move.move_id,
+        source_category_id: move.source_category_id,
+        destination_category_id: move.destination_category_id,
+        amount: toEuros(move.amount),
+        moved_timestamp: Number(move.moved_timestamp),
+      })),
     };
   }
 
@@ -447,6 +592,13 @@ class AnnualPlanService {
         );
       }
 
+      const savedPlans = await db.category_annual_plans.findMany({
+        where: { users_user_id: userId, year },
+        select: { categories_category_id: true, keep_surplus: true },
+      });
+      const savedKeep = new Map(
+        savedPlans.map((plan) => [plan.categories_category_id.toString(), plan.keep_surplus])
+      );
       const plans = input.plans.map((plan) => {
         let margin: bigint;
         try {
@@ -456,7 +608,9 @@ class AnnualPlanService {
             'Margins must be nonnegative amounts with at most two decimals.'
           );
         }
-        return { categoryId: toBigIntId(plan.category_id), margin };
+        const categoryId = toBigIntId(plan.category_id);
+        const keepSurplus = plan.keep_surplus ?? savedKeep.get(categoryId.toString()) ?? true;
+        return { categoryId, margin, keepSurplus };
       });
       const routes = input.routes.map((route) => ({
         source: toBigIntId(route.source_category_id),
@@ -464,9 +618,47 @@ class AnnualPlanService {
         percent: route.percent,
       }));
 
+      const moves =
+        input.moves === undefined
+          ? undefined
+          : input.moves.map((move) => {
+              let amount: bigint;
+              try {
+                amount = moneyInCents(move.amount);
+              } catch {
+                amount = 0n;
+              }
+              if (amount <= 0n) {
+                throw APIError.badRequest(
+                  'Moves must be positive amounts with at most two decimals.'
+                );
+              }
+              return {
+                source: toBigIntId(move.source_category_id),
+                destination:
+                  move.destination_category_id === null
+                    ? null
+                    : toBigIntId(move.destination_category_id),
+                amount,
+                timestamp: BigInt(move.moved_timestamp ?? DateTimeUtils.getCurrentUnixTimestamp()),
+              };
+            });
+
       const plannedIds = new Set(plans.map((plan) => plan.categoryId.toString()));
       if (plannedIds.size !== plans.length) {
         throw APIError.badRequest('Each category can only have one margin per year.');
+      }
+      for (const move of moves ?? []) {
+        const source = move.source.toString();
+        const destination = move.destination === null ? null : move.destination.toString();
+        if (!plannedIds.has(source) || (destination !== null && !plannedIds.has(destination))) {
+          throw APIError.badRequest(
+            'Money can only be moved between categories with annual planning.'
+          );
+        }
+        if (source === destination) {
+          throw APIError.badRequest('A category cannot move money to itself.');
+        }
       }
       const referencedIds = new Set([
         ...plannedIds,
@@ -514,6 +706,33 @@ class AnnualPlanService {
         percentBySource.set(source, total);
       }
 
+      if (moves === undefined) {
+        // Older clients do not send moves: drop only the ones that no longer fit the new plans
+        await db.annual_plan_moves.deleteMany({
+          where: {
+            users_user_id: userId,
+            year,
+            OR: [
+              { source_category_id: { notIn: plans.map((plan) => plan.categoryId) } },
+              { destination_category_id: { notIn: plans.map((plan) => plan.categoryId) } },
+            ],
+          },
+        });
+      } else {
+        await db.annual_plan_moves.deleteMany({ where: { users_user_id: userId, year } });
+        if (moves.length) {
+          await db.annual_plan_moves.createMany({
+            data: moves.map((move) => ({
+              users_user_id: userId,
+              year,
+              source_category_id: move.source,
+              destination_category_id: move.destination,
+              amount: move.amount,
+              moved_timestamp: move.timestamp,
+            })),
+          });
+        }
+      }
       await db.category_surplus_routes.deleteMany({ where: { users_user_id: userId, year } });
       await db.category_annual_plans.deleteMany({ where: { users_user_id: userId, year } });
       if (plans.length) {
@@ -523,6 +742,7 @@ class AnnualPlanService {
             categories_category_id: plan.categoryId,
             year,
             margin_amount: plan.margin,
+            keep_surplus: plan.keepSurplus,
           })),
         });
       }
@@ -592,6 +812,14 @@ class AnnualPlanService {
       plans: config.plans.map((plan) => ({
         categoryId: plan.category_id,
         margin: moneyInCents(plan.margin.toFixed(2)),
+        keepSurplus: plan.keep_surplus,
+      })),
+      moves: config.moves.map((move) => ({
+        id: move.move_id,
+        source: move.source_category_id,
+        destination: move.destination_category_id,
+        amount: moneyInCents(move.amount.toFixed(2)),
+        timestamp: move.moved_timestamp,
       })),
       routes: config.routes.map((route) => ({
         source: route.source_category_id,

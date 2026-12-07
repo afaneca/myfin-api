@@ -450,7 +450,8 @@ const userService = {
       async (prismaTx) => {
         const promises = [];
 
-        // Delete annual planning configuration (margins and routes also cascade from categories)
+        // Delete annual planning configuration (margins, routes and moves also cascade from categories)
+        await prismaTx.annual_plan_moves.deleteMany({ where: { users_user_id: userId } });
         await prismaTx.category_surplus_routes.deleteMany({ where: { users_user_id: userId } });
         await prismaTx.category_annual_plans.deleteMany({ where: { users_user_id: userId } });
         await prismaTx.annual_plan_years.deleteMany({ where: { users_user_id: userId } });

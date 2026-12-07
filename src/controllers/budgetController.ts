@@ -153,6 +153,8 @@ const saveAnnualPlanConfigSchema = joi.object({
           .alternatives()
           .try(joi.number().min(0), joi.string().pattern(/^\d+(?:\.\d{1,2})?$/))
           .required(),
+        // Optional so older clients keep the saved value
+        keep_surplus: joi.boolean().optional(),
       })
     )
     .max(1000)
@@ -168,6 +170,22 @@ const saveAnnualPlanConfigSchema = joi.object({
     )
     .max(1000)
     .default([]),
+  // Optional so older clients keep the saved moves; when sent, it replaces them all
+  moves: joi
+    .array()
+    .items(
+      joi.object({
+        source_category_id: annualPlanCategoryId.required(),
+        destination_category_id: annualPlanCategoryId.allow(null).required(),
+        amount: joi
+          .alternatives()
+          .try(joi.number().greater(0), joi.string().pattern(/^\d+(?:\.\d{1,2})?$/))
+          .required(),
+        moved_timestamp: joi.number().integer().min(0).optional(),
+      })
+    )
+    .max(1000)
+    .optional(),
 });
 
 const saveAnnualPlanConfig = async (req, res, next) => {

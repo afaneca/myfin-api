@@ -2,6 +2,7 @@ import { prisma } from '../../../src/config/prisma.js';
 
 export default async () => {
   await prisma.$transaction([
+    prisma.annual_plan_moves.deleteMany(),
     prisma.category_surplus_routes.deleteMany(),
     prisma.category_annual_plans.deleteMany(),
     prisma.annual_plan_years.deleteMany(),

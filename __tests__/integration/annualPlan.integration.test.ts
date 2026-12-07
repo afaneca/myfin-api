@@ -95,7 +95,7 @@ describe('Annual planning', () => {
   test('saves the configuration, bumps the version and rejects stale versions', async () => {
     const saved = await saveExampleConfig();
     expect(saved).toMatchObject({ version: 1, inherited: false });
-    expect(saved.plans).toEqual([{ category_id: leisureId, margin: 250.5 }]);
+    expect(saved.plans).toEqual([{ category_id: leisureId, margin: 250.5, keep_surplus: true }]);
     expect(saved.routes).toEqual([
       { source_category_id: groceriesId, destination_category_id: leisureId, percent: 50 },
     ]);
@@ -158,6 +158,7 @@ describe('Annual planning', () => {
     expect(overview.totals).toMatchObject({ routed: 50 });
     expect(overview.left_budget).toEqual({
       total: 50,
+      moved: 0,
       months: [{ month: 1, amount: 50, categories: [{ category_id: groceriesId, amount: 50 }] }],
     });
   });
@@ -172,6 +173,10 @@ describe('Annual planning', () => {
 
   test('deleting a category removes its margin and routes', async () => {
     await saveExampleConfig();
+    // Budget rows do not cascade, so free the category from January's budget first
+    await prisma.budgets_has_categories.deleteMany({
+      where: { categories_category_id: leisureId },
+    });
     await prisma.categories.delete({ where: { category_id: leisureId } });
     const config = await AnnualPlanService.getConfig(userId, 2026);
     expect(config.plans).toEqual([]);
@@ -186,7 +191,9 @@ describe('Annual planning', () => {
     const categories = await prisma.categories.findMany({ where: { users_user_id: userId } });
     const idOf = (name: string) =>
       categories.find((category) => category.name === name)?.category_id;
-    expect(restored.plans).toEqual([{ category_id: idOf('Leisure'), margin: 250.5 }]);
+    expect(restored.plans).toEqual([
+      { category_id: idOf('Leisure'), margin: 250.5, keep_surplus: true },
+    ]);
     expect(restored.routes).toEqual([
       {
         source_category_id: idOf('Groceries'),
@@ -194,5 +201,111 @@ describe('Annual planning', () => {
         percent: 50,
       },
     ]);
+  });
+
+  const savePlanWithMoves = () =>
+    AnnualPlanService.saveConfig(userId, 2026, {
+      version: 0,
+      plans: [
+        { category_id: groceriesId, margin: 300, keep_surplus: false },
+        { category_id: leisureId, margin: 0 },
+      ],
+      routes: [],
+      moves: [
+        {
+          source_category_id: groceriesId,
+          destination_category_id: leisureId,
+          amount: '60.00',
+          moved_timestamp: 1_790_000_000,
+        },
+        { source_category_id: groceriesId, destination_category_id: null, amount: 15 },
+      ],
+    });
+
+  test('saves whether the surplus is kept and the moves', async () => {
+    const saved = await savePlanWithMoves();
+    expect(saved.plans).toEqual([
+      { category_id: groceriesId, margin: 300, keep_surplus: false },
+      { category_id: leisureId, margin: 0, keep_surplus: true },
+    ]);
+    expect(saved.moves).toHaveLength(2);
+    expect(saved.moves[0]).toMatchObject({
+      source_category_id: groceriesId,
+      destination_category_id: leisureId,
+      amount: 60,
+      moved_timestamp: 1_790_000_000,
+    });
+    expect(saved.moves[1]).toMatchObject({ destination_category_id: null, amount: 15 });
+
+    await UserService.setAnnualPlanningEnabled(userId, true);
+    const overview = await AnnualPlanService.getOverview(userId, 2026, new Date(2026, 1, 15));
+    if (!overview.enabled) throw new Error('expected an enabled overview');
+    const groceries = overview.categories.find((category) => category.name === 'Groceries');
+    const leisure = overview.categories.find((category) => category.name === 'Leisure');
+    // January: groceries kept 0 of its 100 surplus (it does not keep it), then moved 75 away.
+    expect(groceries).toMatchObject({
+      keep_surplus: false,
+      closed_pool: 225,
+      account: { margin: 300, left_budget: 100, kept_surplus: 0 },
+    });
+    expect(leisure).toMatchObject({ closed_pool: 160 });
+    expect(overview.left_budget).toMatchObject({ total: 115, moved: 15 });
+  });
+
+  test('keeps the saved surplus setting and moves when an older client saves without them', async () => {
+    await savePlanWithMoves();
+    const saved = await AnnualPlanService.saveConfig(userId, 2026, {
+      version: 1,
+      plans: [
+        { category_id: groceriesId, margin: 400 },
+        { category_id: leisureId, margin: 0 },
+      ],
+      routes: [],
+    });
+    expect(saved.plans[0]).toMatchObject({ margin: 400, keep_surplus: false });
+    expect(saved.moves).toHaveLength(2);
+
+    // Taking Leisure out of the plan drops the move that went there
+    const trimmed = await AnnualPlanService.saveConfig(userId, 2026, {
+      version: 2,
+      plans: [{ category_id: groceriesId, margin: 400 }],
+      routes: [],
+    });
+    expect(trimmed.moves).toEqual([
+      expect.objectContaining({ destination_category_id: null, amount: 15 }),
+    ]);
+  });
+
+  test('validates moves and does not inherit them', async () => {
+    const save = (moves) =>
+      AnnualPlanService.saveConfig(userId, 2026, {
+        version: 0,
+        plans: [{ category_id: groceriesId, margin: 100 }],
+        routes: [],
+        moves,
+      });
+    await expect(
+      save([{ source_category_id: groceriesId, destination_category_id: leisureId, amount: 1 }])
+    ).rejects.toMatchObject({ code: 400 });
+    await expect(
+      save([{ source_category_id: groceriesId, destination_category_id: groceriesId, amount: 1 }])
+    ).rejects.toMatchObject({ code: 400 });
+    await expect(
+      save([{ source_category_id: groceriesId, destination_category_id: null, amount: 0 }])
+    ).rejects.toMatchObject({ code: 400 });
+
+    await savePlanWithMoves();
+    const next = await AnnualPlanService.getConfig(userId, 2027);
+    expect(next.plans).toHaveLength(2);
+    expect(next.moves).toEqual([]);
+  });
+
+  test('backup and restore keep the moves', async () => {
+    await savePlanWithMoves();
+    const backup = await BackupManager.createBackup(userId);
+    await UserService.restoreUser(userId, JSON.parse(JSON.stringify(backup)));
+    const restored = await AnnualPlanService.getConfig(userId, 2026);
+    expect(restored.plans.map((plan) => plan.keep_surplus)).toEqual([false, true]);
+    expect(restored.moves.map((move) => move.amount)).toEqual([60, 15]);
   });
 });

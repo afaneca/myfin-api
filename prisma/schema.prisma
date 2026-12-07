@@ -111,6 +111,8 @@ model categories {
   annual_plans           category_annual_plans[]
   surplus_routes_out     category_surplus_routes[] @relation("surplus_route_source")
   surplus_routes_in      category_surplus_routes[] @relation("surplus_route_destination")
+  annual_moves_out       annual_plan_moves[]       @relation("annual_move_source")
+  annual_moves_in        annual_plan_moves[]       @relation("annual_move_destination")
 
   @@unique([users_user_id, type, name], map: "uq_name_type_user_id")
   @@index([users_user_id], map: "fk_category_users_idx")
@@ -269,6 +271,7 @@ model users {
   annual_plan_years          annual_plan_years[]
   category_annual_plans      category_annual_plans[]
   category_surplus_routes    category_surplus_routes[]
+  annual_plan_moves          annual_plan_moves[]
 }
 
 model tags {
@@ -355,11 +358,13 @@ model annual_plan_years {
 }
 
 /// Yearly margin (in cents) of a category with annual planning. Having a row enables annual planning for that category.
+/// `keep_surplus` says whether the part of a month's surplus that is not sent elsewhere stays in the category or leaves the budget.
 model category_annual_plans {
   users_user_id          BigInt
   categories_category_id BigInt
   year                   Int
   margin_amount          BigInt     @default(0)
+  keep_surplus           Boolean    @default(true)
   categories             categories @relation(fields: [categories_category_id], references: [category_id], onDelete: Cascade, onUpdate: NoAction, map: "category_annual_plans_category_fk")
   users                  users      @relation(fields: [users_user_id], references: [user_id], onDelete: Cascade, onUpdate: NoAction, map: "category_annual_plans_users_user_id_fk")
 
@@ -385,4 +390,23 @@ model category_surplus_routes {
   @@unique([users_user_id, year, source_category_id, destination_category_id], map: "category_surplus_routes_unique_route")
   @@index([source_category_id], map: "category_surplus_routes_source_idx")
   @@index([destination_category_id], map: "category_surplus_routes_destination_idx")
+}
+
+/// One-off move (in cents) of a planned category's available balance to another planned category,
+/// or out of the budget when the destination is null.
+model annual_plan_moves {
+  move_id                 BigInt      @id @default(autoincrement())
+  users_user_id           BigInt
+  year                    Int
+  source_category_id      BigInt
+  destination_category_id BigInt?
+  amount                  BigInt
+  moved_timestamp         BigInt      @default(0)
+  source                  categories  @relation("annual_move_source", fields: [source_category_id], references: [category_id], onDelete: Cascade, onUpdate: NoAction, map: "annual_plan_moves_source_fk")
+  destination             categories? @relation("annual_move_destination", fields: [destination_category_id], references: [category_id], onDelete: Cascade, onUpdate: NoAction, map: "annual_plan_moves_destination_fk")
+  users                   users       @relation(fields: [users_user_id], references: [user_id], onDelete: Cascade, onUpdate: NoAction, map: "annual_plan_moves_users_user_id_fk")
+
+  @@index([users_user_id, year], map: "annual_plan_moves_user_year_idx")
+  @@index([source_category_id], map: "annual_plan_moves_source_idx")
+  @@index([destination_category_id], map: "annual_plan_moves_destination_idx")
 }

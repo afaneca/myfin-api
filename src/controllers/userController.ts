@@ -191,6 +191,16 @@ const restoreUserSchema = joi.object({
     .items(joi.object().pattern(joi.string(), joi.any()))
     .optional(),
   budget_category_items: joi.array().items(joi.object().pattern(joi.string(), joi.any())).optional(),
+  annual_plan_years: joi.array().items(joi.object().pattern(joi.string(), joi.any())).optional(),
+  category_annual_plans: joi
+    .array()
+    .items(joi.object().pattern(joi.string(), joi.any()))
+    .optional(),
+  category_surplus_routes: joi
+    .array()
+    .items(joi.object().pattern(joi.string(), joi.any()))
+    .optional(),
+  annual_plan_moves: joi.array().items(joi.object().pattern(joi.string(), joi.any())).optional(),
   categories: joi.array().items(joi.object().pattern(joi.string(), joi.any())).required(),
   entities: joi.array().items(joi.object().pattern(joi.string(), joi.any())).required(),
   tags: joi.array().items(joi.object().pattern(joi.string(), joi.any())).required(),
