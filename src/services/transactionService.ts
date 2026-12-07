@@ -861,7 +861,7 @@ const getYearOfFirstTransactionForUser = async (
                                           ORDER BY date_timestamp ASC
                                           LIMIT 1`;
 
-  return result[0].year;
+  return Number(result[0].year);
 };
 
 const getDateTimestampOfFirstTransactionForUser = async (
