@@ -977,6 +977,132 @@ describe('Invest Transaction tests', () => {
     expect(totalUnits).toBe(10);
   });
 
+  test('Deleting a buy clears it from every month it had reached', async () => {
+    await InvestTransactionsService.createTransaction(
+      user.user_id,
+      simpleAsset.asset_id,
+      DateTimeUtils.getUnixTimestampFromDate(new Date(2025, 2, 10)),
+      'buy',
+      1_000,
+      10,
+      0,
+      0,
+      MYFIN.INVEST.TRX_TYPE.BUY as invest_transactions_type
+    );
+    const [trx] = (await InvestTransactionsService.getAllTransactionsForUser(
+      user.user_id
+    )) as Array<{
+      transaction_id: bigint;
+    }>;
+
+    await InvestTransactionsService.deleteTransaction(user.user_id, trx.transaction_id);
+
+    const snapshots = await prisma.invest_asset_evo_snapshot.findMany({
+      where: { invest_assets_asset_id: simpleAsset.asset_id },
+    });
+    expect(snapshots.length).toBeGreaterThan(0);
+    for (const snapshot of snapshots) {
+      expect(Number(snapshot.units)).toBe(0);
+      expect(Number(snapshot.invested_amount)).toBe(0);
+    }
+
+    const statResults = await InvestAssetService.getAssetStatsForUser(user.user_id);
+    const assetResults = statResults.top_performing_assets[0] as InvestAssetWithCalculatedAmounts;
+    expect(Number(assetResults.units)).toBe(0);
+    expect(assetResults.currently_invested_value).toBe(0);
+  });
+
+  test('Moving a buy to another asset clears it from every month of the original asset', async () => {
+    const otherAsset = await InvestAssetService.createAsset(user.user_id, {
+      name: 'Other Savings',
+      type: MYFIN.INVEST.ASSET_TYPE.FIXED_INCOME,
+      ticker: 'EUR2',
+      units: 0,
+      broker: 'BROKER1',
+    });
+
+    await InvestTransactionsService.createTransaction(
+      user.user_id,
+      simpleAsset.asset_id,
+      DateTimeUtils.getUnixTimestampFromDate(new Date(2025, 2, 10)),
+      'buy',
+      1_000,
+      10,
+      0,
+      0,
+      MYFIN.INVEST.TRX_TYPE.BUY as invest_transactions_type
+    );
+    const [trx] = (await InvestTransactionsService.getAllTransactionsForUser(
+      user.user_id
+    )) as Array<{
+      transaction_id: bigint;
+    }>;
+
+    await InvestTransactionsService.updateTransaction(
+      user.user_id,
+      trx.transaction_id,
+      otherAsset.asset_id,
+      DateTimeUtils.getUnixTimestampFromDate(new Date(2025, 2, 10)),
+      'buy',
+      1_000,
+      10,
+      0,
+      0,
+      MYFIN.INVEST.TRX_TYPE.BUY as invest_transactions_type
+    );
+
+    const originalSnapshots = await prisma.invest_asset_evo_snapshot.findMany({
+      where: { invest_assets_asset_id: simpleAsset.asset_id },
+    });
+    for (const snapshot of originalSnapshots) {
+      expect(Number(snapshot.units)).toBe(0);
+      expect(Number(snapshot.invested_amount)).toBe(0);
+    }
+
+    const statResults = await InvestAssetService.getAssetStatsForUser(user.user_id);
+    const totalInvested = statResults.top_performing_assets.reduce(
+      (sum, asset) => sum + (asset as InvestAssetWithCalculatedAmounts).currently_invested_value,
+      0
+    );
+    expect(totalInvested).toBe(1_000);
+  });
+
+  test('A new buy updates units on later valuation months and keeps their value', async () => {
+    await InvestTransactionsService.createTransaction(
+      user.user_id,
+      simpleAsset.asset_id,
+      DateTimeUtils.getUnixTimestampFromDate(new Date(2025, 0, 10)),
+      'buy',
+      1_000,
+      10,
+      0,
+      0,
+      MYFIN.INVEST.TRX_TYPE.BUY as invest_transactions_type
+    );
+    // December is well past the 6-month buffer written by the buys
+    await InvestAssetService.updateAssetValue(user.user_id, simpleAsset.asset_id, 1_200, 12, 2025);
+
+    await InvestTransactionsService.createTransaction(
+      user.user_id,
+      simpleAsset.asset_id,
+      DateTimeUtils.getUnixTimestampFromDate(new Date(2025, 1, 10)),
+      'buy',
+      500,
+      5,
+      0,
+      0,
+      MYFIN.INVEST.TRX_TYPE.BUY as invest_transactions_type
+    );
+
+    const decemberSnapshot = await prisma.invest_asset_evo_snapshot.findFirst({
+      where: { invest_assets_asset_id: simpleAsset.asset_id, month: 12, year: 2025 },
+    });
+    expect(Number(decemberSnapshot.units)).toBe(15);
+    expect(ConvertUtils.convertBigIntegerToFloat(decemberSnapshot.invested_amount)).toBe(1_500);
+    expect(ConvertUtils.convertBigIntegerToFloat(decemberSnapshot.current_value)).toBe(1_200);
+    expect(decemberSnapshot.valuation_source).toBe('observed');
+  });
+
   test('Asset with losses - negative ROI', async () => {
     const YEAR = 2024;
 
