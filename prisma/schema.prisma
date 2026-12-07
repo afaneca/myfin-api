@@ -368,7 +368,8 @@ model category_annual_plans {
   @@index([categories_category_id], map: "category_annual_plans_category_idx")
 }
 
-/// Share of a category's monthly surplus sent to another category, or to savings when the destination is null.
+/// Share of a category's monthly surplus sent to another category. The source does not need a yearly margin;
+/// the destination does. Rows with a null destination come from an earlier draft and are ignored.
 model category_surplus_routes {
   route_id                BigInt      @id @default(autoincrement())
   users_user_id           BigInt

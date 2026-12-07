@@ -71,12 +71,9 @@ describe('computeAnnualPlan', () => {
           { categoryId: 1n, margin: cents(800) },
           { categoryId: 2n, margin: cents(600) },
           { categoryId: 3n, margin: cents(600) },
-          { categoryId: 4n, margin: 0n },
         ],
-        routes: [
-          { source: 4n, destination: 2n, percent: 50 },
-          { source: 4n, destination: null, percent: 50 },
-        ],
+        // Compras Domesticas has no yearly margin: it only sends half of its leftovers.
+        routes: [{ source: 4n, destination: 2n, percent: 50 }],
       })
     );
     const categories = byName(result);
@@ -106,20 +103,16 @@ describe('computeAnnualPlan', () => {
       spent_ytd: 141,
       pace: 'green',
     });
-    expect(categories['Compras Domesticas']).toMatchObject({
-      closed_pool: 0,
-      routed_out: 480,
-      routed_to_savings: 240,
-      routed_to: [
-        { category_id: 2n, amount: 240 },
-        { category_id: null, amount: 240 },
-      ],
-    });
-    expect(result.totals).toMatchObject({
-      routed: 480,
-      set_aside_to_savings: 240,
-      categories_to_watch: 1,
-    });
+    expect(categories['Compras Domesticas']).toBeUndefined();
+    expect(result.left_budget.total).toBe(240);
+    expect(result.left_budget.months).toEqual(
+      [1, 2, 3, 4].map((month) => ({
+        month,
+        amount: 60,
+        categories: [{ category_id: 4n, amount: 60 }],
+      }))
+    );
+    expect(result.totals).toMatchObject({ routed: 240, categories_to_watch: 1 });
   });
 
   test('a good month first refills the source pool, and only the rest is routed', () => {
@@ -160,13 +153,13 @@ describe('computeAnnualPlan', () => {
         ],
         routes: [
           { source: 1n, destination: 2n, percent: 100 },
-          { source: 2n, destination: null, percent: 100 },
+          { source: 2n, destination: 1n, percent: 100 },
         ],
       })
     );
     const categories = byName(result);
-    expect(categories.B).toMatchObject({ received: 100, closed_pool: 100, routed_to_savings: 0 });
-    expect(result.totals.set_aside_to_savings).toBe(0);
+    expect(categories.B).toMatchObject({ received: 100, closed_pool: 100, routed_out: 0 });
+    expect(categories.A).toMatchObject({ received: 0, closed_pool: 0 });
   });
 
   test('an overspent month consumes the pool and is never taken back from destinations', () => {
@@ -230,21 +223,22 @@ describe('computeAnnualPlan', () => {
       baseInput({
         closedMonths: 1,
         currentMonth: 2,
-        categories: [category(1, 'A'), category(2, 'B')],
+        categories: [category(1, 'A'), category(2, 'B'), category(3, 'C')],
         planned: amounts([[1, 1, 0.03]]),
         plans: [
           { categoryId: 1n, margin: 0n },
           { categoryId: 2n, margin: 0n },
+          { categoryId: 3n, margin: 0n },
         ],
         routes: [
           { source: 1n, destination: 2n, percent: 50 },
-          { source: 1n, destination: null, percent: 50 },
+          { source: 1n, destination: 3n, percent: 50 },
         ],
       })
     );
     const categories = byName(result);
     expect(categories.B.closed_pool).toBe(0.01);
-    expect(categories.A.routed_to_savings).toBe(0.01);
+    expect(categories.C.closed_pool).toBe(0.01);
     expect(categories.A.closed_pool).toBe(0.01);
   });
 
@@ -266,69 +260,51 @@ describe('computeAnnualPlan', () => {
     expect(result.categories[0]).toMatchObject({ closed_pool: 100, routed_out: 0 });
   });
 
-  test('tracks money sent to a category excluded from budgets as set aside', () => {
-    const investment = { ...category(9, 'Investimento'), exclude_from_budgets: 1 };
+  test('what categories without annual planning leave unspent and do not send leaves the budget', () => {
     const result = computeAnnualPlan(
       baseInput({
         closedMonths: 2,
         currentMonth: 3,
-        categories: [category(1, 'Compras')],
-        setAsideCategories: [investment],
+        categories: [category(1, 'Groceries'), category(2, 'Leisure'), category(3, 'Fuel')],
         planned: amounts([
           [1, 1, 500],
           [2, 1, 500],
+          [1, 3, 100],
+          [2, 3, 100],
+          [3, 1, 500],
         ]),
         actual: amounts([
           [1, 1, 400],
-          [2, 1, 450],
+          [2, 1, 550],
+          [1, 3, 100],
+          [2, 3, 130],
+          [3, 1, 10],
         ]),
-        plans: [{ categoryId: 1n, margin: 0n }],
-        routes: [
-          { source: 1n, destination: 9n, percent: 60 },
-          { source: 1n, destination: null, percent: 40 },
-        ],
+        plans: [{ categoryId: 2n, margin: 0n }],
+        routes: [{ source: 1n, destination: 2n, percent: 50 }],
       })
     );
+    // Groceries has no pool: January sends 50 and lets 50 go; February's overspending is not taken back.
+    expect(result.categories.map((item) => item.name)).toEqual(['Leisure']);
     expect(result.categories[0]).toMatchObject({
-      closed_pool: 0,
-      routed_out: 150,
-      routed_to: [
-        { category_id: 9n, amount: 90 },
-        { category_id: null, amount: 60 },
+      received: 50,
+      closed_pool: 50,
+      received_from: [{ category_id: 1n, amount: 50 }],
+    });
+    expect(result.left_budget).toEqual({
+      total: -30,
+      months: [
+        { month: 1, amount: 50, categories: [{ category_id: 1n, amount: 50 }] },
+        {
+          month: 2,
+          amount: -80,
+          categories: [
+            { category_id: 3n, amount: -30 },
+            { category_id: 1n, amount: -50 },
+          ],
+        },
       ],
     });
-    expect(result.set_aside).toEqual([
-      {
-        category_id: 9n,
-        name: 'Investimento',
-        color_gradient: null,
-        icon_key: 'category',
-        amount: 90,
-        from: [{ category_id: 1n, amount: 90 }],
-        months: expect.arrayContaining([
-          { month: 1, amount: 60 },
-          { month: 2, amount: 30 },
-          { month: 3, amount: 0 },
-        ]),
-      },
-      expect.objectContaining({ category_id: null, name: null, amount: 60 }),
-    ]);
-    expect(result.totals.set_aside_to_savings).toBe(150);
-  });
-
-  test('ignores routes to categories excluded from budgets that were not loaded', () => {
-    const result = computeAnnualPlan(
-      baseInput({
-        closedMonths: 1,
-        currentMonth: 2,
-        categories: [category(1, 'Compras')],
-        planned: amounts([[1, 1, 100]]),
-        plans: [{ categoryId: 1n, margin: 0n }],
-        routes: [{ source: 1n, destination: 9n, percent: 100 }],
-      })
-    );
-    expect(result.categories[0]).toMatchObject({ closed_pool: 100, routed_out: 0 });
-    expect(result.set_aside).toEqual([]);
   });
 
   test('has no pace before the year starts or in its last month', () => {

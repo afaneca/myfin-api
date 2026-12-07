@@ -80,13 +80,9 @@ describe('Annual planning', () => {
   const saveExampleConfig = () =>
     AnnualPlanService.saveConfig(userId, 2026, {
       version: 0,
-      plans: [
-        { category_id: groceriesId, margin: 0 },
-        { category_id: leisureId, margin: '250.50' },
-      ],
+      plans: [{ category_id: leisureId, margin: '250.50' }],
       routes: [
         { source_category_id: groceriesId, destination_category_id: leisureId, percent: 50 },
-        { source_category_id: groceriesId, destination_category_id: null, percent: 50 },
       ],
     });
 
@@ -99,9 +95,9 @@ describe('Annual planning', () => {
   test('saves the configuration, bumps the version and rejects stale versions', async () => {
     const saved = await saveExampleConfig();
     expect(saved).toMatchObject({ version: 1, inherited: false });
-    expect(saved.plans).toEqual([
-      { category_id: groceriesId, margin: 0 },
-      { category_id: leisureId, margin: 250.5 },
+    expect(saved.plans).toEqual([{ category_id: leisureId, margin: 250.5 }]);
+    expect(saved.routes).toEqual([
+      { source_category_id: groceriesId, destination_category_id: leisureId, percent: 50 },
     ]);
     await expect(saveExampleConfig()).rejects.toMatchObject({ code: 409 });
   });
@@ -130,14 +126,22 @@ describe('Annual planning', () => {
         ],
         [
           { source_category_id: groceriesId, destination_category_id: leisureId, percent: 60 },
-          { source_category_id: groceriesId, destination_category_id: null, percent: 50 },
+          { source_category_id: leisureId, destination_category_id: groceriesId, percent: 50 },
+          { source_category_id: groceriesId, destination_category_id: leisureId, percent: 50 },
         ]
       )
     ).rejects.toMatchObject({ code: 400 });
+    // The destination needs annual planning; the source does not.
     await expect(
       save(
         [{ category_id: groceriesId, margin: 0 }],
         [{ source_category_id: groceriesId, destination_category_id: leisureId, percent: 10 }]
+      )
+    ).rejects.toMatchObject({ code: 400 });
+    await expect(
+      save(
+        [{ category_id: leisureId, margin: 0 }],
+        [{ source_category_id: groceriesId, destination_category_id: excludedId, percent: 10 }]
       )
     ).rejects.toMatchObject({ code: 400 });
   });
@@ -149,45 +153,29 @@ describe('Annual planning', () => {
     if (!overview.enabled) throw new Error('expected an enabled overview');
     const leisure = overview.categories.find((category) => category.name === 'Leisure');
     const groceries = overview.categories.find((category) => category.name === 'Groceries');
-    expect(groceries).toMatchObject({ closed_pool: 0, routed_out: 100, routed_to_savings: 50 });
+    expect(groceries).toBeUndefined();
     expect(leisure).toMatchObject({ received: 50, closed_pool: 400.5 });
-    expect(overview.totals).toMatchObject({ routed: 100, set_aside_to_savings: 50 });
-  });
-
-  test('sends surplus to a category excluded from budgets as money set aside', async () => {
-    await AnnualPlanService.saveConfig(userId, 2026, {
-      version: 0,
-      plans: [{ category_id: groceriesId, margin: 0 }],
-      routes: [
-        { source_category_id: groceriesId, destination_category_id: excludedId, percent: 100 },
-      ],
+    expect(overview.totals).toMatchObject({ routed: 50 });
+    expect(overview.left_budget).toEqual({
+      total: 50,
+      months: [{ month: 1, amount: 50, categories: [{ category_id: groceriesId, amount: 50 }] }],
     });
-    await UserService.setAnnualPlanningEnabled(userId, true);
-    const overview = await AnnualPlanService.getOverview(userId, 2026, new Date(2026, 1, 15));
-    if (!overview.enabled) throw new Error('expected an enabled overview');
-    expect(overview.categories.map((category) => category.name)).toEqual(['Groceries']);
-    expect(overview.set_aside).toEqual([
-      expect.objectContaining({ category_id: excludedId, name: 'Excluded', amount: 100 }),
-    ]);
-    expect(overview.totals).toMatchObject({ routed: 100, set_aside_to_savings: 100 });
   });
 
   test('inherits the previous year until the new year is saved', async () => {
     await saveExampleConfig();
     const next = await AnnualPlanService.getConfig(userId, 2027);
     expect(next).toMatchObject({ version: 0, inherited: true, inherited_from_year: 2026 });
-    expect(next.plans).toHaveLength(2);
-    expect(next.routes).toHaveLength(2);
+    expect(next.plans).toHaveLength(1);
+    expect(next.routes).toHaveLength(1);
   });
 
   test('deleting a category removes its margin and routes', async () => {
     await saveExampleConfig();
     await prisma.categories.delete({ where: { category_id: leisureId } });
     const config = await AnnualPlanService.getConfig(userId, 2026);
-    expect(config.plans.map((plan) => plan.category_id)).toEqual([groceriesId]);
-    expect(config.routes).toEqual([
-      { source_category_id: groceriesId, destination_category_id: null, percent: 50 },
-    ]);
+    expect(config.plans).toEqual([]);
+    expect(config.routes).toEqual([]);
   });
 
   test('backup and restore keep the annual plan', async () => {
@@ -198,10 +186,13 @@ describe('Annual planning', () => {
     const categories = await prisma.categories.findMany({ where: { users_user_id: userId } });
     const idOf = (name: string) =>
       categories.find((category) => category.name === name)?.category_id;
-    expect(restored.plans).toEqual([
-      { category_id: idOf('Groceries'), margin: 0 },
-      { category_id: idOf('Leisure'), margin: 250.5 },
+    expect(restored.plans).toEqual([{ category_id: idOf('Leisure'), margin: 250.5 }]);
+    expect(restored.routes).toEqual([
+      {
+        source_category_id: idOf('Groceries'),
+        destination_category_id: idOf('Leisure'),
+        percent: 50,
+      },
     ]);
-    expect(restored.routes).toHaveLength(2);
   });
 });

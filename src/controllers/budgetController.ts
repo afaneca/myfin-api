@@ -162,7 +162,7 @@ const saveAnnualPlanConfigSchema = joi.object({
     .items(
       joi.object({
         source_category_id: annualPlanCategoryId.required(),
-        destination_category_id: annualPlanCategoryId.allow(null).required(),
+        destination_category_id: annualPlanCategoryId.required(),
         percent: joi.number().integer().min(1).max(100).required(),
       })
     )
