@@ -300,6 +300,75 @@ describe('Annual planning', () => {
     expect(next.moves).toEqual([]);
   });
 
+  test('rejects moves from categories outside the plan and badly formed amounts', async () => {
+    const save = (moves) =>
+      AnnualPlanService.saveConfig(userId, 2026, {
+        version: 0,
+        plans: [
+          { category_id: groceriesId, margin: 100 },
+          { category_id: leisureId, margin: 0 },
+        ],
+        routes: [],
+        moves,
+      });
+    await expect(
+      save([{ source_category_id: excludedId, destination_category_id: groceriesId, amount: 1 }])
+    ).rejects.toMatchObject({ code: 400 });
+    await expect(
+      save([{ source_category_id: groceriesId, destination_category_id: null, amount: -5 }])
+    ).rejects.toMatchObject({ code: 400 });
+    await expect(
+      save([{ source_category_id: groceriesId, destination_category_id: null, amount: '1.234' }])
+    ).rejects.toMatchObject({ code: 400 });
+    // Nothing was saved by the rejected attempts
+    expect(await AnnualPlanService.getConfig(userId, 2026)).toMatchObject({
+      version: 0,
+      moves: [],
+    });
+  });
+
+  test('a stale save with moves changes nothing', async () => {
+    await savePlanWithMoves();
+    await expect(
+      AnnualPlanService.saveConfig(userId, 2026, {
+        version: 0,
+        plans: [{ category_id: groceriesId, margin: 1 }],
+        routes: [],
+        moves: [],
+      })
+    ).rejects.toMatchObject({ code: 409 });
+    const config = await AnnualPlanService.getConfig(userId, 2026);
+    expect(config.version).toBe(1);
+    expect(config.plans).toHaveLength(2);
+    expect(config.moves.map((move) => move.amount)).toEqual([60, 15]);
+  });
+
+  test('an overspent category shows a negative balance in the overview', async () => {
+    await saveExampleConfig();
+    await UserService.setAnnualPlanningEnabled(userId, true);
+    const account = await prisma.accounts.findFirstOrThrow({ where: { users_user_id: userId } });
+    await prisma.transactions.create({
+      data: {
+        date_timestamp: BigInt(new Date(2026, 0, 20).getTime() / 1000),
+        amount: 700_00n,
+        type: MYFIN.TRX_TYPES.EXPENSE,
+        description: 'Holidays',
+        accounts_account_from_id: account.account_id,
+        categories_category_id: leisureId,
+      },
+    });
+    const overview = await AnnualPlanService.getOverview(userId, 2026, new Date(2026, 1, 15));
+    if (!overview.enabled) throw new Error('expected an enabled overview');
+    const leisure = overview.categories.find((category) => category.name === 'Leisure');
+    // 250.50 margin + 50 from Groceries - 600 overspent in January
+    expect(leisure).toMatchObject({
+      received: 50,
+      closed_pool: -299.5,
+      account: { margin: 250.5, overspent: 600, received: 50 },
+    });
+    expect(leisure?.free_now).toBeLessThan(0);
+  });
+
   test('backup and restore keep the moves', async () => {
     await savePlanWithMoves();
     const backup = await BackupManager.createBackup(userId);

@@ -482,6 +482,84 @@ describe('computeAnnualPlan', () => {
     });
     expect(result.left_budget).toMatchObject({ total: 50, moved: 50 });
   });
+
+  test('spending more than the margin makes what is free negative and sends nothing on', () => {
+    const result = computeAnnualPlan(
+      baseInput({
+        categories: [category(1, 'Dining'), category(2, 'Travel')],
+        planned: amounts([...everyMonth(1, 100), ...everyMonth(2, 100)]),
+        actual: amounts([
+          ...monthly(1, [200, 200, 100, 100, 100]),
+          ...monthly(2, [100, 100, 100, 100]),
+        ]),
+        plans: [
+          { categoryId: 1n, margin: cents(100) },
+          { categoryId: 2n, margin: 0n },
+        ],
+        routes: [{ source: 1n, destination: 2n, percent: 50 }],
+      })
+    );
+    const categories = byName(result);
+    expect(categories.Dining).toMatchObject({
+      closed_pool: -100,
+      free_now: -100,
+      account: {
+        margin: 100,
+        kept_surplus: 0,
+        overspent: 200,
+        routed_out: 0,
+        left_budget: 0,
+        this_month_remaining: 0,
+        free_now: -100,
+      },
+    });
+    expect(categories.Travel).toMatchObject({ account: { received: 0 } });
+    expect(result.left_budget.total).toBe(0);
+  });
+
+  test('a move larger than what is free still applies and leaves the source negative', () => {
+    const result = computeAnnualPlan(
+      baseInput({
+        categories: [category(1, 'Dining'), category(2, 'Travel')],
+        planned: amounts([...everyMonth(1, 100), ...everyMonth(2, 100)]),
+        actual: amounts([
+          ...monthly(1, [100, 100, 100, 100, 100]),
+          ...monthly(2, [100, 100, 100, 100, 100]),
+        ]),
+        plans: [
+          { categoryId: 1n, margin: cents(100) },
+          { categoryId: 2n, margin: 0n },
+        ],
+        moves: [{ id: 1n, source: 1n, destination: 2n, amount: cents(250), timestamp: 10 }],
+      })
+    );
+    const categories = byName(result);
+    expect(categories.Dining).toMatchObject({ free_now: -150, account: { free_now: -150 } });
+    expect(categories.Travel).toMatchObject({ free_now: 250 });
+    expect(result.left_budget).toMatchObject({ total: 0, moved: 0 });
+  });
+
+  test('a category that does not keep its surplus still sends its share and lets the rest leave', () => {
+    const result = computeAnnualPlan(
+      baseInput({
+        categories: [category(1, 'Dining'), category(2, 'Travel')],
+        planned: amounts([...everyMonth(1, 100), ...everyMonth(2, 100)]),
+        actual: amounts([...monthly(1, [50, 100, 100, 100]), ...monthly(2, [100, 100, 100, 100])]),
+        plans: [
+          { categoryId: 1n, margin: 0n, keepSurplus: false },
+          { categoryId: 2n, margin: 0n },
+        ],
+        routes: [{ source: 1n, destination: 2n, percent: 40 }],
+      })
+    );
+    const categories = byName(result);
+    expect(categories.Dining).toMatchObject({
+      closed_pool: 0,
+      account: { kept_surplus: 0, routed_out: 20, left_budget: 30 },
+    });
+    expect(categories.Travel).toMatchObject({ closed_pool: 20, account: { received: 20 } });
+    expect(result.left_budget).toMatchObject({ total: 30, moved: 0 });
+  });
 });
 
 describe('getYearProgress', () => {
