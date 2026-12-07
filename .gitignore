@@ -4,3 +4,13 @@ node_modules
 dist
 coverage
 src/generated/prisma
+
+# Local editor and agent settings
+.claude/settings.local.json
+CLAUDE.local.md
+
+# Agent skills installed locally by the Prisma CLI
+.agents/
+.claude/skills/
+.windsurf/
+skills-lock.json

@@ -1,4 +1,11 @@
 import { serializeItems } from './budgetAllocationService.js';
+import {
+  budgetCreditSql,
+  budgetDebitSql,
+  investmentAccountJoinSql,
+  investmentDebitSql,
+  userOwnedTransactionSql,
+} from './budgetSpendSql.js';
 import { performDatabaseRequest, prisma } from '../config/prisma.js';
 import { MYFIN } from '../consts.js';
 import APIError from '../errorHandling/apiError.js';
@@ -295,67 +302,24 @@ class BudgetMatrixService {
           SELECT
             budgets.budget_id,
             transactions.categories_category_id,
-            SUM(IF(transactions.type = ${MYFIN.TRX_TYPES.INCOME}, transactions.amount, 0))
-              AS category_balance_credit,
-            SUM(
-              IF(
-                transactions.type = ${MYFIN.TRX_TYPES.EXPENSE}
-                  OR (
-                    transactions.type = ${MYFIN.TRX_TYPES.TRANSFER}
-                    AND EXISTS (
-                      SELECT 1
-                      FROM accounts excluded_accounts
-                      WHERE excluded_accounts.account_id = transactions.accounts_account_to_id
-                        AND excluded_accounts.users_user_id = ${userId}
-                        AND excluded_accounts.exclude_from_budgets = TRUE
-                    )
-                  ),
-                transactions.amount,
-                0
-              )
-            ) AS category_balance_debit
+            SUM(IF(${budgetCreditSql()}, transactions.amount, 0)) AS category_balance_credit,
+            SUM(IF(${budgetDebitSql(userId)}, transactions.amount, 0)) AS category_balance_debit
           FROM budgets
           INNER JOIN transactions ON (${Prisma.join(budgetDateConditions, ' OR ')})
           WHERE budgets.users_user_id = ${userId}
             AND transactions.categories_category_id IS NOT NULL
-            AND (
-              EXISTS (
-                SELECT 1
-                FROM accounts scoped_account_from
-                WHERE scoped_account_from.account_id = transactions.accounts_account_from_id
-                  AND scoped_account_from.users_user_id = ${userId}
-              )
-              OR EXISTS (
-                SELECT 1
-                FROM accounts scoped_account_to
-                WHERE scoped_account_to.account_id = transactions.accounts_account_to_id
-                  AND scoped_account_to.users_user_id = ${userId}
-              )
-            )
+            AND ${userOwnedTransactionSql(userId)}
           GROUP BY budgets.budget_id, transactions.categories_category_id`,
       dbClient.$queryRaw<RawAmountRow[]>`
           SELECT
             budgets.budget_id,
             transactions.categories_category_id,
-            SUM(IF(transactions.type = ${MYFIN.TRX_TYPES.INCOME}, transactions.amount, 0))
-              AS category_balance_credit,
-            SUM(
-              IF(
-                transactions.type = ${MYFIN.TRX_TYPES.EXPENSE}
-                  OR transactions.type = ${MYFIN.TRX_TYPES.TRANSFER},
-                transactions.amount,
-                0
-              )
-            ) AS category_balance_debit
+            SUM(IF(${budgetCreditSql()}, transactions.amount, 0)) AS category_balance_credit,
+            SUM(IF(${investmentDebitSql()}, transactions.amount, 0)) AS category_balance_debit
           FROM budgets
           INNER JOIN transactions ON (${Prisma.join(budgetDateConditions, ' OR ')})
-          INNER JOIN accounts
-            ON accounts.account_id = transactions.accounts_account_from_id
-            OR accounts.account_id = transactions.accounts_account_to_id
-          WHERE budgets.users_user_id = ${userId}
-            AND accounts.users_user_id = ${userId}
-            AND accounts.type = ${MYFIN.ACCOUNT_TYPES.INVESTING}
-            AND transactions.type != ${MYFIN.TRX_TYPES.TRANSFER}
+          ${investmentAccountJoinSql(userId)}
+            AND budgets.users_user_id = ${userId}
             AND transactions.categories_category_id IS NOT NULL
           GROUP BY budgets.budget_id, transactions.categories_category_id`,
       dbClient.accounts.findMany({
