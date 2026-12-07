@@ -291,6 +291,12 @@ describe('computeAnnualPlan', () => {
       closed_pool: 50,
       received_from: [{ category_id: 1n, amount: 50 }],
     });
+    expect(result.categories[0].months[0]).toMatchObject({
+      received: 50,
+      received_from: [{ category_id: 1n, amount: 50 }],
+      routed_to: [],
+    });
+    expect(result.categories[0].months[1]).toMatchObject({ received: 0, received_from: [] });
     expect(result.left_budget).toEqual({
       total: -30,
       months: [
@@ -303,6 +309,51 @@ describe('computeAnnualPlan', () => {
             { category_id: 1n, amount: -50 },
           ],
         },
+      ],
+    });
+  });
+
+  test('each month lists what it received from and sent to every category', () => {
+    const result = computeAnnualPlan(
+      baseInput({
+        closedMonths: 1,
+        currentMonth: 2,
+        categories: [category(1, 'Groceries'), category(2, 'Leisure'), category(3, 'Travel')],
+        planned: amounts([
+          [1, 1, 500],
+          [1, 2, 100],
+          [1, 3, 100],
+        ]),
+        actual: amounts([
+          [1, 1, 400],
+          [1, 2, 40],
+          [1, 3, 100],
+        ]),
+        plans: [
+          { categoryId: 1n, margin: 0n },
+          { categoryId: 2n, margin: 0n },
+          { categoryId: 3n, margin: 0n },
+        ],
+        routes: [
+          { source: 1n, destination: 3n, percent: 30 },
+          { source: 2n, destination: 3n, percent: 50 },
+          { source: 1n, destination: 2n, percent: 20 },
+        ],
+      })
+    );
+    const categories = byName(result);
+    expect(categories.Travel.months[0]).toMatchObject({
+      received: 60,
+      received_from: [
+        { category_id: 1n, amount: 30 },
+        { category_id: 2n, amount: 30 },
+      ],
+    });
+    expect(categories.Groceries.months[0]).toMatchObject({
+      routed_out: 50,
+      routed_to: [
+        { category_id: 3n, amount: 30 },
+        { category_id: 2n, amount: 20 },
       ],
     });
   });

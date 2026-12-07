@@ -73,6 +73,9 @@ export type AnnualPlanMonth = {
   actual: number;
   routed_out: number;
   received: number;
+  /** Per category, what this month sent to each destination and received from each source. */
+  routed_to: Array<{ category_id: bigint; amount: number }>;
+  received_from: Array<{ category_id: bigint; amount: number }>;
 };
 
 export type AnnualPlanCategory = YearSummaryCategoryInput & {
@@ -157,6 +160,8 @@ export const computeAnnualPlan = (input: AnnualPlanComputationInput) => {
   const routedTo = new Map<string, Map<string, bigint>>();
   const monthRouted = new Map<string, bigint>();
   const monthReceived = new Map<string, bigint>();
+  const monthRoutedTo = new Map<string, Map<string, bigint>>();
+  const monthReceivedFrom = new Map<string, Map<string, bigint>>();
   const leftBudget = new Map<number, Map<string, bigint>>();
   const plannedOf = (month: number, id: string) =>
     budgetMonths.has(month) ? (input.planned.get(`${month}:${id}`) ?? 0n) : 0n;
@@ -166,7 +171,12 @@ export const computeAnnualPlan = (input: AnnualPlanComputationInput) => {
     innerMap.set(inner, (innerMap.get(inner) ?? 0n) + amount);
     map.set(outer, innerMap);
   };
-  const route = (id: string, routable: bigint, incoming: Array<[string, string, bigint]>) => {
+  const route = (
+    month: number,
+    id: string,
+    routable: bigint,
+    incoming: Array<[string, string, bigint]>,
+  ) => {
     let routedOut = 0n;
     if (routable <= 0n) return routedOut;
     for (const definition of routesBySource.get(id) ?? []) {
@@ -175,6 +185,7 @@ export const computeAnnualPlan = (input: AnnualPlanComputationInput) => {
       routedOut += amount;
       const destination = idKey(definition.destination);
       addTo(routedTo, id, destination, amount);
+      addTo(monthRoutedTo, `${month}:${id}`, destination, amount);
       incoming.push([destination, id, amount]);
     }
     return routedOut;
@@ -188,11 +199,11 @@ export const computeAnnualPlan = (input: AnnualPlanComputationInput) => {
       if (plannedIds.has(id)) {
         const before = pool.get(id) ?? 0n;
         const refill = surplus > 0n && before < 0n ? (surplus < -before ? surplus : -before) : 0n;
-        const routedOut = surplus > 0n ? route(id, surplus - refill, incoming) : 0n;
+        const routedOut = surplus > 0n ? route(month, id, surplus - refill, incoming) : 0n;
         pool.set(id, before + surplus - routedOut);
         monthRouted.set(`${month}:${id}`, routedOut);
       } else {
-        const routedOut = route(id, surplus, incoming);
+        const routedOut = route(month, id, surplus, incoming);
         if (routedOut > 0n) monthRouted.set(`${month}:${id}`, routedOut);
         const left = surplus - routedOut;
         if (left !== 0n) addTo(leftBudget, month, id, left);
@@ -203,8 +214,14 @@ export const computeAnnualPlan = (input: AnnualPlanComputationInput) => {
       addTo(received, destination, source, amount);
       const monthKey = `${month}:${destination}`;
       monthReceived.set(monthKey, (monthReceived.get(monthKey) ?? 0n) + amount);
+      addTo(monthReceivedFrom, monthKey, source, amount);
     }
   }
+
+  const byCategory = (map?: Map<string, bigint>) =>
+    [...(map?.entries() ?? [])]
+      .map(([categoryId, amount]) => ({ category_id: BigInt(categoryId), amount: toEuros(amount) }))
+      .sort((a, b) => b.amount - a.amount);
 
   const monthBp = toBasisPoints(input.monthFraction);
   const yearBp = toBasisPoints(input.yearFraction);
@@ -254,6 +271,8 @@ export const computeAnnualPlan = (input: AnnualPlanComputationInput) => {
         actual: toEuros(actual),
         routed_out: toEuros(monthRouted.get(`${month}:${id}`) ?? 0n),
         received: toEuros(monthReceived.get(`${month}:${id}`) ?? 0n),
+        routed_to: byCategory(monthRoutedTo.get(`${month}:${id}`)),
+        received_from: byCategory(monthReceivedFrom.get(`${month}:${id}`)),
       };
     });
     const envelope = plan.margin + plannedYear + receivedTotal;
