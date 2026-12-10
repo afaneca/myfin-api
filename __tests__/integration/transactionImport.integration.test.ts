@@ -159,6 +159,67 @@ describe('Transaction import', () => {
     expect(await countTransactions(me.user.user_id)).toBe(2);
   });
 
+  test('importing an expense and a transfer again saves nothing', async () => {
+    const addAccount = async (name: string) =>
+      Number(
+        (
+          await AccountService.createAccount(
+            {
+              name,
+              type: MYFIN.ACCOUNT_TYPES.SAVINGS,
+              description: '',
+              status: MYFIN.ACCOUNT_STATUS.ACTIVE,
+              exclude_from_budgets: false,
+              current_balance: 0,
+              users_user_id: me.user.user_id,
+            },
+            me.user.user_id
+          )
+        ).account_id
+      );
+    const savings = await addAccount('Savings');
+    const brokerage = await addAccount('Brokerage');
+    await TransactionService.createTransaction(me.user.user_id, {
+      account_from_id: BigInt(me.accountId),
+      account_to_id: BigInt(savings),
+      amount: 50,
+      category_id: null,
+      date_timestamp: DAY,
+      description: 'To savings',
+      entity_id: null,
+      is_essential: false,
+      tags: [],
+      type: MYFIN.TRX_TYPES.TRANSFER,
+    });
+    const row = (n: number, accountToId: number | null): ImportRow => ({
+      row: n,
+      dateTimestamp: DAY,
+      amount: 50,
+      description: accountToId ? 'To brokerage' : 'Groceries',
+      accountFromId: me.accountId,
+      accountToId,
+      categoryId: null,
+      entityId: null,
+      isEssential: false,
+      tagNames: [],
+    });
+    const rows = [row(1, null), row(2, brokerage)];
+
+    const first = await TransactionImportService.importTransactions(
+      me.user.user_id,
+      me.accountId,
+      rows
+    );
+    expect(first.toImport.map((r) => r.row)).toEqual([2]);
+    const retry = await TransactionImportService.importTransactions(
+      me.user.user_id,
+      me.accountId,
+      rows
+    );
+    expect(retry.createdIds).toEqual([]);
+    expect(await countTransactions(me.user.user_id)).toBe(2);
+  });
+
   test("refuses to import into another user's account", async () => {
     await expect(
       TransactionImportService.importTransactions(me.user.user_id, other.accountId, [

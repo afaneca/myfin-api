@@ -66,12 +66,14 @@ const sameText = (a: string, b: string) =>
  * A row repeats:
  * - an existing transaction with the same amount and accounts (see sameAccounts) within a day and
  *   a half of it, since other imports keep a time of day. Each existing transaction matches one
- *   row at most, and the closest row-transaction pairs of the whole batch are matched first;
+ *   row at most. The closest row-transaction pairs of the whole batch are matched first, and
+ *   between equally close pairs, the one whose accounts are exactly the same;
  * - otherwise, an earlier row of the batch with the same date, amount, accounts and description,
  *   as when two screenshots overlap.
  *
- * Matching the closest pairs first makes retries safe: a transaction an earlier import saved has
- * exactly its row's date, so it goes back to that row and can't be taken by a similar row nearby.
+ * This makes retries of the same import safe in practice: a transaction an earlier import saved has
+ * exactly its row's date and accounts, so it goes back to that row and not to a similar one nearby.
+ * It is still best effort, not a guarantee: in rare combinations a retry can add a row again.
  * A row's notDuplicateOf and keepRepeatedRow only set aside the matches the user reviewed, so
  * rows imported again are flagged against the copies the first import saved.
  */
@@ -88,9 +90,17 @@ export const matchDuplicates = (
           sameAccounts(row, trx) &&
           Math.abs(trx.dateTimestamp - row.dateTimestamp) <= DUPLICATE_WINDOW_SECONDS
       )
-      .map((trx) => ({ row, rowIndex, trx, gap: Math.abs(trx.dateTimestamp - row.dateTimestamp) }))
+      .map((trx) => ({
+        row,
+        rowIndex,
+        trx,
+        gap: Math.abs(trx.dateTimestamp - row.dateTimestamp),
+        // 0 when both accounts are the same, 1 when the two only share one account
+        looseness:
+          trx.accountFromId === row.accountFromId && trx.accountToId === row.accountToId ? 0 : 1,
+      }))
   );
-  pairs.sort((a, b) => a.gap - b.gap || a.rowIndex - b.rowIndex);
+  pairs.sort((a, b) => a.gap - b.gap || a.looseness - b.looseness || a.rowIndex - b.rowIndex);
 
   const matches = new Map<number, Duplicate>();
   const used = new Set<number>();

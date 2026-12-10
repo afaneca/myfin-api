@@ -149,7 +149,8 @@ in a single database transaction. It's meant for rows an app read from a screens
 web app, it applies the user's rules, and rows that look like a transaction already in MyFin (same amount and account,
 within a day and a half) or repeat an earlier row of the same import are skipped, unless the user confirms a row is
 different from the transaction it was flagged against. That only covers the flagged transaction, so retrying an import
-never saves a row twice.
+skips the rows it already saved. Duplicate matching is best effort: in rare cases a retry can still add a row again, and
+the result lists every created transaction by id so it can be deleted.
 Both tools show each account's balance before and after; given the current balance the banking app shows
 (`bank_balance`), they also say whether MyFin's balance after the import matches it and by how much it differs, so the
 app can point out transactions that may be missing. Write tools can't delete accounts,

@@ -162,4 +162,18 @@ describe('matchDuplicates', () => {
     expect(matchedTrx(retry, 1)).toBe(1);
     expect(matchedTrx(retry, 2)).toBe(2);
   });
+
+  test('a saved row goes back to the row with the same accounts, not one that only shares one', () => {
+    // Row 1 is an expense, row 2 a transfer to Brokerage (40); MyFin has a transfer to Savings (30)
+    const rows = [row(1), row(2, transfer(40))];
+    const savings = existing(1, '2026-12-01', transfer(30));
+    const first = matchDuplicates(rows, [savings]);
+    expect(matchedTrx(first, 1)).toBe(1);
+    expect(first.has(2)).toBe(false);
+    // Both rows are as close to row 2's saved copy, which goes back to row 2 (same accounts)
+    const copy = existing(2, '2026-12-01', transfer(40));
+    const retry = matchDuplicates(rows, [copy, savings]);
+    expect(matchedTrx(retry, 1)).toBe(1);
+    expect(matchedTrx(retry, 2)).toBe(2);
+  });
 });
