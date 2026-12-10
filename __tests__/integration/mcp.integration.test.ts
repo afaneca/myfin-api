@@ -4,7 +4,6 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 import { prisma } from '../../src/config/prisma.js';
 import { computeS256Challenge, hashToken } from '../../src/mcp/oauth/tokenCrypto.js';
-import { balanceUntil, loadStoredTransactions } from '../../src/mcp/tools/transactionImport.js';
 import AccountService from '../../src/services/accountService.js';
 import AnnualPlanService from '../../src/services/annualPlanService.js';
 import McpAuthService from '../../src/services/mcpAuthService.js';
@@ -1298,7 +1297,6 @@ describe('MCP transaction import', () => {
       description: 'Salary',
       account_to_id: accountId,
     });
-    // Recorded in MyFin, but after the day of the bank balance below
     await result(client, 'create_transaction', {
       type: 'expense',
       amount: 40.25,
@@ -1333,64 +1331,14 @@ describe('MCP transaction import', () => {
       rows,
       bank_balance: 939.85,
     });
-    expect(matches.bank_check).toMatchObject({ status: 'matches', discrepancy: 0, as_of: null });
-
-    // The balance on Aug 10 doesn't include the expense of Aug 20
-    const dated = await result(client, 'preview_transaction_import', {
+    expect(matches.bank_check).toMatchObject({ status: 'matches', discrepancy: 0 });
+    const differs = await result(client, 'preview_transaction_import', {
       account_id: accountId,
       rows,
-      bank_balance: 975.1,
-      bank_balance_date: '2026-08-10',
+      bank_balance: 934.85,
     });
-    expect(dated.bank_check).toMatchObject({
-      as_of: '2026-08-10',
-      myfin_balance: 980.1,
-      discrepancy: -5,
-      status: 'differs',
-    });
-    expect(dated.bank_check.summary).toContain('the bank shows 5 less than MyFin');
-    expect(dated.bank_check.notes.join(' ')).toContain('1 transaction(s) dated after');
-
-    // Stored at 23:00 UTC on Aug 10: still Aug 10 in UTC, already Aug 11 in Lisbon (UTC+1)
-    const nextDay = (
-      await result(client, 'create_transaction', {
-        type: 'expense',
-        amount: 7,
-        date: '2026-08-11',
-        description: 'Next day',
-        account_from_id: accountId,
-      })
-    ).transaction;
-    await prisma.transactions.update({
-      where: { transaction_id: BigInt(nextDay.transaction_id) },
-      data: { date_timestamp: Date.UTC(2026, 7, 10, 23) / 1000 },
-    });
-    const boundary = (timezone?: string) =>
-      result(client, 'preview_transaction_import', {
-        account_id: accountId,
-        rows,
-        bank_balance: 980.1,
-        bank_balance_date: '2026-08-10',
-        ...(timezone ? { timezone } : {}),
-      });
-    const lisbon = await boundary('Europe/Lisbon');
-    expect(lisbon.bank_check).toMatchObject({
-      myfin_balance: 980.1,
-      status: 'matches',
-      timezone: 'Europe/Lisbon',
-    });
-    expect(lisbon.bank_check.notes.join(' ')).toContain('2 transaction(s) dated after');
-    const inUtc = await boundary('UTC');
-    expect(inUtc.bank_check).toMatchObject({ myfin_balance: 973.1, discrepancy: 7 });
-    expect(inUtc.bank_check.notes.join(' ')).toContain('1 transaction(s) dated after');
-    await result(client, 'delete_transaction', { transaction_id: nextDay.transaction_id });
-
-    const refused = await callTool(client, 'preview_transaction_import', {
-      account_id: accountId,
-      rows,
-      bank_balance_date: '2026-08-10',
-    });
-    expect(refused.isError).toBe(true);
+    expect(differs.bank_check).toMatchObject({ discrepancy: -5, status: 'differs' });
+    expect(differs.bank_check.summary).toContain('the bank shows 5 less than MyFin');
 
     const imported = await result(client, 'import_transactions', {
       account_id: accountId,
@@ -1403,24 +1351,6 @@ describe('MCP transaction import', () => {
     await client.close();
   });
 
-  test("the bank check's balance up to now equals MyFin's own recalculation", async () => {
-    const { user, client } = await connect('mcp-import-recalc', true);
-    const accounts = await prisma.accounts.findMany({ where: { users_user_id: user.user_id } });
-    expect(accounts.length).toBeGreaterThan(0);
-    for (const account of accounts) {
-      await AccountService.recalculateAndSetAccountBalance(user.user_id, account.account_id);
-      const now = Math.floor(Date.now() / 1000);
-      const stored = await loadStoredTransactions(user.user_id, Number(account.account_id));
-      const { current_balance } = await prisma.accounts.findUniqueOrThrow({
-        where: { account_id: account.account_id },
-      });
-      expect(balanceUntil(Number(account.account_id), stored, now + 1).cents).toBe(
-        Number(current_balance)
-      );
-    }
-    await client.close();
-  });
-
   test('the preview shows exactly the balances the import then produces', async () => {
     const { user, client } = await connect('mcp-import-property', true, false);
     // A small seeded generator, so a failure can be replayed
@@ -1430,17 +1360,6 @@ describe('MCP transaction import', () => {
       return seed / 2_147_483_648;
     };
     const pick = <T>(items: T[]) => items[Math.floor(random() * items.length)];
-    const zones = [
-      'UTC',
-      'Europe/Lisbon',
-      'America/New_York',
-      'Pacific/Honolulu',
-      'Asia/Tokyo',
-      'Pacific/Auckland',
-      'Pacific/Kiritimati',
-      'America/Santiago',
-      'America/Havana',
-    ];
     const day = 24 * 60 * 60;
     const iso = (offsetDays: number) =>
       new Date(Date.now() + offsetDays * day * 1000).toISOString().slice(0, 10);
@@ -1479,14 +1398,11 @@ describe('MCP transaction import', () => {
         type: pick(['expense', 'income']),
       }));
       if (random() < 0.3) rows.push({ ...rows[0] });
-      const args: Record<string, unknown> = {
+      const args = {
         account_id: accountId,
         rows,
         bank_balance: Math.round(random() * 100_000) / 100,
-        timezone: pick(zones),
       };
-      if (random() < 0.7)
-        args.bank_balance_date = pick([...rows.map((r) => r.date), iso(0), iso(-1)]);
 
       const preview = await result(client, 'preview_transaction_import', args);
       const imported = await result(client, 'import_transactions', args);

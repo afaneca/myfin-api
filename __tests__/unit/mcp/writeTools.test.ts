@@ -69,8 +69,8 @@ describe('helpers', () => {
     expect(hasAtMostTwoDecimals(12.345)).toBe(false);
   });
 
-  test('dates become noon UTC so the day never shifts', () => {
-    expect(dateToTimestamp('2026-03-01')).toBe(Date.UTC(2026, 2, 1, 12) / 1000);
+  test('dates are stored at 09:00 UTC, like a date picked in the web app', () => {
+    expect(dateToTimestamp('2026-03-01')).toBe(Date.UTC(2026, 2, 1, 9) / 1000);
   });
 
   test('accounts must match the transaction type', () => {

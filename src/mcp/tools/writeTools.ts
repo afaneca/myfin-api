@@ -56,10 +56,10 @@ export const positiveMoneySchema = moneySchema.refine((value) => value > 0, {
   message: 'Must be greater than 0',
 });
 
-/** YYYY-MM-DD to unix seconds at 12:00 UTC, so the day is the same in every timezone. */
+/** YYYY-MM-DD to unix seconds at 09:00 UTC, the time the web app stores a picked date at. */
 export const dateToTimestamp = (date: string) => {
   const [year, month, day] = date.split('-').map(Number);
-  return Date.UTC(year, month - 1, day, 12) / 1000;
+  return Date.UTC(year, month - 1, day, 9) / 1000;
 };
 
 export const dateSchema = z
