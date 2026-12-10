@@ -15,6 +15,7 @@ import { getMcpConfig, protectedResourceMetadataUrl } from './config.js';
 import { InternalApiError, createInternalApi } from './internalApi.js';
 import { UNTRUSTED_TEXT_NOTE } from './tools/format.js';
 import { readTools } from './tools/readTools.js';
+import { transactionImportTools } from './tools/transactionImport.js';
 import { type McpToolDefinition, type ToolContext, ToolInputError } from './tools/types.js';
 import { writeTools } from './tools/writeTools.js';
 
@@ -24,7 +25,11 @@ const { version } = require('../../package.json');
 /** How long clients may cache tools/list. Short, so access mode changes apply within a minute. */
 export const TOOL_LIST_TTL_MS = 60_000;
 
-export const allTools: McpToolDefinition[] = [...readTools, ...writeTools];
+export const allTools: McpToolDefinition[] = [
+  ...readTools,
+  ...writeTools,
+  ...transactionImportTools,
+];
 export const writeToolNames = new Set(
   allTools.filter((tool) => tool.access === 'write').map((tool) => tool.name)
 );

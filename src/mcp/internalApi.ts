@@ -19,6 +19,7 @@ export const MCP_READ_ROUTES = new Set<RouteKey>([
   'GET /trxs/filteredByPage/:page',
   'GET /trxs/inMonthAndCategory',
   'POST /trxs/auto-cat-trx',
+  'POST /trxs/import/step1',
   'GET /budgets/list/summary',
   'GET /budgets/filteredByPage/:page',
   'GET /budgets/:id',
@@ -43,6 +44,7 @@ export const MCP_READ_ROUTES = new Set<RouteKey>([
  */
 export const MCP_WRITE_ROUTES = new Set<RouteKey>([
   'POST /trxs/step1',
+  'POST /trxs/import/step2',
   'PUT /trxs/',
   'DELETE /trxs/',
   'POST /cats/',

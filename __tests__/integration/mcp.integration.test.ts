@@ -35,6 +35,7 @@ const READ_TOOLS = [
   'get_investments',
   'list_goals',
   'suggest_category',
+  'preview_transaction_import',
 ];
 
 const WRITE_TOOLS = [
@@ -49,6 +50,7 @@ const WRITE_TOOLS = [
   'set_year_plan_route',
   'move_year_plan_money',
   'update_asset_value',
+  'import_transactions',
 ];
 
 let server: Server;
@@ -268,6 +270,9 @@ describe('MCP OAuth flow and read tools', () => {
     const categoryId = lookups.categories[0].category_id;
     const budgets = (await callTool(client, 'list_budgets')).structuredContent;
     const budgetId = budgets.budgets[0].budget_id;
+    const account = await prisma.accounts.findFirstOrThrow({
+      where: { users_user_id: user.user_id },
+    });
 
     const args: Record<string, Record<string, unknown>> = {
       search_transactions: { page_size: 5 },
@@ -278,6 +283,10 @@ describe('MCP OAuth flow and read tools', () => {
       get_category_trend: { category_id: categoryId },
       get_yearly_totals: { year },
       suggest_category: { description: 'Monthly wage', amount: 10, type: 'income' },
+      preview_transaction_import: {
+        account_id: Number(account.account_id),
+        rows: [{ date: '2026-11-19', description: 'Lunch', amount: 9, type: 'expense' }],
+      },
     };
     for (const name of READ_TOOLS) {
       const result = await callTool(client, name, args[name] ?? {});
@@ -1042,4 +1051,234 @@ describe('MCP write tools', () => {
     ).toEqual(victimSnapshots);
     await client.close();
   });
+});
+
+describe('MCP transaction import', () => {
+  const connect = async (username: string, allowChanges: boolean, withDemoData = true) => {
+    const owner = await createUser(username, withDemoData);
+    await enableMcp(owner.session);
+    const { tokens } = await connectApp(owner.session, allowChanges);
+    const client = await mcpClient(tokens.access_token);
+    return { ...owner, tokens, client };
+  };
+
+  const result = async (client: Client, name: string, args: Record<string, unknown>) => {
+    const res = await callTool(client, name, args);
+    expect(res.isError, `${name}: ${JSON.stringify(res.content)}`).toBeFalsy();
+    return res.structuredContent;
+  };
+
+  const firstAccount = (userId: bigint) =>
+    prisma.accounts.findFirstOrThrow({
+      where: { users_user_id: userId },
+      orderBy: { account_id: 'asc' },
+    });
+
+  const accountTrxCount = (accountId: bigint) =>
+    prisma.transactions.count({
+      where: {
+        OR: [{ accounts_account_from_id: accountId }, { accounts_account_to_id: accountId }],
+      },
+    });
+
+  test('preview changes nothing; import applies rules, skips duplicates unless asked', async () => {
+    const log = vi.spyOn(console, 'log');
+    const { user, session, client } = await connect('mcp-importer', true);
+    const account = await firstAccount(user.user_id);
+    const accountId = Number(account.account_id);
+    const category = await prisma.categories.findFirstOrThrow({
+      where: { users_user_id: user.user_id },
+    });
+    const entity = await prisma.entities.findFirstOrThrow({
+      where: { users_user_id: user.user_id },
+    });
+    const rule = await sessionFetch(session, 'POST', '/rules/', {
+      matcher_description_operator: 'CONTAINS',
+      matcher_description_value: 'Coffee Corner',
+      assign_category_id: Number(category.category_id),
+      assign_entity_id: Number(entity.entity_id),
+    });
+    expect(rule.status).toBe(200);
+
+    const existing = (
+      await result(client, 'create_transaction', {
+        type: 'expense',
+        amount: 42.1,
+        date: '2026-11-20',
+        description: 'Supermarket',
+        account_from_id: accountId,
+      })
+    ).transaction;
+
+    const rows = [
+      { date: '2026-11-19', description: 'Coffee Corner Lisbon', amount: 3.17, type: 'expense' },
+      { date: '2026-11-20', description: 'SUPERMARKET 123', amount: 42.1, type: 'expense' },
+      { date: '2026-11-21', description: 'Refund', amount: 10.03, type: 'income' },
+    ];
+    const countBefore = await prisma.transactions.count();
+    const balanceBefore = (await firstAccount(user.user_id)).current_balance;
+
+    const preview = await result(client, 'preview_transaction_import', {
+      account_id: accountId,
+      rows,
+    });
+    expect(await prisma.transactions.count()).toBe(countBefore);
+    expect((await firstAccount(user.user_id)).current_balance).toBe(balanceBefore);
+    expect(preview).toMatchObject({ to_import: 2, possible_duplicates: 1 });
+    expect(preview.rows[0]).toMatchObject({
+      row: 1,
+      type: 'expense',
+      category: { id: Number(category.category_id), name: category.name },
+      entity: { id: Number(entity.entity_id), name: entity.name },
+      account_from: { id: accountId, name: account.name },
+      possible_duplicate: null,
+      will_import: true,
+    });
+    expect(preview.rows[0].matched_rule_id).toBeGreaterThan(0);
+    expect(preview.rows[1]).toMatchObject({
+      possible_duplicate: { transaction_id: existing.transaction_id, amount: 42.1 },
+      will_import: false,
+    });
+    expect(preview.rows[2]).toMatchObject({ type: 'income', account_to: { id: accountId } });
+
+    log.mockClear();
+    const imported = await result(client, 'import_transactions', { account_id: accountId, rows });
+    expect(imported.imported).toBe(2);
+    expect(imported.skipped_duplicates.map((r: Json) => r.row)).toEqual([2]);
+    expect(await prisma.transactions.count()).toBe(countBefore + 2);
+    const [coffee, refund] = imported.created;
+    expect(coffee.row).toBe(1);
+    const storedCoffee = await prisma.transactions.findUniqueOrThrow({
+      where: { transaction_id: BigInt(coffee.transaction_id) },
+    });
+    expect(storedCoffee).toMatchObject({
+      amount: 317n,
+      type: 'E',
+      description: 'Coffee Corner Lisbon',
+      categories_category_id: category.category_id,
+      entities_entity_id: entity.entity_id,
+      accounts_account_from_id: account.account_id,
+    });
+    expect(refund).toMatchObject({ row: 3, type: 'income' });
+    const balanceAfter = (await firstAccount(user.user_id)).current_balance;
+    expect(balanceAfter).toBe(balanceBefore - 317n + 1003n);
+    expect(imported.balances).toEqual([
+      { account_id: accountId, name: account.name, balance: Number(balanceAfter) / 100 },
+    ]);
+    const audit = log.mock.calls.map((c) => String(c[0])).filter((l) => l.includes('MCP write'));
+    expect(audit.at(-1)).toContain('tool=import_transactions outcome=ok');
+    expect(audit.at(-1)).toContain(`record=account ${accountId} created 2 skipped 1`);
+    expect(audit.at(-1)).not.toContain('Coffee');
+
+    // The same rows again: all look like duplicates now, unless a row asks to be included
+    const again = await result(client, 'import_transactions', {
+      account_id: accountId,
+      rows: rows.map((r, i) => (i === 1 ? { ...r, include_duplicate: true } : r)),
+    });
+    expect(again.imported).toBe(1);
+    expect(again.created[0]).toMatchObject({ row: 2, description: 'SUPERMARKET 123' });
+    expect(again.skipped_duplicates.map((r: Json) => r.row)).toEqual([1, 3]);
+    expect(await prisma.transactions.count()).toBe(countBefore + 3);
+    log.mockRestore();
+    await client.close();
+  });
+
+  test('read-only grants can preview but not import', async () => {
+    const { user, tokens, client } = await connect('mcp-import-reader', false);
+    const accountId = Number((await firstAccount(user.user_id)).account_id);
+    const rows = [{ date: '2026-11-19', description: 'Lunch', amount: 9, type: 'expense' }];
+    const names = (await client.listTools()).tools.map((t) => t.name);
+    expect(names).toContain('preview_transaction_import');
+    expect(names).not.toContain('import_transactions');
+    await result(client, 'preview_transaction_import', { account_id: accountId, rows });
+
+    const count = await prisma.transactions.count();
+    const call = await postMcp(tokens.access_token, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'import_transactions', arguments: { account_id: accountId, rows } },
+    });
+    expect(call.status).toBe(403);
+    expect(await prisma.transactions.count()).toBe(count);
+    await client.close();
+  });
+
+  test("user A can't import into user B's account or use B's categories", async () => {
+    const victim = await createUser('mcp-import-victim', true);
+    const { user, client } = await connect('mcp-import-attacker', true);
+    const victimAccount = await firstAccount(victim.user.user_id);
+    const victimCategory = await prisma.categories.findFirstOrThrow({
+      where: { users_user_id: victim.user.user_id },
+    });
+    const ownAccountId = Number((await firstAccount(user.user_id)).account_id);
+    const rows = [{ date: '2026-11-19', description: 'Lunch', amount: 9, type: 'expense' }];
+    const count = await prisma.transactions.count();
+    const victimBalance = victimAccount.current_balance;
+
+    for (const tool of ['preview_transaction_import', 'import_transactions']) {
+      const intoVictim = await callTool(client, tool, {
+        account_id: Number(victimAccount.account_id),
+        rows,
+      });
+      expect(intoVictim.isError, tool).toBe(true);
+      const withVictimCategory = await callTool(client, tool, {
+        account_id: ownAccountId,
+        rows: [{ ...rows[0], category_id: Number(victimCategory.category_id) }],
+      });
+      expect(withVictimCategory.isError, tool).toBe(true);
+      expect(JSON.stringify(withVictimCategory.content)).toContain('Unknown category id');
+      const transferToVictim = await callTool(client, tool, {
+        account_id: ownAccountId,
+        rows: [{ ...rows[0], transfer_account_id: Number(victimAccount.account_id) }],
+      });
+      expect(transferToVictim.isError, tool).toBe(true);
+    }
+    expect(await prisma.transactions.count()).toBe(count);
+    expect(await accountTrxCount(victimAccount.account_id)).toBeGreaterThan(0);
+    expect((await firstAccount(victim.user.user_id)).current_balance).toBe(victimBalance);
+    await client.close();
+  });
+
+  test('imports up to 100 rows in one call and refuses 101', async () => {
+    const { user, client } = await connect('mcp-import-bulk', true, false);
+    const account = await prisma.accounts.create({
+      data: {
+        name: 'Bulk',
+        type: 'CHEAC',
+        description: '',
+        exclude_from_budgets: false,
+        status: 'Ativa',
+        users_user_id: user.user_id,
+        current_balance: 0,
+        created_timestamp: 1,
+        color_gradient: 'red-gradient',
+      },
+    });
+    const accountId = Number(account.account_id);
+    const rows = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        date: `2026-${String((i % 12) + 1).padStart(2, '0')}-${String((i % 28) + 1).padStart(2, '0')}`,
+        description: `Row ${i + 1}`,
+        amount: i + 1,
+        type: 'expense',
+      }));
+
+    const tooMany = await callTool(client, 'import_transactions', {
+      account_id: accountId,
+      rows: rows(101),
+    });
+    expect(tooMany.isError).toBe(true);
+    expect(await accountTrxCount(account.account_id)).toBe(0);
+
+    const imported = await result(client, 'import_transactions', {
+      account_id: accountId,
+      rows: rows(100),
+    });
+    expect(imported.imported).toBe(100);
+    expect(new Set(imported.created.map((r: Json) => r.transaction_id)).size).toBe(100);
+    expect(await accountTrxCount(account.account_id)).toBe(100);
+    expect(imported.balances[0].balance).toBe(-5050);
+    await client.close();
+  }, 60_000);
 });

@@ -125,6 +125,7 @@ checks apply, and amounts are decimals in the user's currency.
 | `get_investments`                 | Assets, values and returns                                                 |
 | `list_goals`                      | Savings goals and their progress                                           |
 | `suggest_category`                | Category, entity and accounts the rules would assign to a transaction     |
+| `preview_transaction_import`      | What importing several rows would create: rule suggestions, duplicates     |
 
 | Write tools              | Changes                                                                                      |
 |--------------------------|----------------------------------------------------------------------------------------------|
@@ -139,9 +140,14 @@ checks apply, and amounts are decimals in the user's currency.
 | `set_year_plan_route`    | Year planner: adds, changes or removes one surplus route                                     |
 | `move_year_plan_money`   | Year planner: moves money from a category's yearly balance to another category or out of it  |
 | `update_asset_value`     | Records an investment asset's value for a month                                              |
+| `import_transactions`    | Adds up to 100 transactions to one account at once, all or none, skipping likely duplicates |
 
-Write tools change one record per call. They can't delete accounts, categories, entities, tags, budgets or assets,
-import data, or touch users, logins, backups or setup. The Year planner tools need the Year planner turned on and
+Write tools change one record per call, except `import_transactions`, which adds up to 100 transactions to one account
+in a single database transaction. It's meant for rows an app read from a screenshot or pasted text: the app calls
+`preview_transaction_import` first, shows the user what will be added and asks before importing. Like the import in the
+web app, it applies the user's rules, and rows that match a transaction already in the account (same amount and
+direction, within a day) are skipped unless the app asks to include them. Write tools can't delete accounts,
+categories, entities, tags, budgets or assets, restore backups, or touch users, logins, backups or setup. The Year planner tools need the Year planner turned on and
 keep every other margin, route and move as saved. Each write call is logged (`MCP write: tool=... user=...
 connection=... record=...`, without amounts or descriptions) and updates the connection's last used time.
 

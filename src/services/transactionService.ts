@@ -411,13 +411,19 @@ const createTransaction = async (
   }, dbClient);
 };
 
+/**
+ * Each row recalculates account balances, so a long import can take longer than Prisma's default
+ * 5 second limit for an interactive transaction.
+ */
+const BULK_IMPORT_TRANSACTION_CONFIG = { maxWait: 10_000, timeout: 120_000 };
+
 const createTransactionsInBulk = async (
   userId: bigint,
   trxList: Array<CreateTransactionType>,
   dbClient = undefined
 ) =>
   performDatabaseRequest(async (prismaTx) => {
-    let importedCnt = 0;
+    const createdIds: Array<bigint> = [];
     for (const trx of trxList) {
       if (
         !trx.date_timestamp ||
@@ -429,12 +435,12 @@ const createTransactionsInBulk = async (
       }
 
       // createTransaction rejects accounts, categories and entities that don't belong to the user
-      await createTransaction(userId, trx, prismaTx);
-      importedCnt++;
+      const added = await createTransaction(userId, trx, prismaTx);
+      createdIds.push(added.transaction_id);
     }
 
-    return importedCnt;
-  }, dbClient);
+    return createdIds;
+  }, dbClient, BULK_IMPORT_TRANSACTION_CONFIG);
 
 const deleteTransaction = async (userId: bigint, transactionId: number, dbClient = undefined) => {
   await performDatabaseRequest(async (prismaTx) => {

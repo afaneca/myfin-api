@@ -61,15 +61,14 @@ describe('in-process REST calls for MCP tools', () => {
       'DELETE /tags/:id',
       'DELETE /budgets/',
       'DELETE /invest/assets/:id',
-      'POST /trxs/import/step2',
       'PUT /users/annual-planning',
     ]) {
       await expect(api.call(route as never), route).rejects.toMatchObject({ status: 403 });
     }
   });
 
-  test('read routes are all GET except the rules engine suggestion', () => {
+  test('read routes are all GET except the rules engine suggestions', () => {
     const nonGet = [...MCP_READ_ROUTES].filter((route) => !route.startsWith('GET '));
-    expect(nonGet).toEqual(['POST /trxs/auto-cat-trx']);
+    expect(nonGet).toEqual(['POST /trxs/auto-cat-trx', 'POST /trxs/import/step1']);
   });
 });

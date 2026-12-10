@@ -303,11 +303,12 @@ const importTransactionsStep2 = async (req: Request, res: Response, next: NextFu
     const sessionData = await CommonsController.checkAuthSessionValidity(req);
     const input = await importTrxStep2Schema.validateAsync(req.body);
 
-    const importedCnt = await TransactionService.createTransactionsInBulk(
+    const createdIds = await TransactionService.createTransactionsInBulk(
       sessionData.userId,
       JSON.parse(input.trx_list)
     );
-    res.json(`${importedCnt} transactions successfully imported!`);
+    res.locals.createdIds = createdIds;
+    res.json(`${createdIds.length} transactions successfully imported!`);
   } catch (err) {
     Logger.addLog(err);
     next(err || APIError.internalServerError());

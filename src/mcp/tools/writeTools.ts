@@ -44,7 +44,7 @@ const moneySchema = z
   .nonnegative()
   .max(1_000_000_000)
   .refine(hasAtMostTwoDecimals, { message: 'Use at most two decimal places' });
-const positiveMoneySchema = moneySchema.refine((value) => value > 0, {
+export const positiveMoneySchema = moneySchema.refine((value) => value > 0, {
   message: 'Must be greater than 0',
 });
 
@@ -54,7 +54,7 @@ export const dateToTimestamp = (date: string) => {
   return Date.UTC(year, month - 1, day, 12) / 1000;
 };
 
-const dateSchema = z
+export const dateSchema = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}$/)
   .refine((value) => isoDate(dateToTimestamp(value)) === value, { message: 'Not a valid date' })
