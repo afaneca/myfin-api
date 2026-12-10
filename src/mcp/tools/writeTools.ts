@@ -1,14 +1,13 @@
 import { z } from 'zod';
-import { prisma } from '../../config/prisma.js';
 import {
   CATEGORY_ICON_KEYS,
   COLOR_GRADIENTS,
   DEFAULT_CATEGORY_ICON_KEY,
   MYFIN,
 } from '../../consts.js';
-import TransactionService from '../../services/transactionService.js';
+import TransactionService, { accountProblem } from '../../services/transactionService.js';
 import { InternalApiError } from '../internalApi.js';
-import { amount, isoDate, optionalId, trxTypeCode, trxTypeLabel, yearMonth } from './format.js';
+import { amount, isoDate, optionalId, trxTypeCode, yearMonth } from './format.js';
 import { findOwnedTransaction } from './transactionLookup.js';
 import { type McpToolDefinition, type ToolContext, ToolInputError, defineTool } from './types.js';
 import {
@@ -70,25 +69,6 @@ export const dateSchema = z
 
 const trxTypeSchema = z.enum(['expense', 'income', 'transfer']);
 
-type TrxType = z.infer<typeof trxTypeSchema>;
-
-/** Expenses leave an account, income arrives in one, transfers need both. */
-export const accountProblem = (
-  type: TrxType,
-  accountFromId: number | null | undefined,
-  accountToId: number | null | undefined
-): string | null => {
-  if (type === 'expense' && !accountFromId) return 'An expense needs account_from_id.';
-  if (type === 'income' && !accountToId) return 'An income needs account_to_id.';
-  if (type === 'transfer') {
-    if (!accountFromId || !accountToId) {
-      return 'A transfer needs both account_from_id and account_to_id.';
-    }
-    if (accountFromId === accountToId) return 'A transfer needs two different accounts.';
-  }
-  return null;
-};
-
 const loadCatalog = (ctx: ToolContext) => ctx.api.call<Json>('GET /user/categoriesEntitiesTags');
 
 /** Maps tag ids to the tag names the transaction routes expect, refusing unknown ids. */
@@ -140,7 +120,11 @@ const createTransaction = defineTool({
       is_essential: z.boolean().default(false).describe('Whether the expense is essential'),
     })
     .superRefine((args, issue) => {
-      const problem = accountProblem(args.type, args.account_from_id, args.account_to_id);
+      const problem = accountProblem(
+        trxTypeCode(args.type),
+        args.account_from_id,
+        args.account_to_id
+      );
       if (problem) issue.addIssue({ code: 'custom', message: problem });
     }),
   annotations: WRITE,
@@ -198,71 +182,33 @@ const updateTransaction = defineTool({
         'Nothing to change: pass at least one field besides transaction_id.'
       );
     }
-    const newTags = args.tag_ids === undefined ? undefined : await tagNamesFor(ctx, args.tag_ids);
-    const toNumber = (value: bigint | null) => (value === null ? null : Number(value));
-    const toId = (value: number | null) => (value === null ? undefined : BigInt(value));
-    const pick = <T>(value: T | undefined, fallback: T) => (value === undefined ? fallback : value);
-
-    // Omitted fields keep their current value, so the merge happens with the row locked: an edit
-    // made elsewhere either commits before it is read here or waits until this update is saved.
-    // This calls the service directly (not the REST route) to run the read and the save in one
-    // database transaction; the service checks ownership like the route does.
-    const current = await prisma
-      .$transaction(
-        async (tx) => {
-          await tx.$queryRaw`SELECT transaction_id FROM transactions WHERE transaction_id = ${BigInt(transactionId)} FOR UPDATE`;
-          const locked = await findOwnedTransaction(ctx.userId, transactionId, tx);
-          if (!locked) {
-            throw new ToolInputError(
-              `Transaction ${transactionId} was not found. Use search_transactions to find its id.`
-            );
-          }
-          const type = pick(args.type, trxTypeLabel(locked.type) as TrxType);
-          let accountFromId = pick(args.account_from_id, toNumber(locked.accountFromId));
-          let accountToId = pick(args.account_to_id, toNumber(locked.accountToId));
-          if (type === 'expense') accountToId = null;
-          if (type === 'income') accountFromId = null;
-          const problem = accountProblem(type, accountFromId, accountToId);
-          if (problem) throw new ToolInputError(problem);
-
-          await TransactionService.updateTransaction(
-            ctx.userId,
-            {
-              transaction_id: BigInt(transactionId),
-              new_type: trxTypeCode(type),
-              new_amount: pick(args.amount, locked.amount),
-              new_date_timestamp:
-                args.date === undefined ? locked.dateTimestamp : dateToTimestamp(args.date),
-              new_description: pick(args.description, locked.description),
-              new_account_from_id: toId(accountFromId),
-              new_account_to_id: toId(accountToId),
-              new_category_id: toId(pick(args.category_id, toNumber(locked.categoryId))),
-              new_entity_id: toId(pick(args.entity_id, toNumber(locked.entityId))),
-              new_is_essential: pick(args.is_essential, locked.isEssential),
-              // Left out, the tags aren't rewritten, so a tag change made elsewhere is kept
-              tags: newTags,
-              is_split: false,
-              split_tags: [],
-            },
-            tx as never
-          );
-          return locked;
-        },
-        { timeout: 30_000 }
-      )
-      .catch((err) => {
-        // Service errors (such as a category of another user) read like the REST route's
-        if (typeof err?.code === 'number' && !(err instanceof ToolInputError)) {
-          throw new InternalApiError(err.code, err.message, err.rationale);
-        }
-        throw err;
-      });
+    const before = await requireTransaction(ctx, transactionId);
+    const toId = (value: number | null | undefined): bigint | null | undefined =>
+      value === null || value === undefined ? (value as null | undefined) : BigInt(value);
+    await TransactionService.patchTransaction(ctx.userId, BigInt(transactionId), {
+      type: args.type && trxTypeCode(args.type),
+      amount: args.amount,
+      date_timestamp: args.date === undefined ? undefined : dateToTimestamp(args.date),
+      description: args.description,
+      account_from_id: toId(args.account_from_id),
+      account_to_id: toId(args.account_to_id),
+      category_id: toId(args.category_id),
+      entity_id: toId(args.entity_id),
+      is_essential: args.is_essential,
+      tags: args.tag_ids === undefined ? undefined : await tagNamesFor(ctx, args.tag_ids),
+    }).catch((err) => {
+      // Service errors (such as a category of another user) read like the REST route's
+      if (typeof err?.code === 'number') {
+        throw new InternalApiError(err.code, err.message, err.rationale);
+      }
+      throw err;
+    });
     ctx.setAuditRecord(`transaction ${transactionId}`);
     const updated = await findOwnedTransaction(ctx.userId, transactionId);
     return {
       updated: true,
       currency: ctx.currency,
-      before: current.view,
+      before: before.view,
       after: updated?.view ?? null,
     };
   },

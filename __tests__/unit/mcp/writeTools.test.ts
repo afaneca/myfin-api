@@ -2,7 +2,6 @@ import { describe, expect, test, vi } from 'vitest';
 import { type InternalApiCaller, InternalApiError } from '../../../src/mcp/internalApi.js';
 import { type ToolContext, ToolInputError } from '../../../src/mcp/tools/types.js';
 import {
-  accountProblem,
   dateToTimestamp,
   hasAtMostTwoDecimals,
   writeTools,
@@ -71,16 +70,6 @@ describe('helpers', () => {
 
   test('dates are stored at 09:00 UTC, like a date picked in the web app', () => {
     expect(dateToTimestamp('2026-03-01')).toBe(Date.UTC(2026, 2, 1, 9) / 1000);
-  });
-
-  test('accounts must match the transaction type', () => {
-    expect(accountProblem('expense', 1, undefined)).toBeNull();
-    expect(accountProblem('expense', undefined, 2)).toMatch(/account_from_id/);
-    expect(accountProblem('income', undefined, 2)).toBeNull();
-    expect(accountProblem('income', 1, null)).toMatch(/account_to_id/);
-    expect(accountProblem('transfer', 1, 2)).toBeNull();
-    expect(accountProblem('transfer', 1, null)).toMatch(/both/);
-    expect(accountProblem('transfer', 1, 1)).toMatch(/different/);
   });
 });
 

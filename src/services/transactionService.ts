@@ -717,6 +717,90 @@ const updateTransaction = async (
   }
 };
 
+/** Expenses leave an account, income arrives in one, transfers need two different accounts. */
+export const accountProblem = (
+  type: string,
+  accountFromId: number | bigint | null | undefined,
+  accountToId: number | bigint | null | undefined
+): string | null => {
+  if (type === MYFIN.TRX_TYPES.EXPENSE && !accountFromId)
+    return 'An expense needs account_from_id.';
+  if (type === MYFIN.TRX_TYPES.INCOME && !accountToId) return 'An income needs account_to_id.';
+  if (type === MYFIN.TRX_TYPES.TRANSFER) {
+    if (!accountFromId || !accountToId) {
+      return 'A transfer needs both account_from_id and account_to_id.';
+    }
+    if (BigInt(accountFromId) === BigInt(accountToId)) {
+      return 'A transfer needs two different accounts.';
+    }
+  }
+  return null;
+};
+
+/** The fields to change. Left out, a field keeps its value; null clears it. */
+export type TransactionPatch = {
+  type?: string;
+  amount?: number;
+  date_timestamp?: number;
+  description?: string;
+  account_from_id?: bigint | null;
+  account_to_id?: bigint | null;
+  category_id?: bigint | null;
+  entity_id?: bigint | null;
+  is_essential?: boolean;
+  /** Replaces every tag. */
+  tags?: Array<string>;
+};
+
+const keep = <T>(value: T | undefined, current: T) => (value === undefined ? current : value);
+
+/**
+ * Changes some fields of a transaction and keeps the rest. The row is locked while the fields are
+ * merged, so an edit saved elsewhere at the same time is never overwritten with stale values.
+ * Changing the type to expense clears the destination account, and to income the source account.
+ */
+const patchTransaction = async (userId: bigint, transactionId: bigint, patch: TransactionPatch) =>
+  prisma.$transaction(
+    async (tx) => {
+      await tx.$queryRaw`SELECT transaction_id FROM transactions WHERE transaction_id = ${transactionId} FOR UPDATE`;
+      if (!(await doesTransactionBelongToUser(userId, transactionId, tx as never))) {
+        throw APIError.notFound('Transaction could not be found.');
+      }
+      const current = await tx.transactions.findUniqueOrThrow({
+        where: { transaction_id: transactionId },
+      });
+      const type = keep(patch.type, current.type);
+      let accountFromId = keep(patch.account_from_id, current.accounts_account_from_id);
+      let accountToId = keep(patch.account_to_id, current.accounts_account_to_id);
+      if (type === MYFIN.TRX_TYPES.EXPENSE) accountToId = null;
+      if (type === MYFIN.TRX_TYPES.INCOME) accountFromId = null;
+      const problem = accountProblem(type, accountFromId, accountToId);
+      if (problem) throw APIError.badRequest(problem);
+
+      await updateTransaction(
+        userId,
+        {
+          transaction_id: transactionId,
+          new_type: type,
+          new_amount: keep(patch.amount, Number(current.amount) / 100),
+          new_date_timestamp: keep(patch.date_timestamp, Number(current.date_timestamp)),
+          new_description: keep(patch.description, current.description ?? ''),
+          new_account_from_id: accountFromId ?? undefined,
+          new_account_to_id: accountToId ?? undefined,
+          new_category_id: keep(patch.category_id, current.categories_category_id) ?? undefined,
+          new_entity_id: keep(patch.entity_id, current.entities_entity_id) ?? undefined,
+          new_is_essential: keep(patch.is_essential, current.is_essential),
+          // Left out, the tags aren't rewritten, so a tag change made elsewhere is kept
+          tags: patch.tags,
+          is_split: false,
+          split_tags: [],
+        },
+        tx as never
+      );
+    },
+    { timeout: 30_000 }
+  );
+
 const getAllTransactionsForUserInCategoryAndInMonth = async (
   userId: bigint,
   month: number,
@@ -936,6 +1020,7 @@ export default {
   createTransaction,
   deleteTransaction,
   updateTransaction,
+  patchTransaction,
   getAllTransactionsForUserInCategoryAndInMonth,
   getCountOfUserTransactions,
   autoCategorizeTransaction,
