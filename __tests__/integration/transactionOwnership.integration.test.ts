@@ -439,4 +439,34 @@ describe('transaction ownership checks', () => {
     expect(updated.amount).toBe(30_00n);
     expect(updated.categories_category_id).toBe(intruderCategory.category_id);
   });
+
+  test("another user cannot delete the owner's tag or unlink it from transactions", async () => {
+    const owner = await createUserWithAccount('tag-owner');
+    const intruder = await createUserWithAccount('tag-intruder');
+    const ownerTrx = await TransactionService.createTransaction(owner.user.user_id, {
+      account_from_id: owner.account.account_id,
+      account_to_id: null,
+      amount: 15,
+      category_id: null,
+      date_timestamp: DateTimeUtils.getCurrentUnixTimestamp(),
+      description: 'lunch',
+      entity_id: null,
+      is_essential: false,
+      tags: ['Food'],
+      type: MYFIN.TRX_TYPES.EXPENSE,
+    });
+    const ownerTag = await prisma.tags.findFirstOrThrow({
+      where: { users_user_id: owner.user.user_id, name: 'Food' },
+    });
+
+    await expectThrowErrorCode(
+      () => TagService.deleteTag(intruder.user.user_id, ownerTag.tag_id),
+      401
+    );
+    expect(await getTagNames(ownerTrx.transaction_id)).toEqual(['Food']);
+
+    await TagService.deleteTag(owner.user.user_id, ownerTag.tag_id);
+    expect(await getTagNames(ownerTrx.transaction_id)).toEqual([]);
+    expect(await prisma.tags.count({ where: { tag_id: ownerTag.tag_id } })).toBe(0);
+  });
 });

@@ -87,8 +87,17 @@ const createTag = async (tag: Tag, dbClient = prisma) =>
     },
   });
 
-const deleteTag = async (userId: bigint, tagId: bigint, dbClient = prisma) => {
+const deleteTag = async (userId: bigint, tagId: bigint, dbClient = undefined) => {
   return performDatabaseRequest(async (prismaTx) => {
+    // Check ownership before unlinking the tag from its transactions
+    const tag = await prismaTx.tags.findFirst({
+      where: { tag_id: tagId, users_user_id: userId },
+      select: { tag_id: true },
+    });
+    if (!tag) {
+      throw APIError.notAuthorized();
+    }
+
     await prismaTx.transaction_has_tags.deleteMany({
       where: {
         tags_tag_id: tagId,

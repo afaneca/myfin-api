@@ -35,3 +35,29 @@ describe('tagService', () => {
     });
   });
 });
+
+describe('tagService.deleteTag', () => {
+  test("rejects another user's tag before unlinking it from any transaction", async () => {
+    mockedPrisma.tags.findFirst.mockResolvedValue(null);
+
+    await expect(TagService.deleteTag(2n, 7n, mockedPrisma)).rejects.toMatchObject({ code: 401 });
+    expect(mockedPrisma.tags.findFirst).toHaveBeenCalledWith({
+      where: { tag_id: 7n, users_user_id: 2n },
+      select: { tag_id: true },
+    });
+    expect(mockedPrisma.transaction_has_tags.deleteMany).not.toHaveBeenCalled();
+    expect(mockedPrisma.tags.delete).not.toHaveBeenCalled();
+  });
+
+  test('unlinks and deletes an owned tag', async () => {
+    mockedPrisma.tags.findFirst.mockResolvedValue({ tag_id: 7n } as never);
+
+    await TagService.deleteTag(1n, 7n, mockedPrisma);
+    expect(mockedPrisma.transaction_has_tags.deleteMany).toHaveBeenCalledWith({
+      where: { tags_tag_id: 7n },
+    });
+    expect(mockedPrisma.tags.delete).toHaveBeenCalledWith({
+      where: { users_user_id: 1n, tag_id: 7n },
+    });
+  });
+});
