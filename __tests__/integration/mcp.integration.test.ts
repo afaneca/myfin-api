@@ -1273,6 +1273,100 @@ describe('MCP transaction import', () => {
     await client.close();
   });
 
+  test('compares the balance after the import with the one the bank shows', async () => {
+    const { user, client } = await connect('mcp-import-balance', true, false);
+    const account = await prisma.accounts.create({
+      data: {
+        name: 'Bank',
+        type: 'CHEAC',
+        description: '',
+        exclude_from_budgets: false,
+        status: 'Ativa',
+        users_user_id: user.user_id,
+        current_balance: 0,
+        created_timestamp: 1,
+        color_gradient: 'red-gradient',
+      },
+    });
+    const accountId = Number(account.account_id);
+    await result(client, 'create_transaction', {
+      type: 'income',
+      amount: 1000,
+      date: '2026-08-01',
+      description: 'Salary',
+      account_to_id: accountId,
+    });
+    // Recorded in MyFin, but after the day of the bank balance below
+    await result(client, 'create_transaction', {
+      type: 'expense',
+      amount: 40.25,
+      date: '2026-08-20',
+      description: 'Later',
+      account_from_id: accountId,
+    });
+    const rows = [
+      { date: '2026-08-05', description: 'Groceries', amount: 20.1, type: 'expense' },
+      { date: '2026-08-06', description: 'Refund', amount: 0.2, type: 'income' },
+      { date: '2026-08-01', description: 'Salary', amount: 1000, type: 'income' },
+    ];
+
+    const plain = await result(client, 'preview_transaction_import', {
+      account_id: accountId,
+      rows,
+    });
+    // The salary row is a duplicate, so only the other two count
+    expect(plain.balances).toEqual([
+      {
+        account_id: accountId,
+        name: 'Bank',
+        current_balance: 959.75,
+        change: -19.9,
+        projected_balance: 939.85,
+      },
+    ]);
+    expect(plain.bank_check).toBeNull();
+
+    const matches = await result(client, 'preview_transaction_import', {
+      account_id: accountId,
+      rows,
+      bank_balance: 939.85,
+    });
+    expect(matches.bank_check).toMatchObject({ status: 'matches', discrepancy: 0, as_of: null });
+
+    // The balance on Aug 10 doesn't include the expense of Aug 20
+    const dated = await result(client, 'preview_transaction_import', {
+      account_id: accountId,
+      rows,
+      bank_balance: 975.1,
+      bank_balance_date: '2026-08-10',
+    });
+    expect(dated.bank_check).toMatchObject({
+      as_of: '2026-08-10',
+      myfin_balance: 980.1,
+      discrepancy: -5,
+      status: 'differs',
+    });
+    expect(dated.bank_check.summary).toContain('the bank shows 5 less than MyFin');
+    expect(dated.bank_check.notes.join(' ')).toContain('1 MyFin transaction(s) dated after');
+
+    const refused = await callTool(client, 'preview_transaction_import', {
+      account_id: accountId,
+      rows,
+      bank_balance_date: '2026-08-10',
+    });
+    expect(refused.isError).toBe(true);
+
+    const imported = await result(client, 'import_transactions', {
+      account_id: accountId,
+      rows,
+      bank_balance: 939.85,
+    });
+    expect(imported.imported).toBe(2);
+    expect(imported.balances).toEqual([{ account_id: accountId, name: 'Bank', balance: 939.85 }]);
+    expect(imported.bank_check).toMatchObject({ status: 'matches', myfin_balance: 939.85 });
+    await client.close();
+  });
+
   test('two imports of the same rows at once add them only once', async () => {
     const { user, tokens } = await connect('mcp-import-race', true, false);
     const account = await prisma.accounts.create({

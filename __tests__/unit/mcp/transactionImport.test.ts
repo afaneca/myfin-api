@@ -1,14 +1,18 @@
 import { describe, expect, test } from 'vitest';
 import {
+  type AccountBalance,
   DUPLICATE_WINDOW_SECONDS,
   type Duplicate,
   type ExistingTransaction,
   MAX_IMPORT_ROWS,
   type PlannedRow,
+  compareWithBank,
   findDuplicates,
   importInputSchema,
   planRow,
+  projectBalances,
   rowAccounts,
+  rowEffectCents,
   transactionImportTools,
 } from '../../../src/mcp/tools/transactionImport.js';
 import { ToolInputError } from '../../../src/mcp/tools/types.js';
@@ -274,5 +278,86 @@ describe('findDuplicates', () => {
     expect(matchedTrx(findDuplicates([transfer], [asIncome]), 1)).toBe(2);
     expect(findDuplicates([transfer], [elsewhere]).size).toBe(0);
     expect(rowAccounts(ACCOUNT, [transfer, planned(1)])).toEqual([ACCOUNT, 20]);
+  });
+});
+
+describe('balance check', () => {
+  const planned = (n: number, overrides: Record<string, unknown> = {}): PlannedRow =>
+    planRow(n, ACCOUNT, row(overrides), {}, []);
+  const account: AccountBalance = { accountId: ACCOUNT, name: 'Checking', currentCents: 100_000 };
+  const savings: AccountBalance = { accountId: 20, name: 'Savings', currentCents: 5_000 };
+  const none = { effectCents: 0, count: 0 };
+
+  test('rows move money out of or into each account, in cents', () => {
+    expect(rowEffectCents(ACCOUNT, planned(0, { amount: 0.1 }))).toBe(-10);
+    expect(rowEffectCents(ACCOUNT, planned(0, { amount: 0.2, type: 'income' }))).toBe(20);
+    const transfer = planned(0, { amount: 12.34, transfer_account_id: 20 });
+    expect(rowEffectCents(ACCOUNT, transfer)).toBe(-1234);
+    expect(rowEffectCents(20, transfer)).toBe(1234);
+    expect(rowEffectCents(30, transfer)).toBe(0);
+  });
+
+  test('projects each touched account without floating point drift', () => {
+    // 0.1 + 0.2 in floats is 0.30000000000000004
+    const rows = [
+      planned(0, { amount: 0.1 }),
+      planned(1, { amount: 0.2 }),
+      planned(2, { amount: 50, transfer_account_id: 20 }),
+    ];
+    expect(projectBalances([account, savings], rows)).toEqual([
+      {
+        account_id: ACCOUNT,
+        name: 'Checking',
+        current_balance: 1000,
+        change: -50.3,
+        projected_balance: 949.7,
+      },
+      { account_id: 20, name: 'Savings', current_balance: 50, change: 50, projected_balance: 100 },
+    ]);
+  });
+
+  test('matches when the bank shows the balance after the rows', () => {
+    const rows = [planned(0, { amount: 20.5 }), planned(1, { amount: 100, type: 'income' })];
+    expect(compareWithBank(account, rows, 1079.5, undefined, none)).toMatchObject({
+      myfin_balance: 1079.5,
+      discrepancy: 0,
+      status: 'matches',
+    });
+  });
+
+  test('reports how much more or less the bank shows', () => {
+    const rows = [planned(0, { amount: 20.5 })];
+    const more = compareWithBank(account, rows, 1000.01, undefined, none);
+    expect(more).toMatchObject({ discrepancy: 20.51, status: 'differs' });
+    expect(more.summary).toContain('the bank shows 20.51 more than MyFin');
+    const less = compareWithBank(account, rows, 900, undefined, none);
+    expect(less).toMatchObject({ discrepancy: -79.5, status: 'differs' });
+    expect(less.summary).toContain('79.5 less');
+  });
+
+  test('only the rows given are counted, so skipped duplicates are left out', () => {
+    // The caller passes the rows that will be imported; a skipped one doesn't change the balance
+    const kept = [planned(0, { amount: 10 })];
+    expect(compareWithBank(account, kept, 990, undefined, none).status).toBe('matches');
+  });
+
+  test('a dated bank balance leaves out later transactions and rows', () => {
+    const rows = [
+      planned(0, { date: '2026-12-01', amount: 10 }),
+      planned(1, { date: '2026-12-02', amount: 5 }),
+    ];
+    // MyFin has 30 of income and 2 expenses after Dec 1: their net effect is +25
+    const later = { effectCents: 2_500, count: 3 };
+    const check = compareWithBank(account, rows, 965, '2026-12-01', later);
+    // 1000 now, minus 25 added after Dec 1, minus the Dec 1 row of 10
+    expect(check).toMatchObject({ as_of: '2026-12-01', myfin_balance: 965, status: 'matches' });
+    expect(check.notes.join(' ')).toContain('3 MyFin transaction(s) dated after 2026-12-01');
+    expect(check.notes.join(' ')).toContain('1 row(s) dated after 2026-12-01');
+  });
+
+  test('without a date it says the comparison includes every transaction', () => {
+    const check = compareWithBank(account, [], 1000, undefined, { effectCents: 999, count: 9 });
+    expect(check).toMatchObject({ as_of: null, myfin_balance: 1000, status: 'matches' });
+    expect(check.notes).toEqual([expect.stringContaining('No bank_balance_date was given')]);
   });
 });

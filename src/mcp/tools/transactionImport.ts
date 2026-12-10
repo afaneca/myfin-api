@@ -7,7 +7,12 @@ import TransactionService, {
 import { InternalApiError } from '../internalApi.js';
 import { centsToAmount, isoDate, named, optionalId, trxTypeCode } from './format.js';
 import { type McpToolDefinition, type ToolContext, ToolInputError, defineTool } from './types.js';
-import { dateSchema, dateToTimestamp, positiveMoneySchema } from './writeTools.js';
+import {
+  dateSchema,
+  dateToTimestamp,
+  hasAtMostTwoDecimals,
+  positiveMoneySchema,
+} from './writeTools.js';
 
 /**
  * Bulk import of transactions the model read from a screenshot or pasted text. Both tools go
@@ -58,6 +63,20 @@ export type ImportRow = z.infer<typeof rowSchema>;
 export const importInputSchema = z.object({
   account_id: idSchema.describe('The account the rows come from (see list_accounts)'),
   rows: z.array(rowSchema).min(1).max(MAX_IMPORT_ROWS),
+  bank_balance: z
+    .number()
+    .min(-1_000_000_000)
+    .max(1_000_000_000)
+    .refine(hasAtMostTwoDecimals, { message: 'Use at most two decimal places' })
+    .optional()
+    .describe(
+      "The account's balance as the banking app shows it (negative if overdrawn), if the screenshot or the user gives it"
+    ),
+  bank_balance_date: dateSchema
+    .optional()
+    .describe(
+      'The day that balance is for, if known (YYYY-MM-DD). Leave out when it is the current balance'
+    ),
 });
 
 type ImportInput = z.infer<typeof importInputSchema>;
@@ -291,6 +310,160 @@ const detectDuplicates = async (
   dbClient: Prisma.TransactionClient = prisma
 ) => findDuplicates(rows, await loadExisting(userId, rowAccounts(accountId, rows), rows, dbClient));
 
+const toCents = (value: number) => Math.round(value * 100);
+
+/** Last second of a YYYY-MM-DD day in UTC, the timezone row dates are stored in. */
+const endOfDay = (date: string) => dateToTimestamp(date) + 12 * 60 * 60 - 1;
+
+/** What a row does to an account's balance, in cents: money out of it counts down, into it up. */
+export const rowEffectCents = (
+  accountId: number,
+  row: Pick<PlannedRow, 'amount' | 'accountFromId' | 'accountToId'>
+) =>
+  (row.accountToId === accountId ? toCents(row.amount) : 0) -
+  (row.accountFromId === accountId ? toCents(row.amount) : 0);
+
+export type AccountBalance = { accountId: number; name: string; currentCents: number };
+
+/** MyFin transactions of the imported account dated after the bank balance's day. */
+export type LaterTransactions = { effectCents: number; count: number };
+
+/** Each touched account's balance now, what the rows to import change, and the result. */
+export const projectBalances = (accounts: AccountBalance[], toImport: PlannedRow[]) =>
+  accounts.map((account) => {
+    const change = toImport.reduce((sum, row) => sum + rowEffectCents(account.accountId, row), 0);
+    return {
+      account_id: account.accountId,
+      name: account.name,
+      current_balance: account.currentCents / 100,
+      change: change / 100,
+      projected_balance: (account.currentCents + change) / 100,
+    };
+  });
+
+/**
+ * Compares the imported account's balance in MyFin, with the rows to import added, to the one the
+ * bank shows. With a date, both sides stop at the end of that day: MyFin transactions and rows
+ * dated later are left out, so the comparison is like for like. All maths is in cents.
+ */
+export const compareWithBank = (
+  account: AccountBalance,
+  toImport: PlannedRow[],
+  bankBalance: number,
+  bankDate: string | undefined,
+  later: LaterTransactions
+) => {
+  const cutoff = bankDate ? endOfDay(bankDate) : Number.POSITIVE_INFINITY;
+  const counted = toImport.filter((row) => row.dateTimestamp <= cutoff);
+  const myfinCents =
+    account.currentCents -
+    (bankDate ? later.effectCents : 0) +
+    counted.reduce((sum, row) => sum + rowEffectCents(account.accountId, row), 0);
+  const discrepancyCents = toCents(bankBalance) - myfinCents;
+  const notes: string[] = [];
+  if (bankDate && later.count) {
+    notes.push(
+      `${later.count} MyFin transaction(s) dated after ${bankDate} are left out of this comparison.`
+    );
+  }
+  if (counted.length < toImport.length) {
+    notes.push(
+      `${toImport.length - counted.length} row(s) dated after ${bankDate} are left out of this comparison.`
+    );
+  }
+  if (!bankDate) {
+    notes.push(
+      "No bank_balance_date was given, so this compares with MyFin's balance including every transaction, also future-dated ones."
+    );
+  }
+  const when = bankDate ? `at the end of ${bankDate}` : 'now';
+  const myfin = myfinCents / 100;
+  const difference = Math.abs(discrepancyCents) / 100;
+  return {
+    account_id: account.accountId,
+    as_of: bankDate ?? null,
+    bank_balance: toCents(bankBalance) / 100,
+    myfin_balance: myfin,
+    discrepancy: discrepancyCents / 100,
+    status: discrepancyCents === 0 ? 'matches' : 'differs',
+    summary:
+      discrepancyCents === 0
+        ? `${account.name} ${when}: MyFin's balance matches the bank (${myfin}).`
+        : `${account.name} ${when}: the bank shows ${difference} ${discrepancyCents > 0 ? 'more' : 'less'} than MyFin (${toCents(bankBalance) / 100} vs ${myfin}).`,
+    notes,
+  };
+};
+
+/** Current balances of the accounts, as MyFin keeps them (accounts.current_balance). */
+const loadBalances = async (
+  userId: bigint,
+  accountIds: number[],
+  names: Map<number, string>,
+  dbClient: Prisma.TransactionClient = prisma
+): Promise<AccountBalance[]> => {
+  const found = await dbClient.accounts.findMany({
+    where: { account_id: { in: accountIds.map(BigInt) }, users_user_id: userId },
+    select: { account_id: true, name: true, current_balance: true },
+    orderBy: { account_id: 'asc' },
+  });
+  return found.map((account) => ({
+    accountId: Number(account.account_id),
+    name: names.get(Number(account.account_id)) ?? account.name,
+    currentCents: Number(account.current_balance ?? 0),
+  }));
+};
+
+/** The account's transactions dated after the end of that day, and what they add up to. */
+const loadLater = async (
+  userId: bigint,
+  accountId: number,
+  date: string | undefined,
+  dbClient: Prisma.TransactionClient = prisma
+): Promise<LaterTransactions> => {
+  if (!date) return { effectCents: 0, count: 0 };
+  const account = BigInt(accountId);
+  const after = { gt: endOfDay(date) };
+  const owned = { users_user_id: userId };
+  const [incoming, outgoing] = await Promise.all([
+    dbClient.transactions.aggregate({
+      where: {
+        date_timestamp: after,
+        accounts_account_to_id: account,
+        accounts_transactions_accounts_account_to_idToaccounts: owned,
+      },
+      _sum: { amount: true },
+      _count: true,
+    }),
+    dbClient.transactions.aggregate({
+      where: {
+        date_timestamp: after,
+        accounts_account_from_id: account,
+        accounts_transactions_accounts_account_from_idToaccounts: owned,
+      },
+      _sum: { amount: true },
+      _count: true,
+    }),
+  ]);
+  return {
+    effectCents: Number(incoming._sum.amount ?? 0) - Number(outgoing._sum.amount ?? 0),
+    count: incoming._count + outgoing._count,
+  };
+};
+
+/** The bank comparison for the imported account, or null when no bank balance was given. */
+const bankCheck = async (
+  userId: bigint,
+  args: ImportInput,
+  balances: AccountBalance[],
+  toImport: PlannedRow[]
+) => {
+  if (args.bank_balance === undefined) return null;
+  const account = balances.find((b) => b.accountId === args.account_id);
+  if (!account) return null;
+  const later = await loadLater(userId, args.account_id, args.bank_balance_date);
+  return compareWithBank(account, toImport, args.bank_balance, args.bank_balance_date, later);
+};
+
 const nameMap = (items: Json[] | undefined, idKey: string) =>
   new Map<number, string>((items ?? []).map((item: Json) => [Number(item[idKey]), item.name]));
 
@@ -307,6 +480,9 @@ const requireKnown = (
 
 /** Runs the rules over the rows and works out what importing them would do. Changes nothing. */
 const buildPlan = async (args: ImportInput, ctx: ToolContext) => {
+  if (args.bank_balance_date && args.bank_balance === undefined) {
+    throw new ToolInputError('bank_balance_date needs bank_balance.');
+  }
   // Step 1 refuses accounts that aren't the user's
   const step1 = await ctx.api.call<Json>('POST /trxs/import/step1', {
     body: {
@@ -412,23 +588,34 @@ const READ_ONLY = {
 const WORKFLOW =
   "Use when the user shares a screenshot of a banking app, a statement or pasted text with several transactions: read every row yourself and pass them as structured rows. Dates must be absolute YYYY-MM-DD (turn 'today', 'yesterday' or a missing year into real dates, and ask if unsure). Amounts are always positive; type says whether money left the account (expense) or arrived (income). If it isn't clear which account the rows belong to, ask the user and use list_accounts.";
 
+const BALANCE_CHECK =
+  "If the screenshot or text shows the account's balance, or the user mentions it, pass it as bank_balance (and bank_balance_date when it is a past day's balance, such as on a statement); if none is visible you may ask the user for it, but it is optional. bank_check then compares it with MyFin's balance after the import. When it differs, tell the user the difference and the likely causes (transactions not in the screenshot, pending transactions, rows flagged as duplicates that may be new, transactions on other dates) and let them decide; never add or change transactions on your own to make the balances match.";
+
 const previewTransactionImport = defineTool({
   name: 'preview_transaction_import',
   access: 'read',
   title: 'Preview a transaction import',
-  description: `Shows what importing several transactions into one account would do, without changing anything. ${WORKFLOW} Category, entity and transfer account are suggested by the user's rules, like the import in the web app; rows can override them. Rows that look like a transaction already in MyFin (transaction_id), or that repeat an earlier row of the same call (same_as_row, as when two screenshots overlap), are flagged as possible_duplicate and won't be imported unless include_duplicate is set; ask the user about them. Show the user the result as a numbered table (date, description, amount, type, category, entity, duplicate) before calling import_transactions. At most ${MAX_IMPORT_ROWS} rows per call.`,
+  description: `Shows what importing several transactions into one account would do, without changing anything. ${WORKFLOW} Category, entity and transfer account are suggested by the user's rules, like the import in the web app; rows can override them. Rows that look like a transaction already in MyFin (transaction_id), or that repeat an earlier row of the same call (same_as_row, as when two screenshots overlap), are flagged as possible_duplicate and won't be imported unless include_duplicate is set; ask the user about them. Also returns each touched account's balance now and after the import (balances). ${BALANCE_CHECK} Show the user the result as a numbered table (date, description, amount, type, category, entity, duplicate), and the balance check if there is one, before calling import_transactions. At most ${MAX_IMPORT_ROWS} rows per call.`,
   inputSchema: importInputSchema,
   annotations: READ_ONLY,
   run: async (args, ctx) => {
-    const { planned, view } = await buildPlan(args, ctx);
+    const { planned, view, accounts } = await buildPlan(args, ctx);
     const duplicates = await detectDuplicates(ctx.userId, args.account_id, planned);
     const rows = planned.map((row) => view(row, duplicates));
+    const toImport = planned.filter((_, index) => rows[index].will_import);
+    const balances = await loadBalances(
+      ctx.userId,
+      rowAccounts(args.account_id, planned),
+      accounts
+    );
     return {
       currency: ctx.currency,
       account_id: args.account_id,
-      to_import: rows.filter((row) => row.will_import).length,
+      to_import: toImport.length,
       possible_duplicates: rows.filter((row) => row.possible_duplicate).length,
       rows,
+      balances: projectBalances(balances, toImport),
+      bank_check: await bankCheck(ctx.userId, args, balances, toImport),
     };
   },
 });
@@ -437,7 +624,7 @@ const importTransactions = defineTool({
   name: 'import_transactions',
   access: 'write',
   title: 'Import several transactions',
-  description: `Adds several transactions to one account in a single step: either all of them are created or none. ${WORKFLOW} Always call preview_transaction_import first with the same rows, show the user the preview table and wait for their explicit confirmation before calling this. Rows flagged as possible duplicates are skipped unless the row sets include_duplicate: true. Returns the id of every created transaction, so a mistake can be undone with delete_transaction. At most ${MAX_IMPORT_ROWS} rows per call.`,
+  description: `Adds several transactions to one account in a single step: either all of them are created or none. ${WORKFLOW} Always call preview_transaction_import first with the same rows, show the user the preview table and wait for their explicit confirmation before calling this. Rows flagged as possible duplicates are skipped unless the row sets include_duplicate: true. Returns the id of every created transaction, so a mistake can be undone with delete_transaction, and the accounts' new balances. Pass the same bank_balance as in the preview to get the comparison again after the import. At most ${MAX_IMPORT_ROWS} rows per call.`,
   inputSchema: importInputSchema,
   annotations: {
     readOnlyHint: false,
@@ -495,16 +682,15 @@ const importTransactions = defineTool({
       `account ${args.account_id} created ${createdIds.length} skipped ${skipped.length}`
     );
 
-    const touched = new Set<number>([args.account_id]);
-    for (const { row } of toImport) {
-      if (row.accountFromId) touched.add(row.accountFromId);
-      if (row.accountToId) touched.add(row.accountToId);
-    }
-    const balances = await prisma.accounts.findMany({
-      where: { account_id: { in: [...touched].map(BigInt) }, users_user_id: ctx.userId },
-      select: { account_id: true, name: true, current_balance: true },
-    });
-
+    // Read after the commit: the imported rows are now part of every balance
+    const balances = await loadBalances(
+      ctx.userId,
+      rowAccounts(
+        args.account_id,
+        toImport.map(({ row }) => row)
+      ),
+      accounts
+    );
     return {
       imported: createdIds.length,
       currency: ctx.currency,
@@ -514,10 +700,11 @@ const importTransactions = defineTool({
       })),
       skipped_duplicates: skipped.map((entry) => entry.view),
       balances: balances.map((account) => ({
-        account_id: Number(account.account_id),
-        name: accounts.get(Number(account.account_id)) ?? account.name,
-        balance: centsToAmount(account.current_balance),
+        account_id: account.accountId,
+        name: account.name,
+        balance: account.currentCents / 100,
       })),
+      bank_check: await bankCheck(ctx.userId, args, balances, []),
     };
   },
 });
