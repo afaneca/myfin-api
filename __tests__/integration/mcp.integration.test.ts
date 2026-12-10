@@ -1931,7 +1931,7 @@ describe('Year planner moves at the same time', () => {
     expect(results.filter((r) => !r.isError)).toHaveLength(1);
     // Refused either after checking the balance again, or because the plan kept changing
     expect(JSON.stringify(results.find((r) => r.isError)?.content)).toMatch(
-      /only has [\d.]+ EUR available|kept changing/
+      /only has [\d.]+ available|kept changing/
     );
 
     const config = await sessionFetch(session, 'GET', `/budgets/annual/${year}/config`).then((r) =>
@@ -1990,7 +1990,7 @@ describe('Year planner moves at the same time', () => {
     const okResults = results.filter((r) => !r.isError);
     expect(okResults, JSON.stringify(results.map((r) => r.content))).toHaveLength(1);
     expect(JSON.stringify(results.find((r) => r.isError)?.content)).toMatch(
-      /only has [\d.]+ EUR available|kept changing/
+      /only has [\d.]+ available|kept changing/
     );
 
     const after = await sessionFetch(session, 'GET', `/budgets/annual/${year}/config`).then((r) =>
@@ -2072,7 +2072,7 @@ describe('Year planner moves at the same time', () => {
     );
     const result = await pending;
     expect(result?.isError).toBe(true);
-    expect(JSON.stringify(result?.content)).toMatch(/only has [\d.]+ EUR available/);
+    expect(JSON.stringify(result?.content)).toMatch(/only has [\d.]+ available/);
     const config = await sessionFetch(session, 'GET', `/budgets/annual/${year}/config`).then((r) =>
       r.json()
     );

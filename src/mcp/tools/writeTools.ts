@@ -5,17 +5,13 @@ import {
   DEFAULT_CATEGORY_ICON_KEY,
   MYFIN,
 } from '../../consts.js';
+import AnnualPlanService from '../../services/annualPlanService.js';
 import TransactionService, { accountProblem } from '../../services/transactionService.js';
 import { InternalApiError } from '../internalApi.js';
 import { amount, isoDate, optionalId, trxTypeCode, yearMonth } from './format.js';
 import { findOwnedTransaction } from './transactionLookup.js';
 import { type McpToolDefinition, type ToolContext, ToolInputError, defineTool } from './types.js';
-import {
-  YearPlanMoveRefused,
-  requireYearPlanner,
-  saveYearPlanMove,
-  updateYearPlan,
-} from './yearPlan.js';
+import { requireYearPlanner, updateYearPlan } from './yearPlan.js';
 
 /**
  * Tools that change data. They are only listed to grants with full access, may only call routes in
@@ -556,34 +552,18 @@ const moveYearPlanMoney = defineTool({
   run: async (args, ctx) => {
     const { year, source_category_id: source, destination_category_id: destination } = args;
     await requireYearPlanner(ctx, year);
-    const movedTimestamp = Math.floor(Date.now() / 1000);
-    const { saved, available } = await saveYearPlanMove(ctx.userId, year, {
+    const { move, available } = await AnnualPlanService.addMove(ctx.userId, year, {
       source_category_id: source,
       destination_category_id: destination,
       amount: args.amount,
-      moved_timestamp: movedTimestamp,
+      moved_timestamp: Math.floor(Date.now() / 1000),
     }).catch((err) => {
-      if (err instanceof YearPlanMoveRefused) {
-        throw new ToolInputError(
-          err.available === null
-            ? `Category ${source} has no yearly margin in ${year}.`
-            : `Category ${source} only has ${err.available} ${ctx.currency} available in ${year}; nothing was moved.`
-        );
-      }
-      if (typeof err?.code === 'number' && !(err instanceof ToolInputError)) {
+      // Service errors (such as not enough money available) read like the REST route's
+      if (typeof err?.code === 'number') {
         throw new InternalApiError(err.code, err.message, err.rationale);
       }
       throw err;
     });
-    const move = (saved.moves ?? [])
-      .filter(
-        (m: Json) =>
-          Number(m.source_category_id) === source &&
-          (m.destination_category_id === null ? null : Number(m.destination_category_id)) ===
-            destination &&
-          Number(m.moved_timestamp) === movedTimestamp
-      )
-      .sort((a: Json, b: Json) => Number(b.move_id) - Number(a.move_id))[0];
     ctx.setAuditRecord(`year plan ${year} move ${move ? move.move_id : 'unknown'}`);
     return {
       moved: true,
