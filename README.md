@@ -80,7 +80,7 @@ first steps to get started.
 
 # 🤖 MCP server
 
-MyFin includes an [MCP](https://modelcontextprotocol.io) server at `/mcp`, so AI apps such as Claude, Cursor or your own
+MyFin includes an [MCP](https://modelcontextprotocol.io) server at `/mcp`, so AI apps such as Claude, ChatGPT or your own
 agents can read your MyFin data and, when you allow it, make changes. It uses the Streamable HTTP transport and the standard MCP sign-in (OAuth 2.1):
 the app opens the MyFin web app, you sign in and approve it, and it never sees your password.
 
