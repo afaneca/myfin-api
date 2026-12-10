@@ -7,14 +7,26 @@ afterEach(() => {
 });
 
 describe('MCP config', () => {
-  test('is enabled by default and requires both URLs', () => {
+  test('stays off and names the missing URLs when they are unset', () => {
     Reflect.deleteProperty(process.env, 'MCP_ENABLED');
     Reflect.deleteProperty(process.env, 'MCP_PUBLIC_URL');
-    process.env.MYFIN_WEB_URL = 'https://web.example';
-    expect(() => loadMcpConfig()).toThrow(/MCP_PUBLIC_URL is required/);
-    process.env.MCP_PUBLIC_URL = 'https://api.example/';
     Reflect.deleteProperty(process.env, 'MYFIN_WEB_URL');
-    expect(() => loadMcpConfig()).toThrow(/MYFIN_WEB_URL is required/);
+    expect(loadMcpConfig()).toMatchObject({
+      enabled: false,
+      missing: ['MCP_PUBLIC_URL', 'MYFIN_WEB_URL'],
+    });
+    process.env.MYFIN_WEB_URL = 'https://web.example';
+    expect(loadMcpConfig()).toMatchObject({ enabled: false, missing: ['MCP_PUBLIC_URL'] });
+    process.env.MCP_PUBLIC_URL = 'https://api.example/';
+    process.env.MYFIN_WEB_URL = '  ';
+    expect(loadMcpConfig()).toMatchObject({ enabled: false, missing: ['MYFIN_WEB_URL'] });
+  });
+
+  test('still fails on an invalid URL even when the other one is missing', () => {
+    Reflect.deleteProperty(process.env, 'MCP_ENABLED');
+    process.env.MCP_PUBLIC_URL = 'not a url';
+    Reflect.deleteProperty(process.env, 'MYFIN_WEB_URL');
+    expect(() => loadMcpConfig()).toThrow(/MCP_PUBLIC_URL must be an absolute URL/);
   });
 
   test('builds the resource from MCP_PUBLIC_URL', () => {
@@ -22,6 +34,7 @@ describe('MCP config', () => {
     process.env.MYFIN_WEB_URL = 'https://web.example';
     expect(loadMcpConfig()).toEqual({
       enabled: true,
+      missing: [],
       publicUrl: 'https://api.example/myfin',
       webUrl: 'https://web.example',
       resource: 'https://api.example/myfin/mcp',
@@ -40,6 +53,6 @@ describe('MCP config', () => {
     process.env.MCP_ENABLED = 'false';
     Reflect.deleteProperty(process.env, 'MCP_PUBLIC_URL');
     Reflect.deleteProperty(process.env, 'MYFIN_WEB_URL');
-    expect(loadMcpConfig().enabled).toBe(false);
+    expect(loadMcpConfig()).toMatchObject({ enabled: false, missing: [] });
   });
 });

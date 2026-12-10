@@ -1,5 +1,10 @@
 export type McpConfig = {
   enabled: boolean;
+  /**
+   * Required settings that are unset. MCP stays off while this is non-empty, even when MCP_ENABLED
+   * is true, so servers upgrading without the new settings keep starting.
+   */
+  missing: string[];
   /** Public base URL of the API, without a trailing slash. Also the OAuth issuer. */
   publicUrl: string;
   /** Public URL of the web app, without a trailing slash. */
@@ -17,12 +22,9 @@ export const AUTH_CODE_TTL_SECONDS = 60;
 
 const trimTrailingSlash = (url: string) => url.replace(/\/+$/, '');
 
-const parseHttpUrl = (name: string, value: string | undefined): string => {
-  if (!value || !value.trim()) {
-    throw new Error(
-      `${name} is required when MCP is enabled. Set it, or set MCP_ENABLED=false to turn MCP off.`
-    );
-  }
+/** Returns undefined when the value is unset. Throws when it is set but not a valid URL. */
+const parseHttpUrl = (name: string, value: string | undefined): string | undefined => {
+  if (!value || !value.trim()) return undefined;
   let url: URL;
   try {
     url = new URL(value.trim());
@@ -38,20 +40,27 @@ const parseHttpUrl = (name: string, value: string | undefined): string => {
   return trimTrailingSlash(url.toString());
 };
 
-export const isMcpEnabled = () =>
-  (process.env.MCP_ENABLED ?? 'true').trim().toLowerCase() !== 'false';
+const isMcpSwitchedOn = () => (process.env.MCP_ENABLED ?? 'true').trim().toLowerCase() !== 'false';
+
+const DISABLED: Omit<McpConfig, 'missing'> = {
+  enabled: false,
+  publicUrl: '',
+  webUrl: '',
+  resource: '',
+};
 
 /**
- * Reads and validates the MCP settings from the environment. Throws a descriptive error when MCP is
- * enabled but its required settings are missing or invalid.
+ * Reads and validates the MCP settings from the environment. When MCP is enabled but
+ * MCP_PUBLIC_URL or MYFIN_WEB_URL is unset, MCP is turned off and `missing` names them. Throws only
+ * when a URL is set to an invalid value.
  */
 export const loadMcpConfig = (): McpConfig => {
-  if (!isMcpEnabled()) {
-    return { enabled: false, publicUrl: '', webUrl: '', resource: '' };
-  }
+  if (!isMcpSwitchedOn()) return { ...DISABLED, missing: [] };
   const publicUrl = parseHttpUrl('MCP_PUBLIC_URL', process.env.MCP_PUBLIC_URL);
   const webUrl = parseHttpUrl('MYFIN_WEB_URL', process.env.MYFIN_WEB_URL);
-  return { enabled: true, publicUrl, webUrl, resource: `${publicUrl}/mcp` };
+  const missing = [...(publicUrl ? [] : ['MCP_PUBLIC_URL']), ...(webUrl ? [] : ['MYFIN_WEB_URL'])];
+  if (!publicUrl || !webUrl) return { ...DISABLED, missing };
+  return { enabled: true, missing, publicUrl, webUrl, resource: `${publicUrl}/mcp` };
 };
 
 /**
@@ -67,6 +76,9 @@ export const getMcpConfig = (): McpConfig => {
   if (!cachedConfig) cachedConfig = loadMcpConfig();
   return cachedConfig;
 };
+
+/** Whether MCP is on server-wide: MCP_ENABLED is not false and both URLs are set. */
+export const isMcpEnabled = () => getMcpConfig().enabled;
 
 /** Test helper: forget the cached config so the next read picks up changed env vars. */
 export const resetMcpConfigCache = () => {

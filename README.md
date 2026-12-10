@@ -90,10 +90,12 @@ switch an app between full and read-only access, and create manual tokens for sc
 | Env var          | Default                     | Meaning                                                                                                                     |
 |------------------|-----------------------------|-----------------------------------------------------------------------------------------------------------------------------|
 | `MCP_ENABLED`    | `true`                      | Set to `false` to turn MCP off for every user: `/mcp`, `/oauth/*`, `/.well-known/*` and the Profile MCP section go away.     |
-| `MCP_PUBLIC_URL` | none, required when enabled | Public address of this API as apps see it, e.g. `https://api.example.com`. It is the token issuer, and `<MCP_PUBLIC_URL>/mcp` is the address apps connect to. |
-| `MYFIN_WEB_URL`  | none, required when enabled | Public address of the MyFin web app, e.g. `https://myfin.example.com`, where you approve apps.                              |
+| `MCP_PUBLIC_URL` | none, needed for MCP        | Public address of this API as apps see it, e.g. `https://api.example.com`. It is the token issuer, and `<MCP_PUBLIC_URL>/mcp` is the address apps connect to. |
+| `MYFIN_WEB_URL`  | none, needed for MCP        | Public address of the MyFin web app, e.g. `https://myfin.example.com`, where you approve apps.                              |
 
-The API refuses to start when MCP is enabled and either URL is missing.
+If either URL is unset, MCP stays off for every user (as with `MCP_ENABLED=false`) and the API logs a warning at
+startup naming the missing variable, so existing installs keep working after an upgrade. A URL that is set but
+invalid stops the API from starting.
 
 To connect an app, give it `<MCP_PUBLIC_URL>/mcp`:
 
