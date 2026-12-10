@@ -66,40 +66,42 @@ const sameText = (a: string, b: string) =>
  * A row repeats:
  * - an existing transaction with the same amount and accounts (see sameAccounts) within a day and
  *   a half of it, since other imports keep a time of day. Each existing transaction matches one
- *   row at most, the closest in time first;
+ *   row at most, and the closest row-transaction pairs of the whole batch are matched first;
  * - otherwise, an earlier row of the batch with the same date, amount, accounts and description,
  *   as when two screenshots overlap.
  *
- * A row's notDuplicateOf and keepRepeatedRow only set aside the matches the user reviewed. If the
- * same rows are imported again, they match the transactions the first import saved and are
- * flagged, so a retried import never saves them twice.
+ * Matching the closest pairs first makes retries safe: a transaction an earlier import saved has
+ * exactly its row's date, so it goes back to that row and can't be taken by a similar row nearby.
+ * A row's notDuplicateOf and keepRepeatedRow only set aside the matches the user reviewed, so
+ * rows imported again are flagged against the copies the first import saved.
  */
 export const matchDuplicates = (
   candidates: ImportCandidate[],
   existing: ExistingTransaction[]
 ): Map<number, Duplicate> => {
-  const matches = new Map<number, Duplicate>();
-  const used = new Set<number>();
-  candidates.forEach((row, index) => {
-    const nearest = existing
+  const pairs = candidates.flatMap((row, rowIndex) =>
+    existing
       .filter(
         (trx) =>
-          !used.has(trx.transactionId) &&
           !row.notDuplicateOf?.includes(trx.transactionId) &&
           cents(trx.amount) === cents(row.amount) &&
           sameAccounts(row, trx) &&
           Math.abs(trx.dateTimestamp - row.dateTimestamp) <= DUPLICATE_WINDOW_SECONDS
       )
-      .sort(
-        (a, b) =>
-          Math.abs(a.dateTimestamp - row.dateTimestamp) -
-          Math.abs(b.dateTimestamp - row.dateTimestamp)
-      )[0];
-    if (nearest) {
-      matches.set(row.row, { kind: 'existing', trx: nearest });
-      used.add(nearest.transactionId);
-      return;
-    }
+      .map((trx) => ({ row, rowIndex, trx, gap: Math.abs(trx.dateTimestamp - row.dateTimestamp) }))
+  );
+  pairs.sort((a, b) => a.gap - b.gap || a.rowIndex - b.rowIndex);
+
+  const matches = new Map<number, Duplicate>();
+  const used = new Set<number>();
+  for (const { row, trx } of pairs) {
+    if (matches.has(row.row) || used.has(trx.transactionId)) continue;
+    matches.set(row.row, { kind: 'existing', trx });
+    used.add(trx.transactionId);
+  }
+
+  candidates.forEach((row, index) => {
+    if (matches.has(row.row)) return;
     const earlier = candidates
       .slice(0, index)
       .find(

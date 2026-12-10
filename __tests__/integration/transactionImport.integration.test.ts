@@ -116,6 +116,49 @@ describe('Transaction import', () => {
     expect(await countTransactions(me.user.user_id)).toBe(2);
   });
 
+  test('importing the same rows again saves nothing', async () => {
+    // Recorded elsewhere 30 hours before row 1, as another import with a time of day might
+    await TransactionService.createTransaction(me.user.user_id, {
+      account_from_id: BigInt(me.accountId),
+      account_to_id: null,
+      amount: 2.5,
+      category_id: null,
+      date_timestamp: DAY - 30 * 60 * 60,
+      description: 'Coffee shop',
+      entity_id: null,
+      is_essential: false,
+      tags: [],
+      type: MYFIN.TRX_TYPES.EXPENSE,
+    });
+    const row = (n: number, dateTimestamp: number): ImportRow => ({
+      row: n,
+      dateTimestamp,
+      amount: 2.5,
+      description: 'Coffee',
+      accountFromId: me.accountId,
+      accountToId: null,
+      categoryId: null,
+      entityId: null,
+      isEssential: false,
+      tagNames: [],
+    });
+    const rows = [row(1, DAY), row(2, DAY + 24 * 60 * 60)];
+
+    const first = await TransactionImportService.importTransactions(
+      me.user.user_id,
+      me.accountId,
+      rows
+    );
+    expect(first.toImport.map((r) => r.row)).toEqual([2]);
+    const retry = await TransactionImportService.importTransactions(
+      me.user.user_id,
+      me.accountId,
+      rows
+    );
+    expect(retry.createdIds).toEqual([]);
+    expect(await countTransactions(me.user.user_id)).toBe(2);
+  });
+
   test("refuses to import into another user's account", async () => {
     await expect(
       TransactionImportService.importTransactions(me.user.user_id, other.accountId, [

@@ -147,4 +147,19 @@ describe('matchDuplicates', () => {
     const replay = matchDuplicates(twice, [coffee, savedByFirstImport]);
     expect([matchedTrx(replay, 1), matchedTrx(replay, 2)].sort()).toEqual([1, 2]);
   });
+
+  test('a retried import finds every row it saved, even next to a similar transaction', () => {
+    // Row 1 matches transaction 1 (30 hours earlier) and is skipped; row 2 has none and is saved
+    const rows = [row(1, { date: '2026-12-02' }), row(2, { date: '2026-12-03' })];
+    const old = existing(1, '2026-12-02', { dateTimestamp: at('2026-12-02') - 30 * 60 * 60 });
+    const first = matchDuplicates(rows, [old]);
+    expect(matchedTrx(first, 1)).toBe(1);
+    expect(first.has(2)).toBe(false);
+    // On a retry row 1 is closer to row 2's saved copy than to transaction 1, but the copy goes
+    // back to row 2 (same date) and row 1 keeps transaction 1: nothing is imported again
+    const copy = existing(2, '2026-12-03');
+    const retry = matchDuplicates(rows, [old, copy]);
+    expect(matchedTrx(retry, 1)).toBe(1);
+    expect(matchedTrx(retry, 2)).toBe(2);
+  });
 });
