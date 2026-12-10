@@ -58,14 +58,63 @@ const queryParams = (req: Request): Record<string, unknown> => {
   return params;
 };
 
+const escapeHtml = (value: string) =>
+  value.replace(
+    /[&<>"']/g,
+    (char) =>
+      ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char] as string
+  );
+
+const callbackHost = (redirectUri: string) => {
+  const url = new URL(redirectUri);
+  return url.host || url.protocol.replace(':', '');
+};
+
+/**
+ * Shows an authorization error on MyFin. Callbacks come from clients that registered themselves,
+ * so the browser is never sent to one automatically: when the callback is known to be registered,
+ * the page links back to it and the user decides whether to follow.
+ */
+export const authorizeErrorPage = (message: string, returnUrl?: string) => {
+  const back = returnUrl
+    ? `<p><a href="${escapeHtml(returnUrl)}" rel="noreferrer">Return to ${escapeHtml(callbackHost(returnUrl))}</a></p>`
+    : '';
+  return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MyFin</title>
+<style>body{font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem;line-height:1.5}</style>
+</head>
+<body>
+<h1>MyFin could not connect this app</h1>
+<p>${escapeHtml(message)}</p>
+${back}
+</body>
+</html>`;
+};
+
+const sendAuthorizeError = (res: Response, message: string, returnUrl?: string) => {
+  res
+    .status(400)
+    .set(
+      'Content-Security-Policy',
+      "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+    )
+    .set('X-Frame-Options', 'DENY')
+    .set('Referrer-Policy', 'no-referrer')
+    .type('html')
+    .send(authorizeErrorPage(message, returnUrl));
+};
+
 const authorize = async (req: Request, res: Response) => {
   const params = queryParams(req);
   try {
     const { redirectError } = await McpAuthService.validateAuthorizationRequest(params);
     if (redirectError) {
       const state = typeof params.state === 'string' ? params.state : undefined;
-      res.redirect(
-        302,
+      sendAuthorizeError(
+        res,
+        redirectError.message,
         McpAuthService.buildErrorRedirect(params.redirect_uri as string, state, redirectError)
       );
       return;
@@ -74,11 +123,8 @@ const authorize = async (req: Request, res: Response) => {
     res.redirect(302, `${getMcpConfig().webUrl}/#/oauth/authorize?${search}`);
   } catch (err) {
     if (err instanceof OAuthFlowError) {
-      // The redirect_uri can't be trusted, so the error is shown here instead of redirected.
-      res
-        .status(400)
-        .type('text/plain')
-        .send(`MyFin could not process this authorization request: ${err.message}`);
+      // The client or redirect_uri is unknown, so there is nowhere safe to send the user back to.
+      sendAuthorizeError(res, err.message);
       return;
     }
     sendOAuthError(res, err);

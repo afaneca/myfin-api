@@ -458,25 +458,47 @@ describe('MCP token lifecycle', () => {
     const get = (params: Record<string, string>) =>
       fetch(`${baseUrl}/oauth/authorize?${new URLSearchParams(params)}`, { redirect: 'manual' });
 
-    // Unknown client or unregistered redirect: shown, never redirected
-    expect((await get(authorizeParams('mcp-unknown'))).status).toBe(400);
-    expect(
-      (await get(authorizeParams(clientId, { redirect_uri: 'https://evil.example/cb' }))).status
-    ).toBe(400);
+    // Unknown client or unregistered redirect: shown, with no way back to the callback
+    const unknown = await get(authorizeParams('mcp-unknown'));
+    expect(unknown.status).toBe(400);
+    expect(await unknown.text()).not.toContain('href=');
+    const evil = await get(authorizeParams(clientId, { redirect_uri: 'https://evil.example/cb' }));
+    expect(evil.status).toBe(400);
+    expect(await evil.text()).not.toContain('evil.example');
 
-    // Valid redirect but bad request: sent back to the client with an error
-    const noPkce = await get(authorizeParams(clientId, { code_challenge_method: 'plain' }));
-    expect(noPkce.status).toBe(302);
-    const location = new URL(noPkce.headers.get('location'));
-    expect(location.searchParams.get('error')).toBe('invalid_request');
-    expect(location.searchParams.get('state')).toBe('xyz-state');
-
-    const wrongResource = await get(
-      authorizeParams(clientId, { resource: 'https://elsewhere.test/mcp' })
-    );
-    expect(new URL(wrongResource.headers.get('location')).searchParams.get('error')).toBe(
-      'invalid_target'
-    );
+    // A freshly registered callback with a bad request: the error stays on MyFin, and the page
+    // only links back to the callback for the user to follow
+    const freshCallback = 'https://fresh-callback.example/cb';
+    const freshClient = await fetch(`${baseUrl}/oauth/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ client_name: '<b>Fresh</b>', redirect_uris: [freshCallback] }),
+    }).then((r) => r.json());
+    for (const [overrides, error] of [
+      [{ code_challenge_method: 'plain' }, 'invalid_request'],
+      [{ resource: 'https://elsewhere.test/mcp' }, 'invalid_target'],
+      [{ response_type: 'token' }, 'unsupported_response_type'],
+      [{ scope: 'admin' }, 'invalid_scope'],
+    ] as const) {
+      const res = await get(
+        authorizeParams(freshClient.client_id, {
+          redirect_uri: freshCallback,
+          state: '"><script>x</script>',
+          ...overrides,
+        })
+      );
+      expect(res.status, error).toBe(400);
+      expect(res.headers.get('location'), error).toBeNull();
+      expect(res.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+      const html = await res.text();
+      expect(html).not.toContain('<script>');
+      const link = /href="([^"]+)"/.exec(html)?.[1].replaceAll('&amp;', '&');
+      const back = new URL(link);
+      expect(`${back.origin}${back.pathname}`).toBe(freshCallback);
+      expect(back.searchParams.get('error')).toBe(error);
+      expect(back.searchParams.get('state')).toBe('"><script>x</script>');
+      expect(html).toContain('Return to fresh-callback.example');
+    }
   });
 
   test('revoking from Profile, revocation endpoint and manual tokens', async () => {
