@@ -31,7 +31,6 @@ type LoginUserRecord = {
   username: string;
   password: string;
   email: string;
-  sessionkey: string | null;
   last_update_timestamp: bigint;
   currency: string;
   is_demo: boolean;
@@ -67,7 +66,6 @@ const getLoginUserRecordByUsername = async (
         username,
         password,
         email,
-        sessionkey,
         last_update_timestamp,
         currency,
         is_demo,
@@ -164,7 +162,7 @@ const userService = {
       user_id: data.user_id,
       username: data.username,
       email: data.email,
-      sessionkey: mobile ? data.sessionkey : sessionkey,
+      sessionkey: mobile ? null : sessionkey,
       sessionkey_mobile: mobile ? sessionkey : null,
       last_update_timestamp: data.last_update_timestamp,
       accounts,

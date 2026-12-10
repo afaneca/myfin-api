@@ -24,11 +24,15 @@ const extendUserSession = async (username: string, mobile = false) => {
   });
 };
 
-const checkIfUserExists = async (username: string, key: string) => {
-  const whereCondition = {
-    username: username,
-    OR: [{ sessionkey: key }, { sessionkey_mobile: key }],
-  };
+/**
+ * Finds the user whose session key for the given session type matches the key sent.
+ * Mobile requests only match sessionkey_mobile and web requests only match sessionkey.
+ */
+const findUserBySessionKey = async (username: string, key: string, mobile: boolean) => {
+  if (!username || !key) return null;
+  const whereCondition = mobile
+    ? { username, sessionkey_mobile: key }
+    : { username, sessionkey: key };
 
   return User.findUnique({
     where: whereCondition,
@@ -58,7 +62,7 @@ const checkIfSessionKeyIsValid = async (
   renewTrustLimit = true,
   mobile = false
 ) => {
-  const userData = await checkIfUserExists(username, key);
+  const userData = await findUserBySessionKey(username, key, mobile);
   if (userData) {
     // User exists, check if trustlimit has expired
     if (checkIfTrustLimitHasExpired(mobile ? userData.trustlimit_mobile : userData.trustlimit)) {

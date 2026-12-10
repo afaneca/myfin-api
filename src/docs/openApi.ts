@@ -123,7 +123,8 @@ const ROOT_INFO_RESPONSE_SCHEMA = {
 };
 
 const HEADER_MOBILE_PARAMETER = {
-  description: 'Optional mobile session mode header. Use `true` for mobile sessions.',
+  description:
+    'Optional mobile session mode header. Use `true` for mobile sessions, which must authenticate with the `sessionkey_mobile` returned by a mobile login.',
   in: 'header',
   name: 'mobile',
   required: false,
