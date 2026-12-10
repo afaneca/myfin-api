@@ -1206,6 +1206,73 @@ describe('MCP transaction import', () => {
     await client.close();
   });
 
+  test('repeated rows and rows the rules move to another account are checked too', async () => {
+    const { user, session, client } = await connect('mcp-import-dupes', true);
+    const [account, other] = await prisma.accounts.findMany({
+      where: { users_user_id: user.user_id },
+      orderBy: { account_id: 'asc' },
+      take: 2,
+    });
+    const accountId = Number(account.account_id);
+    const otherId = Number(other.account_id);
+    const rule = await sessionFetch(session, 'POST', '/rules/', {
+      matcher_description_operator: 'CONTAINS',
+      matcher_description_value: 'Card Settlement',
+      assign_account_from_id: otherId,
+    });
+    expect(rule.status).toBe(200);
+    // Already recorded in the other account, where the rule sends the row
+    const settled = (
+      await result(client, 'create_transaction', {
+        type: 'expense',
+        amount: 250.75,
+        date: '2026-09-10',
+        description: 'Credit card payment',
+        account_from_id: otherId,
+      })
+    ).transaction;
+
+    // Two overlapping screenshots: the lunch appears twice
+    const rows = [
+      { date: '2026-09-09', description: 'Bakery', amount: 3.42, type: 'expense' },
+      { date: '2026-09-10', description: 'Lunch Place', amount: 12.31, type: 'expense' },
+      { date: '2026-09-10', description: 'LUNCH PLACE', amount: 12.31, type: 'expense' },
+      { date: '2026-09-10', description: 'Card Settlement 09', amount: 250.75, type: 'expense' },
+    ];
+    const preview = await result(client, 'preview_transaction_import', {
+      account_id: accountId,
+      rows,
+    });
+    expect(preview).toMatchObject({ to_import: 2, possible_duplicates: 2 });
+    expect(preview.rows[1].possible_duplicate).toBeNull();
+    expect(preview.rows[2]).toMatchObject({
+      possible_duplicate: { same_as_row: 2, amount: 12.31, description: 'Lunch Place' },
+      will_import: false,
+    });
+    expect(preview.rows[3]).toMatchObject({
+      account_from: { id: otherId },
+      possible_duplicate: { transaction_id: settled.transaction_id },
+      will_import: false,
+    });
+
+    const before = await accountTrxCount(account.account_id);
+    const imported = await result(client, 'import_transactions', { account_id: accountId, rows });
+    expect(imported.imported).toBe(2);
+    expect(imported.skipped_duplicates.map((r: Json) => r.row)).toEqual([3, 4]);
+    expect(await accountTrxCount(account.account_id)).toBe(before + 2);
+
+    // Asked to keep the repeat (two lunches): it is imported
+    const kept = await result(client, 'import_transactions', {
+      account_id: accountId,
+      rows: [
+        { ...rows[1], date: '2026-09-12' },
+        { ...rows[2], date: '2026-09-12', include_duplicate: true },
+      ],
+    });
+    expect(kept.imported).toBe(2);
+    await client.close();
+  });
+
   test('two imports of the same rows at once add them only once', async () => {
     const { user, tokens } = await connect('mcp-import-race', true, false);
     const account = await prisma.accounts.create({
