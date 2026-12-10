@@ -103,10 +103,12 @@ const createTransaction = async (req, res, next) => {
   try {
     const sessionData = await CommonsController.checkAuthSessionValidity(req);
     const trx = await createTransactionSchema.validateAsync(req.body);
-    await TransactionService.createTransaction(sessionData.userId, {
+    const added = await TransactionService.createTransaction(sessionData.userId, {
       ...trx,
       tags: JSON.parse(trx.tags),
     });
+    // For in-process callers (MCP tools); not part of the HTTP response
+    res.locals.createdId = added.transaction_id;
     res.json(`Transaction successfully created`);
   } catch (err) {
     Logger.addLog(err);

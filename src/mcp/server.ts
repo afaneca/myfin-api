@@ -15,7 +15,7 @@ import { getMcpConfig, protectedResourceMetadataUrl } from './config.js';
 import { InternalApiError, createInternalApi } from './internalApi.js';
 import { UNTRUSTED_TEXT_NOTE } from './tools/format.js';
 import { readTools } from './tools/readTools.js';
-import type { McpToolDefinition, ToolContext } from './tools/types.js';
+import { type McpToolDefinition, type ToolContext, ToolInputError } from './tools/types.js';
 import { writeTools } from './tools/writeTools.js';
 
 const require = createRequire(import.meta.url);
@@ -29,20 +29,35 @@ export const writeToolNames = new Set(
   allTools.filter((tool) => tool.access === 'write').map((tool) => tool.name)
 );
 
-type McpCaller = {
+export type McpCaller = {
   userId: bigint;
   username: string;
   currency: string;
   accessMode: McpAccessMode;
   grantId: bigint;
+  grantName: string;
 };
 
 const SERVER_INSTRUCTIONS = [
   "MyFin is the user's personal finance app. Amounts are decimals in the currency each tool returns.",
   'Ids are returned next to names; use list_categories_entities_tags to map names to ids.',
   'Start with get_overview for a summary.',
+  'Tools that change data are only available when the user allowed changes. Before calling one, resolve ids with the list tools and confirm anything ambiguous (amount, date, account, category) with the user.',
   UNTRUSTED_TEXT_NOTE,
 ].join(' ');
+
+/** One line per write tool call: who, through which connection, which tool and record. */
+export const auditWrite = (
+  caller: McpCaller,
+  toolName: string,
+  outcome: 'ok' | 'failed',
+  recordId: string | undefined
+) => {
+  Logger.addLog(
+    `MCP write: tool=${toolName} outcome=${outcome} user=${caller.username} (id ${caller.userId}) connection="${caller.grantName}" (grant ${caller.grantId}) record=${recordId ?? 'none'}`,
+    true
+  );
+};
 
 const callerFrom = (authInfo: AuthInfo | undefined): McpCaller | undefined =>
   authInfo?.extra?.caller as McpCaller | undefined;
@@ -66,13 +81,10 @@ export const buildMcpServer = (caller: McpCaller) => {
     }
   );
   const canWrite = caller.accessMode === 'full';
-  const ctx: ToolContext = {
-    api: createInternalApi(
-      { userId: caller.userId, username: caller.username },
-      { allowWrites: canWrite }
-    ),
-    currency: caller.currency,
-  };
+  const api = createInternalApi(
+    { userId: caller.userId, username: caller.username },
+    { allowWrites: canWrite }
+  );
 
   for (const tool of allTools) {
     if (tool.access === 'write' && !canWrite) continue;
@@ -85,9 +97,26 @@ export const buildMcpServer = (caller: McpCaller) => {
         annotations: { title: tool.title, ...tool.annotations },
       },
       async (args: Record<string, unknown>) => {
+        let recordId: string | undefined;
+        const ctx: ToolContext = {
+          api,
+          currency: caller.currency,
+          userId: caller.userId,
+          setAuditRecord: (id) => {
+            recordId = id;
+          },
+        };
+        const isWrite = tool.access === 'write';
         try {
-          return toolResult(await tool.run(args, ctx));
+          const result = await tool.run(args, ctx);
+          if (isWrite) {
+            auditWrite(caller, tool.name, 'ok', recordId);
+            await McpAuthService.markGrantUsed(caller.grantId);
+          }
+          return toolResult(result);
         } catch (err) {
+          if (isWrite) auditWrite(caller, tool.name, 'failed', recordId);
+          if (err instanceof ToolInputError) return toolError(err.message);
           if (err instanceof InternalApiError) {
             return toolError(`MyFin refused the request (${err.status}): ${err.message}`);
           }
@@ -115,6 +144,7 @@ const verifier: OAuthTokenVerifier = {
       currency: user.currency,
       accessMode: verified.accessMode,
       grantId: verified.grantId,
+      grantName: verified.grantName,
     };
     return {
       token,

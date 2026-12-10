@@ -44,6 +44,30 @@ describe('in-process REST calls for MCP tools', () => {
     }
   });
 
+  test('write routes are only reachable with allowWrites', async () => {
+    const readOnly = createInternalApi({ userId: 1n, username: 'someone' }, { allowWrites: false });
+    for (const route of MCP_WRITE_ROUTES) {
+      await expect(readOnly.call(route)).rejects.toMatchObject({ status: 403 });
+    }
+  });
+
+  test('deletes are limited to single transactions', async () => {
+    const deletes = [...MCP_WRITE_ROUTES].filter((route) => route.startsWith('DELETE '));
+    expect(deletes).toEqual(['DELETE /trxs/']);
+    for (const route of [
+      'DELETE /accounts/',
+      'DELETE /cats/',
+      'DELETE /entities/',
+      'DELETE /tags/:id',
+      'DELETE /budgets/',
+      'DELETE /invest/assets/:id',
+      'POST /trxs/import/step2',
+      'PUT /users/annual-planning',
+    ]) {
+      await expect(api.call(route as never), route).rejects.toMatchObject({ status: 403 });
+    }
+  });
+
   test('read routes are all GET except the rules engine suggestion', () => {
     const nonGet = [...MCP_READ_ROUTES].filter((route) => !route.startsWith('GET '));
     expect(nonGet).toEqual(['POST /trxs/auto-cat-trx']);

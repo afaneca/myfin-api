@@ -81,7 +81,7 @@ first steps to get started.
 # 🤖 MCP server
 
 MyFin includes an [MCP](https://modelcontextprotocol.io) server at `/mcp`, so AI apps such as Claude, Cursor or your own
-agents can read your MyFin data. It uses the Streamable HTTP transport and the standard MCP sign-in (OAuth 2.1):
+agents can read your MyFin data and, when you allow it, make changes. It uses the Streamable HTTP transport and the standard MCP sign-in (OAuth 2.1):
 the app opens the MyFin web app, you sign in and approve it, and it never sees your password.
 
 MCP is off for each user until they turn it on in **Profile > MCP**, where they can also see and revoke connected apps,
@@ -97,6 +97,52 @@ If either URL is unset, MCP stays off for every user (as with `MCP_ENABLED=false
 startup naming the missing variable, so existing installs keep working after an upgrade. A URL that is set but
 invalid stops the API from starting.
 
+## Tools
+
+Every connection can use the read tools. The write tools are only offered to connections with full access (the
+**Allow changes** box when approving an app, or the Full / Read only switch in Profile); a read-only connection that
+calls one gets `403 insufficient_scope`. Tools run the same code as the REST API, so its validation and ownership
+checks apply, and amounts are decimals in the user's currency.
+
+| Read tools                        | Returns                                                                    |
+|-----------------------------------|----------------------------------------------------------------------------|
+| `get_overview`                    | Net worth, this month's income and expenses, the last 6 months, counts     |
+| `list_accounts`                   | Accounts with type, status and balance                                     |
+| `list_categories_entities_tags`   | Every category, entity and tag with its id                                 |
+| `search_transactions`             | Transactions matching a text, optionally in one month                      |
+| `get_category_month_transactions` | Transactions of one category in one month                                  |
+| `list_budgets`                    | Monthly budgets with planned and actual totals                             |
+| `get_budget`                      | One month's budget by category                                             |
+| `get_year_planner`                | Year planner: planned vs actual per category, margins, routes and moves    |
+| `get_month_breakdown`             | Income and expenses of one month by category                               |
+| `get_category_trend`              | Monthly totals of one category, entity or tag                              |
+| `get_yearly_totals`               | One year's income and expenses per category, entity and tag                |
+| `get_net_worth`                   | Month-end balances over time and projected balances                        |
+| `get_investments`                 | Assets, values and returns                                                 |
+| `list_goals`                      | Savings goals and their progress                                           |
+| `suggest_category`                | Category, entity and accounts the rules would assign to a transaction     |
+
+| Write tools              | Changes                                                                                      |
+|--------------------------|----------------------------------------------------------------------------------------------|
+| `create_transaction`     | Adds one expense, income or transfer                                                         |
+| `update_transaction`     | Changes fields of one transaction                                                            |
+| `delete_transaction`     | Deletes one transaction and returns what was deleted                                         |
+| `create_category`        | Adds one category                                                                            |
+| `create_entity`          | Adds one entity (payee or payer)                                                             |
+| `create_tag`             | Adds one tag                                                                                 |
+| `set_budget_values`      | Sets planned expenses or income of categories in one open monthly budget                     |
+| `set_year_plan_category` | Year planner: sets one category's yearly margin and whether it keeps its surplus             |
+| `set_year_plan_route`    | Year planner: adds, changes or removes one surplus route                                     |
+| `move_year_plan_money`   | Year planner: moves money from a category's yearly balance to another category or out of it  |
+| `update_asset_value`     | Records an investment asset's value for a month                                              |
+
+Write tools change one record per call. They can't delete accounts, categories, entities, tags, budgets or assets,
+import data, or touch users, logins, backups or setup. The Year planner tools need the Year planner turned on and
+keep every other margin, route and move as saved. Each write call is logged (`MCP write: tool=... user=...
+connection=... record=...`, without amounts or descriptions) and updates the connection's last used time.
+
+## Connecting
+
 To connect an app, give it `<MCP_PUBLIC_URL>/mcp`:
 
 - **claude.ai and the Claude apps**: Settings > Connectors > Add custom connector. Their connectors call your server from
@@ -104,6 +150,8 @@ To connect an app, give it `<MCP_PUBLIC_URL>/mcp`:
 - **Claude Code**: `claude mcp add --transport http myfin https://api.example.com/mcp`, then `/mcp` to sign in.
 - **Scripts and agents without OAuth**: create a manual token in Profile and send it as `Authorization: Bearer <token>`.
 - **Testing**: `npx @modelcontextprotocol/inspector`, then connect to `<MCP_PUBLIC_URL>/mcp`.
+
+## Reverse proxies
 
 Behind a reverse proxy, pass `/mcp`, `/oauth/*` and `/.well-known/*` through to the API, and turn off response
 buffering for `/mcp` (nginx: `proxy_buffering off;`). If the API is served under a path prefix, apps also look for

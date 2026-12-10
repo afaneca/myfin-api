@@ -56,6 +56,8 @@ export type AuthorizationRequest = {
 export type VerifiedMcpToken = {
   userId: bigint;
   grantId: bigint;
+  /** Name of the connected app or manual token, for audit logs. */
+  grantName: string;
   accessMode: McpAccessMode;
   clientId: string;
   expiresAt: number;
@@ -461,6 +463,7 @@ const verifyAccessToken = async (token: string): Promise<VerifiedMcpToken | null
   return {
     userId: grant.users_user_id,
     grantId: grant.grant_id,
+    grantName: grant.name,
     accessMode: grant.access_mode as McpAccessMode,
     clientId: grant.client_id ?? `manual-token-${grant.grant_id}`,
     // Manual tokens never expire; report a near-future expiry so the bearer gate accepts them.
@@ -470,6 +473,13 @@ const verifyAccessToken = async (token: string): Promise<VerifiedMcpToken | null
         : Number(record.expires_timestamp),
     resource: record.resource,
   };
+};
+
+/** Records that a grant was just used, without the throttling applied to every request. */
+const markGrantUsed = async (grantId: bigint) => {
+  await prisma.mcp_grants
+    .update({ where: { grant_id: grantId }, data: { last_used_timestamp: now() } })
+    .catch(() => undefined);
 };
 
 // USER-FACING MANAGEMENT (web session only)
@@ -593,6 +603,7 @@ export default {
   refreshAccessToken,
   revokeToken,
   verifyAccessToken,
+  markGrantUsed,
   getMcpStatus,
   setMcpEnabled,
   setGrantAccessMode,

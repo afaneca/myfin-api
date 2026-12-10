@@ -2,7 +2,6 @@ import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
-import { z } from 'zod';
 import { prisma } from '../../src/config/prisma.js';
 import { computeS256Challenge, hashToken } from '../../src/mcp/oauth/tokenCrypto.js';
 import McpAuthService from '../../src/services/mcpAuthService.js';
@@ -18,24 +17,6 @@ const VERIFIER = 'test-verifier-0123456789-abcdefghijklmnopqrstuvwxyz';
 // These tests make far more than 100 requests a minute from one address.
 vi.mock('../../src/middlewares/rateLimiter.js', () => ({
   rateLimiter: () => (_req: unknown, _res: unknown, next: () => void) => next(),
-}));
-
-// A stand-in write tool, so the read-only rules can be checked before phase 2 adds real ones.
-vi.mock('../../src/mcp/tools/writeTools.js', () => ({
-  writeTools: [
-    {
-      name: 'test_write_tool',
-      access: 'write',
-      title: 'Test write tool',
-      description: 'Tries to call a write route that is not on the allowlist.',
-      inputSchema: z.object({}),
-      annotations: { readOnlyHint: false },
-      run: async (_args: unknown, ctx: { api: { call: (route: string) => Promise<unknown> } }) => {
-        await ctx.api.call('DELETE /trxs/');
-        return { ok: true };
-      },
-    },
-  ],
 }));
 
 const READ_TOOLS = [
@@ -54,6 +35,20 @@ const READ_TOOLS = [
   'get_investments',
   'list_goals',
   'suggest_category',
+];
+
+const WRITE_TOOLS = [
+  'create_transaction',
+  'update_transaction',
+  'delete_transaction',
+  'create_category',
+  'create_entity',
+  'create_tag',
+  'set_budget_values',
+  'set_year_plan_category',
+  'set_year_plan_route',
+  'move_year_plan_money',
+  'update_asset_value',
 ];
 
 let server: Server;
@@ -532,14 +527,15 @@ describe('access mode and the per-user switch', () => {
     const grant = await prisma.mcp_grants.findFirstOrThrow({ where: { kind: 'oauth' } });
 
     let client = await mcpClient(tokens.access_token);
-    expect((await client.listTools()).tools.map((t) => t.name)).not.toContain('test_write_tool');
+    const readOnlyTools = (await client.listTools()).tools.map((t) => t.name);
+    for (const name of WRITE_TOOLS) expect(readOnlyTools).not.toContain(name);
     await client.close();
 
     const call = await postMcp(tokens.access_token, {
       jsonrpc: '2.0',
       id: 1,
       method: 'tools/call',
-      params: { name: 'test_write_tool', arguments: {} },
+      params: { name: 'delete_transaction', arguments: { transaction_id: 1 } },
     });
     expect(call.status).toBe(403);
     expect(call.headers.get('www-authenticate')).toContain('error="insufficient_scope"');
@@ -551,11 +547,10 @@ describe('access mode and the per-user switch', () => {
     expect(update.status).toBe(200);
     client = await mcpClient(tokens.access_token);
     const tools = (await client.listTools()).tools;
-    expect(tools.map((t) => t.name)).toContain('test_write_tool');
-    // Write tools may still only reach allowlisted write routes
-    const refused = await callTool(client, 'test_write_tool');
-    expect(refused.isError).toBe(true);
-    expect(JSON.stringify(refused.content)).toContain('not available to MCP tools');
+    expect(tools.map((t) => t.name)).toEqual(expect.arrayContaining(WRITE_TOOLS));
+    const missing = await callTool(client, 'delete_transaction', { transaction_id: 1 });
+    expect(missing.isError).toBe(true);
+    expect(JSON.stringify(missing.content)).toContain('was not found');
     await client.close();
   });
 
@@ -614,5 +609,428 @@ describe('access mode and the per-user switch', () => {
       });
       expect(res.status, path).toBe(401);
     }
+  });
+});
+
+describe('MCP write tools', () => {
+  const today = () => new Date().toISOString().slice(0, 10);
+  const thisYear = () => new Date().getUTCFullYear();
+
+  const connectWriter = async (username: string, withDemoData = true) => {
+    const owner = await createUser(username, withDemoData);
+    await enableMcp(owner.session);
+    const { tokens } = await connectApp(owner.session, true);
+    expect(tokens.scope).toBe('read write');
+    const client = await mcpClient(tokens.access_token);
+    return { ...owner, client };
+  };
+
+  const budgetCategories = (userId: bigint) =>
+    prisma.categories.findMany({
+      where: { users_user_id: userId, status: 'Ativa', exclude_from_budgets: 0 },
+      orderBy: { category_id: 'asc' },
+    });
+
+  const ok = async (client: Client, name: string, args: Record<string, unknown>) => {
+    const result = await callTool(client, name, args);
+    expect(result.isError, `${name}: ${JSON.stringify(result.content)}`).toBeFalsy();
+    return result.structuredContent;
+  };
+
+  const refused = async (client: Client, name: string, args: Record<string, unknown>) => {
+    const result = await callTool(client, name, args);
+    expect(result.isError, `${name} should fail`).toBe(true);
+    return JSON.stringify(result.content);
+  };
+
+  test('full access lists every tool; transactions, categories, entities and tags', async () => {
+    const log = vi.spyOn(console, 'log');
+    const { user, client } = await connectWriter('mcp-writer');
+    const tools = (await client.listTools()).tools;
+    expect(tools.map((t) => t.name).sort()).toEqual([...READ_TOOLS, ...WRITE_TOOLS].sort());
+    for (const tool of tools.filter((t) => WRITE_TOOLS.includes(t.name))) {
+      expect(tool.annotations?.readOnlyHint, tool.name).toBe(false);
+    }
+
+    const tag = (await ok(client, 'create_tag', { name: 'mcp-tag' })).tag;
+    expect(tag.tag_id).toBeGreaterThan(0);
+    expect(await refused(client, 'create_tag', { name: 'MCP-TAG' })).toContain('already exists');
+    const entity = (await ok(client, 'create_entity', { name: 'MCP Bakery' })).entity;
+    expect(entity.entity_id).toBeGreaterThan(0);
+    const category = (await ok(client, 'create_category', { name: 'MCP Pets', icon: 'pets' }))
+      .category;
+    const storedCategory = await prisma.categories.findUniqueOrThrow({
+      where: { category_id: BigInt(category.category_id) },
+    });
+    expect(storedCategory).toMatchObject({ name: 'MCP Pets', users_user_id: user.user_id });
+
+    const accounts = (await callTool(client, 'list_accounts')).structuredContent.accounts;
+    const [from, to] = accounts.map((a: Json) => a.account_id);
+    const balanceBefore = await prisma.accounts.findUniqueOrThrow({
+      where: { account_id: BigInt(from) },
+    });
+
+    const created = (
+      await ok(client, 'create_transaction', {
+        type: 'expense',
+        amount: 12.34,
+        date: today(),
+        description: 'Dog food',
+        account_from_id: from,
+        account_to_id: to, // ignored for an expense
+        category_id: category.category_id,
+        entity_id: entity.entity_id,
+        tag_ids: [tag.tag_id],
+      })
+    ).transaction;
+    expect(created).toMatchObject({
+      type: 'expense',
+      amount: 12.34,
+      date: today(),
+      description: 'Dog food',
+      category: { id: category.category_id, name: 'MCP Pets' },
+      entity: { id: entity.entity_id },
+      account_from: { id: from },
+      account_to: null,
+      tags: [{ id: tag.tag_id, name: 'mcp-tag' }],
+    });
+    const balanceAfter = await prisma.accounts.findUniqueOrThrow({
+      where: { account_id: BigInt(from) },
+    });
+    expect(balanceAfter.current_balance).toBe(balanceBefore.current_balance - 1234n);
+
+    // Unknown ids and inconsistent fields are explained, not saved
+    expect(
+      await refused(client, 'create_transaction', {
+        type: 'expense',
+        amount: 1,
+        date: today(),
+        account_from_id: from,
+        tag_ids: [999999],
+      })
+    ).toContain('Unknown tag id');
+    expect(
+      await refused(client, 'update_transaction', {
+        transaction_id: created.transaction_id,
+        type: 'income',
+      })
+    ).toContain('account_to_id');
+
+    const updated = await ok(client, 'update_transaction', {
+      transaction_id: created.transaction_id,
+      amount: 20,
+      description: 'Dog food, large bag',
+      entity_id: null,
+    });
+    expect(updated.before.amount).toBe(12.34);
+    expect(updated.after).toMatchObject({
+      amount: 20,
+      description: 'Dog food, large bag',
+      entity: null,
+      category: { id: category.category_id },
+      tags: [{ id: tag.tag_id }],
+      date: today(),
+    });
+
+    const deleted = await ok(client, 'delete_transaction', {
+      transaction_id: created.transaction_id,
+    });
+    expect(deleted.transaction).toMatchObject({ amount: 20, description: 'Dog food, large bag' });
+    expect(
+      await prisma.transactions.findUnique({
+        where: { transaction_id: BigInt(created.transaction_id) },
+      })
+    ).toBeNull();
+    const balanceRestored = await prisma.accounts.findUniqueOrThrow({
+      where: { account_id: BigInt(from) },
+    });
+    expect(balanceRestored.current_balance).toBe(balanceBefore.current_balance);
+
+    // Audit log: one line per write call naming the connection, user, tool and record
+    const lines = log.mock.calls.map((call) => String(call[0]));
+    expect(lines).toContainEqual(
+      expect.stringMatching(
+        new RegExp(
+          `^MCP write: tool=create_transaction outcome=ok user=mcp-writer \\(id ${user.user_id}\\) connection="Test Agent" \\(grant \\d+\\) record=transaction ${created.transaction_id}$`
+        )
+      )
+    );
+    expect(lines).toContainEqual(
+      expect.stringContaining(
+        `tool=delete_transaction outcome=ok user=mcp-writer (id ${user.user_id})`
+      )
+    );
+    expect(lines).toContainEqual(expect.stringContaining('tool=create_tag outcome=failed'));
+    for (const line of lines.filter((l) => l.startsWith('MCP write:'))) {
+      expect(line).not.toContain('Dog food');
+      expect(line).not.toContain('12.34');
+    }
+    const grant = await prisma.mcp_grants.findFirstOrThrow({
+      where: { users_user_id: user.user_id },
+    });
+    expect(grant.last_used_timestamp).not.toBeNull();
+    log.mockRestore();
+    await client.close();
+  });
+
+  test('budget values and asset values', async () => {
+    const { user, client } = await connectWriter('mcp-budgeter');
+    const openBudget = await prisma.budgets.findFirstOrThrow({
+      where: { users_user_id: user.user_id, is_open: true },
+    });
+    const closedBudget = await prisma.budgets.findFirstOrThrow({
+      where: { users_user_id: user.user_id, is_open: false },
+    });
+    const [category] = await budgetCategories(user.user_id);
+    const categoryId = Number(category.category_id);
+
+    const result = await ok(client, 'set_budget_values', {
+      budget_id: Number(openBudget.budget_id),
+      values: [{ category_id: categoryId, planned_expenses: 432.1 }],
+    });
+    expect(result.categories[0]).toMatchObject({
+      category_id: categoryId,
+      planned_expenses: 432.1,
+    });
+    const budget = (
+      await callTool(client, 'get_budget', {
+        budget_id: Number(openBudget.budget_id),
+        include_empty: true,
+      })
+    ).structuredContent;
+    expect(budget.categories.find((c: Json) => c.category_id === categoryId)).toMatchObject({
+      planned_expenses: 432.1,
+    });
+
+    expect(
+      await refused(client, 'set_budget_values', {
+        budget_id: Number(closedBudget.budget_id),
+        values: [{ category_id: categoryId, planned_expenses: 1 }],
+      })
+    ).toContain('closed');
+    expect(
+      await refused(client, 'set_budget_values', {
+        budget_id: Number(openBudget.budget_id),
+        values: [{ category_id: 99999999, planned_expenses: 1 }],
+      })
+    ).toContain('not part of this budget');
+
+    const assets = (await callTool(client, 'get_investments')).structuredContent.assets;
+    const assetId = assets[0].asset_id;
+    const updated = await ok(client, 'update_asset_value', { asset_id: assetId, value: 4321.5 });
+    expect(updated.asset).toMatchObject({ asset_id: assetId, name: assets[0].name });
+    const after = (await callTool(client, 'get_investments')).structuredContent.assets;
+    expect(after.find((a: Json) => a.asset_id === assetId).current_value).toBe(4321.5);
+    expect(await refused(client, 'update_asset_value', { asset_id: 99999999, value: 1 })).toContain(
+      'was not found'
+    );
+    await client.close();
+  });
+
+  test('Year planner tools change one item and keep the rest', async () => {
+    const { user, session, client } = await connectWriter('mcp-planner');
+    const year = thisYear();
+    const [a, b, c] = (await budgetCategories(user.user_id)).map((cat) => Number(cat.category_id));
+
+    // Off: every Year planner tool refuses with a clear message
+    for (const [name, args] of [
+      ['set_year_plan_category', { year, category_id: a, margin: 10 }],
+      [
+        'set_year_plan_route',
+        { year, source_category_id: a, destination_category_id: b, percent: 10 },
+      ],
+      [
+        'move_year_plan_money',
+        { year, source_category_id: a, destination_category_id: b, amount: 1 },
+      ],
+    ] as const) {
+      expect(await refused(client, name, args)).toContain('Year planner is turned off');
+    }
+
+    expect(
+      (await sessionFetch(session, 'PUT', '/users/annual-planning', { enabled: true })).status
+    ).toBe(200);
+    // What the user already saved in the web app
+    const seeded = await sessionFetch(session, 'PUT', `/budgets/annual/${year}/config`, {
+      version: 0,
+      plans: [
+        { category_id: a, margin: 100000, keep_surplus: true },
+        { category_id: c, margin: 300, keep_surplus: false },
+      ],
+      routes: [{ source_category_id: c, destination_category_id: a, percent: 40 }],
+      moves: [
+        { source_category_id: a, destination_category_id: null, amount: 1.5, moved_timestamp: 1 },
+      ],
+    });
+    expect(seeded.status).toBe(200);
+
+    const added = await ok(client, 'set_year_plan_category', { year, category_id: b, margin: 250 });
+    expect(added).toMatchObject({ category: { margin: 250, keep_surplus: true }, previous: null });
+    const changed = await ok(client, 'set_year_plan_category', {
+      year,
+      category_id: a,
+      keep_surplus: false,
+    });
+    expect(changed).toMatchObject({
+      category: { margin: 100000, keep_surplus: false },
+      previous: { margin: 100000, keep_surplus: true },
+    });
+    expect(
+      await refused(client, 'set_year_plan_category', { year, category_id: 99999999, margin: 5 })
+    ).toBeTruthy();
+
+    await ok(client, 'set_year_plan_route', {
+      year,
+      source_category_id: a,
+      destination_category_id: b,
+      percent: 50,
+    });
+    const route = await ok(client, 'set_year_plan_route', {
+      year,
+      source_category_id: a,
+      destination_category_id: b,
+      percent: 30,
+    });
+    expect(route.previous_percent).toBe(50);
+    expect(
+      await refused(client, 'set_year_plan_route', {
+        year,
+        source_category_id: c,
+        destination_category_id: b,
+        percent: 61,
+      })
+    ).toBeTruthy();
+
+    const move = await ok(client, 'move_year_plan_money', {
+      year,
+      source_category_id: a,
+      destination_category_id: b,
+      amount: 100,
+    });
+    expect(move.move.move_id).toBeGreaterThan(0);
+    await ok(client, 'move_year_plan_money', {
+      year,
+      source_category_id: a,
+      destination_category_id: null,
+      amount: 5,
+    });
+    expect(
+      await refused(client, 'move_year_plan_money', {
+        year,
+        source_category_id: a,
+        destination_category_id: b,
+        amount: 1_000_000,
+      })
+    ).toContain('available');
+
+    const config = await sessionFetch(session, 'GET', `/budgets/annual/${year}/config`).then((r) =>
+      r.json()
+    );
+    const plans = Object.fromEntries(config.plans.map((p: Json) => [Number(p.category_id), p]));
+    expect(plans[a]).toMatchObject({ margin: 100000, keep_surplus: false });
+    expect(plans[b]).toMatchObject({ margin: 250, keep_surplus: true });
+    expect(plans[c]).toMatchObject({ margin: 300, keep_surplus: false });
+    const routes = config.routes.map((r: Json) => [
+      Number(r.source_category_id),
+      Number(r.destination_category_id),
+      r.percent,
+    ]);
+    expect(routes).toEqual(
+      expect.arrayContaining([
+        [c, a, 40],
+        [a, b, 30],
+      ])
+    );
+    expect(routes).toHaveLength(2);
+    const moves = config.moves.map((m: Json) => [
+      Number(m.source_category_id),
+      m.destination_category_id === null ? null : Number(m.destination_category_id),
+      m.amount,
+    ]);
+    expect(moves).toEqual([
+      [a, null, 1.5],
+      [a, b, 100],
+      [a, null, 5],
+    ]);
+
+    // Removing the route leaves the seeded one alone
+    await ok(client, 'set_year_plan_route', {
+      year,
+      source_category_id: a,
+      destination_category_id: b,
+      percent: 0,
+    });
+    const afterRemove = await sessionFetch(session, 'GET', `/budgets/annual/${year}/config`).then(
+      (r) => r.json()
+    );
+    expect(afterRemove.routes).toHaveLength(1);
+    expect(Number(afterRemove.routes[0].source_category_id)).toBe(c);
+    expect(afterRemove.moves).toHaveLength(3);
+    await client.close();
+  });
+
+  test("user A can't change user B's records", async () => {
+    const victim = await createUser('mcp-victim', true);
+    const { client } = await connectWriter('mcp-attacker', false);
+    const victimAccount = await prisma.accounts.findFirstOrThrow({
+      where: { users_user_id: victim.user.user_id },
+    });
+    const victimTrx = await prisma.transactions.findFirstOrThrow({
+      where: { accounts_account_from_id: victimAccount.account_id },
+    });
+    const victimBudget = await prisma.budgets.findFirstOrThrow({
+      where: { users_user_id: victim.user.user_id, is_open: true },
+    });
+    const [victimCategory] = await budgetCategories(victim.user.user_id);
+    const victimAsset = await prisma.invest_assets.findFirstOrThrow({
+      where: { users_user_id: victim.user.user_id },
+    });
+    const trxCount = await prisma.transactions.count();
+    const victimBudgetRows = await prisma.budgets_has_categories.findMany({
+      where: { budgets_budget_id: victimBudget.budget_id },
+    });
+    const victimSnapshots = await prisma.invest_asset_evo_snapshot.findMany({
+      where: { invest_assets_asset_id: victimAsset.asset_id },
+    });
+
+    const trxId = Number(victimTrx.transaction_id);
+    expect(
+      await refused(client, 'update_transaction', { transaction_id: trxId, amount: 1 })
+    ).toContain('was not found');
+    expect(await refused(client, 'delete_transaction', { transaction_id: trxId })).toContain(
+      'was not found'
+    );
+    await refused(client, 'create_transaction', {
+      type: 'expense',
+      amount: 1,
+      date: today(),
+      account_from_id: Number(victimAccount.account_id),
+    });
+    await refused(client, 'set_budget_values', {
+      budget_id: Number(victimBudget.budget_id),
+      values: [{ category_id: Number(victimCategory.category_id), planned_expenses: 1 }],
+    });
+    await refused(client, 'update_asset_value', {
+      asset_id: Number(victimAsset.asset_id),
+      value: 1,
+    });
+
+    expect(await prisma.transactions.count()).toBe(trxCount);
+    expect(
+      await prisma.transactions.findUniqueOrThrow({
+        where: { transaction_id: victimTrx.transaction_id },
+      })
+    ).toEqual(victimTrx);
+    expect(
+      await prisma.budgets_has_categories.findMany({
+        where: { budgets_budget_id: victimBudget.budget_id },
+      })
+    ).toEqual(victimBudgetRows);
+    expect(
+      await prisma.invest_asset_evo_snapshot.findMany({
+        where: { invest_assets_asset_id: victimAsset.asset_id },
+      })
+    ).toEqual(victimSnapshots);
+    await client.close();
   });
 });

@@ -32,12 +32,14 @@ const createCategory = async (req: Request, res: Response, next: NextFunction) =
   try {
     const sessionData = await CommonsController.checkAuthSessionValidity(req);
     const input = await createCategorySchema.validateAsync(req.body);
-    await CategoryService.createCategory({
+    const created = await CategoryService.createCategory({
       users_user_id: sessionData.userId,
       ...input,
       exclude_from_budgets: +input.exclude_from_budgets,
       type: 'M',
     });
+    // For in-process callers (MCP tools); not part of the HTTP response
+    res.locals.createdId = created.category_id;
 
     return res.json('Category successfully created!');
   } catch (err) {

@@ -37,8 +37,21 @@ export const MCP_READ_ROUTES = new Set<RouteKey>([
   'GET /goals/',
 ]);
 
-/** Write routes for phase 2 tools go here; they are only reachable from write tools. */
-export const MCP_WRITE_ROUTES = new Set<RouteKey>([]);
+/**
+ * Routes only write tools may call, and only for grants with full access. Deletes are limited to
+ * single transactions: accounts, categories, entities, tags, budgets and assets can't be deleted.
+ */
+export const MCP_WRITE_ROUTES = new Set<RouteKey>([
+  'POST /trxs/step1',
+  'PUT /trxs/',
+  'DELETE /trxs/',
+  'POST /cats/',
+  'POST /entities/',
+  'POST /tags/',
+  'PUT /budgets/:id',
+  'PUT /budgets/annual/:year/config',
+  'PUT /invest/assets/:id/value',
+]);
 
 /** Never reachable from MCP, even if added to an allowlist by mistake. */
 const REFUSED_PREFIXES = [
@@ -104,15 +117,28 @@ const stringifyValues = (values: Record<string, unknown> = {}) => {
 const toPlainJson = (value: unknown) =>
   value === undefined ? undefined : JSON.parse(JSON.stringify(value));
 
+export type InternalApiResult<T> = {
+  data: T;
+  /** Values the controller left in res.locals, such as the id of a created record. */
+  locals: Record<string, unknown>;
+};
+
 export type InternalApiCaller = {
   call: <T = unknown>(route: RouteKey, request?: InternalRequest) => Promise<T>;
+  callWithLocals: <T = unknown>(
+    route: RouteKey,
+    request?: InternalRequest
+  ) => Promise<InternalApiResult<T>>;
 };
 
 export const createInternalApi = (
   session: InternalSession,
   options: { allowWrites: boolean }
-): InternalApiCaller => ({
-  call: async <T>(route: RouteKey, request: InternalRequest = {}) => {
+): InternalApiCaller => {
+  const callWithLocals = async <T>(
+    route: RouteKey,
+    request: InternalRequest = {}
+  ): Promise<InternalApiResult<T>> => {
     const allowed =
       MCP_READ_ROUTES.has(route) || (options.allowWrites && MCP_WRITE_ROUTES.has(route));
     if (!allowed || isRefusedRoute(route)) {
@@ -138,7 +164,8 @@ export const createInternalApi = (
       session
     );
 
-    return new Promise<T>((resolve, reject) => {
+    const locals: Record<string, unknown> = {};
+    return new Promise<InternalApiResult<T>>((resolve, reject) => {
       let settled = false;
       const settle = (fn: () => void) => {
         if (settled) return;
@@ -147,6 +174,7 @@ export const createInternalApi = (
       };
       let statusCode = 200;
       const res = {
+        locals,
         status(code: number) {
           statusCode = code;
           return res;
@@ -154,7 +182,7 @@ export const createInternalApi = (
         json(body: unknown) {
           settle(() => {
             if (statusCode >= 400) reject(new InternalApiError(statusCode, String(body)));
-            else resolve(toPlainJson(body) as T);
+            else resolve({ data: toPlainJson(body) as T, locals: toPlainJson(locals) ?? {} });
           });
           return res;
         },
@@ -190,5 +218,11 @@ export const createInternalApi = (
         )
         .catch((err) => next(err));
     });
-  },
-});
+  };
+
+  return {
+    callWithLocals,
+    call: async <T>(route: RouteKey, request?: InternalRequest) =>
+      (await callWithLocals<T>(route, request)).data,
+  };
+};
