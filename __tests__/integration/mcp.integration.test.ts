@@ -1542,3 +1542,65 @@ describe('refresh with a narrower scope', () => {
     expect((await ok.json()).scope).toBe('read');
   });
 });
+
+describe('update_transaction and concurrent edits', () => {
+  test('a description-only update keeps an amount and tag edit made at the same time', async () => {
+    const { user, session } = await createUser('mcp-concurrent-edit', true);
+    await enableMcp(session);
+    const { tokens } = await connectApp(session, true);
+    const client = await mcpClient(tokens.access_token);
+    const account = await prisma.accounts.findFirstOrThrow({
+      where: { users_user_id: user.user_id },
+      orderBy: { account_id: 'asc' },
+    });
+    const created = (
+      await callTool(client, 'create_transaction', {
+        type: 'expense',
+        amount: 10,
+        date: '2026-11-02',
+        description: 'Before',
+        account_from_id: Number(account.account_id),
+      })
+    ).structuredContent.transaction;
+    const trxId = BigInt(created.transaction_id);
+    const tag = await prisma.tags.create({
+      data: { name: 'edited-elsewhere', users_user_id: user.user_id },
+    });
+
+    // Another client edits the amount and tags and holds its write open for a moment
+    let lockedResolve: () => void = () => undefined;
+    const locked = new Promise<void>((resolve) => {
+      lockedResolve = resolve;
+    });
+    const otherEdit = prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT transaction_id FROM transactions WHERE transaction_id = ${trxId} FOR UPDATE`;
+        await tx.transactions.update({ where: { transaction_id: trxId }, data: { amount: 2500 } });
+        await tx.transaction_has_tags.create({
+          data: { transactions_transaction_id: trxId, tags_tag_id: tag.tag_id },
+        });
+        lockedResolve();
+        await new Promise((resolve) => setTimeout(resolve, 600));
+      },
+      { timeout: 30_000 }
+    );
+    await locked;
+    const update = callTool(client, 'update_transaction', {
+      transaction_id: created.transaction_id,
+      description: 'After',
+    });
+    await otherEdit;
+    const result = await update;
+    expect(result.isError, JSON.stringify(result.content)).toBeFalsy();
+
+    const stored = await prisma.transactions.findUniqueOrThrow({
+      where: { transaction_id: trxId },
+      include: { transaction_has_tags: true },
+    });
+    expect(stored.description).toBe('After');
+    expect(stored.amount).toBe(2500n);
+    expect(stored.transaction_has_tags.map((t) => t.tags_tag_id)).toEqual([tag.tag_id]);
+    expect(result.structuredContent.after).toMatchObject({ amount: 25, description: 'After' });
+    await client.close();
+  });
+});

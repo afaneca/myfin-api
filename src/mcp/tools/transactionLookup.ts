@@ -1,4 +1,5 @@
 import { prisma } from '../../config/prisma.js';
+import type { Prisma } from '../../generated/prisma/client.js';
 import TransactionService from '../../services/transactionService.js';
 import { centsToAmount, isoDate, named, trxTypeLabel } from './format.js';
 
@@ -28,11 +29,14 @@ export type StoredTransaction = {
 
 export const findOwnedTransaction = async (
   userId: bigint,
-  transactionId: number | bigint
+  transactionId: number | bigint,
+  dbClient: Prisma.TransactionClient = prisma
 ): Promise<StoredTransaction | null> => {
   const id = BigInt(transactionId);
-  if (!(await TransactionService.doesTransactionBelongToUser(userId, id))) return null;
-  const trx = await prisma.transactions.findUnique({
+  if (!(await TransactionService.doesTransactionBelongToUser(userId, id, dbClient as never))) {
+    return null;
+  }
+  const trx = await dbClient.transactions.findUnique({
     where: { transaction_id: id },
     include: {
       categories: { select: { name: true } },
