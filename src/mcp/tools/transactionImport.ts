@@ -1,5 +1,10 @@
 import { z } from 'zod';
 import { prisma } from '../../config/prisma.js';
+import type { Prisma } from '../../generated/prisma/client.js';
+import TransactionService, {
+  BULK_IMPORT_TRANSACTION_CONFIG,
+} from '../../services/transactionService.js';
+import { InternalApiError } from '../internalApi.js';
 import { centsToAmount, isoDate, named, optionalId, trxTypeCode } from './format.js';
 import { type McpToolDefinition, type ToolContext, ToolInputError, defineTool } from './types.js';
 import { dateSchema, dateToTimestamp, positiveMoneySchema } from './writeTools.js';
@@ -83,6 +88,8 @@ export type PlannedRow = {
   matchingRuleId: number | null;
   includeDuplicate: boolean;
 };
+
+const toBigInt = (id: number | null) => (id === null ? undefined : BigInt(id));
 
 const pick = <T>(override: T | undefined, suggestion: T) =>
   override === undefined ? suggestion : override;
@@ -198,11 +205,12 @@ export const findDuplicates = (
 const loadExisting = async (
   userId: bigint,
   accountId: number,
-  rows: PlannedRow[]
+  rows: PlannedRow[],
+  dbClient: Prisma.TransactionClient = prisma
 ): Promise<ExistingTransaction[]> => {
   const timestamps = rows.map((row) => row.dateTimestamp);
   const account = BigInt(accountId);
-  const found = await prisma.transactions.findMany({
+  const found = await dbClient.transactions.findMany({
     where: {
       date_timestamp: {
         gte: Math.min(...timestamps) - DUPLICATE_WINDOW_SECONDS,
@@ -311,13 +319,7 @@ const buildPlan = async (args: ImportInput, ctx: ToolContext) => {
       [...new Set(row.tag_ids)].map((id) => tags.get(id) as string)
     )
   );
-  const duplicates = findDuplicates(
-    args.account_id,
-    planned,
-    await loadExisting(ctx.userId, args.account_id, planned)
-  );
-
-  const view = (row: PlannedRow) => {
+  const view = (row: PlannedRow, duplicates: Map<number, ExistingTransaction>) => {
     const duplicate = duplicates.get(row.row);
     return {
       row: row.row,
@@ -366,7 +368,12 @@ const previewTransactionImport = defineTool({
   annotations: READ_ONLY,
   run: async (args, ctx) => {
     const { planned, view } = await buildPlan(args, ctx);
-    const rows = planned.map(view);
+    const duplicates = findDuplicates(
+      args.account_id,
+      planned,
+      await loadExisting(ctx.userId, args.account_id, planned)
+    );
+    const rows = planned.map((row) => view(row, duplicates));
     return {
       currency: ctx.currency,
       account_id: args.account_id,
@@ -392,32 +399,51 @@ const importTransactions = defineTool({
   run: async (args, ctx) => {
     ctx.setAuditRecord(`account ${args.account_id} rows ${args.rows.length}`);
     const { planned, view, accounts } = await buildPlan(args, ctx);
-    const rows = planned.map((row) => ({ row, view: view(row) }));
-    const toImport = rows.filter((entry) => entry.view.will_import);
-    const skipped = rows.filter((entry) => !entry.view.will_import);
 
-    let createdIds: number[] = [];
-    if (toImport.length) {
-      const { locals } = await ctx.api.callWithLocals('POST /trxs/import/step2', {
-        body: {
-          trx_list: JSON.stringify(
-            toImport.map(({ row }) => ({
-              amount: row.amount,
-              type: trxTypeCode(row.type),
-              date_timestamp: row.dateTimestamp,
-              description: row.description,
-              account_from_id: row.accountFromId ?? undefined,
-              account_to_id: row.accountToId ?? undefined,
-              category_id: row.categoryId ?? undefined,
-              entity_id: row.entityId ?? undefined,
-              is_essential: row.isEssential,
-              tags: row.tagNames,
-            }))
-          ),
-        },
+    // The duplicate check and the inserts run in one database transaction holding the account's
+    // row lock, so two imports of the same rows at once can't both add them. This calls the
+    // service behind /trxs/import/step2 directly to share that transaction; like the route, it
+    // refuses accounts, categories and entities of other users.
+    const { toImport, skipped, createdIds } = await prisma
+      .$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT account_id FROM accounts WHERE account_id = ${BigInt(args.account_id)} AND users_user_id = ${ctx.userId} FOR UPDATE`;
+        const duplicates = findDuplicates(
+          args.account_id,
+          planned,
+          await loadExisting(ctx.userId, args.account_id, planned, tx)
+        );
+        const rows = planned.map((row) => ({ row, view: view(row, duplicates) }));
+        const toImport = rows.filter((entry) => entry.view.will_import);
+        const ids = toImport.length
+          ? await TransactionService.createTransactionsInBulk(
+              ctx.userId,
+              toImport.map(({ row }) => ({
+                amount: row.amount,
+                type: trxTypeCode(row.type),
+                date_timestamp: row.dateTimestamp,
+                description: row.description,
+                account_from_id: toBigInt(row.accountFromId),
+                account_to_id: toBigInt(row.accountToId),
+                category_id: toBigInt(row.categoryId),
+                entity_id: toBigInt(row.entityId),
+                is_essential: row.isEssential,
+                tags: row.tagNames,
+              })),
+              tx as never
+            )
+          : [];
+        return {
+          toImport,
+          skipped: rows.filter((entry) => !entry.view.will_import),
+          createdIds: ids.map(Number),
+        };
+      }, BULK_IMPORT_TRANSACTION_CONFIG)
+      .catch((err) => {
+        if (typeof err?.code === 'number' && !(err instanceof ToolInputError)) {
+          throw new InternalApiError(err.code, err.message, err.rationale);
+        }
+        throw err;
       });
-      createdIds = ((locals.createdIds as unknown[]) ?? []).map(Number);
-    }
     ctx.setAuditRecord(
       `account ${args.account_id} created ${createdIds.length} skipped ${skipped.length}`
     );

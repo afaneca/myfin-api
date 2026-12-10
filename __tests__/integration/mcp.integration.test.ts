@@ -1205,6 +1205,48 @@ describe('MCP transaction import', () => {
     await client.close();
   });
 
+  test('two imports of the same rows at once add them only once', async () => {
+    const { user, tokens } = await connect('mcp-import-race', true, false);
+    const account = await prisma.accounts.create({
+      data: {
+        name: 'Race',
+        type: 'CHEAC',
+        description: '',
+        exclude_from_budgets: false,
+        status: 'Ativa',
+        users_user_id: user.user_id,
+        current_balance: 0,
+        created_timestamp: 1,
+        color_gradient: 'red-gradient',
+      },
+    });
+    const rows = Array.from({ length: 20 }, (_, i) => ({
+      date: `2026-10-${String(i + 1).padStart(2, '0')}`,
+      description: `Shop ${i + 1}`,
+      amount: 10 + i,
+      type: 'expense',
+    }));
+    const [a, b] = await Promise.all([
+      mcpClient(tokens.access_token),
+      mcpClient(tokens.access_token),
+    ]);
+    const args = { account_id: Number(account.account_id), rows };
+    const [first, second] = await Promise.all([
+      result(a, 'import_transactions', args),
+      result(b, 'import_transactions', args),
+    ]);
+    expect([first.imported, second.imported].sort()).toEqual([0, 20]);
+    expect(first.skipped_duplicates.length + second.skipped_duplicates.length).toBe(20);
+    expect(await accountTrxCount(account.account_id)).toBe(20);
+    const stored = await prisma.accounts.findUniqueOrThrow({
+      where: { account_id: account.account_id },
+    });
+    const total = rows.reduce((sum, r) => sum + r.amount, 0);
+    expect(stored.current_balance).toBe(BigInt(-total * 100));
+    await a.close();
+    await b.close();
+  }, 60_000);
+
   test('read-only grants can preview but not import', async () => {
     const { user, tokens, client } = await connect('mcp-import-reader', false);
     const accountId = Number((await firstAccount(user.user_id)).account_id);

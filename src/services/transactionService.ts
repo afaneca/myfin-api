@@ -415,7 +415,7 @@ const createTransaction = async (
  * Each row recalculates account balances, so a long import can take longer than Prisma's default
  * 5 second limit for an interactive transaction.
  */
-const BULK_IMPORT_TRANSACTION_CONFIG = { maxWait: 10_000, timeout: 120_000 };
+export const BULK_IMPORT_TRANSACTION_CONFIG = { maxWait: 10_000, timeout: 120_000 };
 
 const createTransactionsInBulk = async (
   userId: bigint,

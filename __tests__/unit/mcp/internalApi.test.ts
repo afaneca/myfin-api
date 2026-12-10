@@ -61,6 +61,8 @@ describe('in-process REST calls for MCP tools', () => {
       'DELETE /tags/:id',
       'DELETE /budgets/',
       'DELETE /invest/assets/:id',
+      'POST /trxs/import/step2',
+      'PUT /trxs/',
       'PUT /users/annual-planning',
     ]) {
       await expect(api.call(route as never), route).rejects.toMatchObject({ status: 403 });

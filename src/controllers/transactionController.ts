@@ -307,7 +307,6 @@ const importTransactionsStep2 = async (req: Request, res: Response, next: NextFu
       sessionData.userId,
       JSON.parse(input.trx_list)
     );
-    res.locals.createdIds = createdIds;
     res.json(`${createdIds.length} transactions successfully imported!`);
   } catch (err) {
     Logger.addLog(err);

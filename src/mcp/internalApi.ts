@@ -44,7 +44,6 @@ export const MCP_READ_ROUTES = new Set<RouteKey>([
  */
 export const MCP_WRITE_ROUTES = new Set<RouteKey>([
   'POST /trxs/step1',
-  'POST /trxs/import/step2',
   'DELETE /trxs/',
   'POST /cats/',
   'POST /entities/',
