@@ -118,6 +118,11 @@ const isWriteConflict = (err: Json) =>
  * so no other save of the plan (moves, margins, routes) can land between the check and the save.
  * Budgets and transactions aren't part of that lock: an expense added at the same moment changes
  * the balance just as it would a second after the move, and the Year planner shows the result.
+ *
+ * A year without a plan of its own shows the latest earlier year's margins and routes. Taking the
+ * lock creates the year's row, which would hide them, so when the locked year is new (version 0)
+ * that earlier year's margins and routes are saved as its own first, as the web app does the first
+ * time such a year is saved. Everything is read after the lock, so nothing comes from before it.
  */
 export const saveYearPlanMove = async (
   userId: bigint,
@@ -130,10 +135,29 @@ export const saveYearPlanMove = async (
         await tx.$executeRaw`
           INSERT IGNORE INTO annual_plan_years (users_user_id, year, version, updated_timestamp)
           VALUES (${userId}, ${year}, 0, 0)`;
-        await tx.$queryRaw`
+        const locked = await tx.$queryRaw<Array<{ version: number }>>`
           SELECT version FROM annual_plan_years
           WHERE users_user_id = ${userId} AND year = ${year}
           FOR UPDATE`;
+        if (Number(locked[0]?.version ?? 0) === 0) {
+          const earlier = await tx.annual_plan_years.findFirst({
+            where: { users_user_id: userId, year: { lt: year } },
+            orderBy: { year: 'desc' },
+          });
+          if (earlier) {
+            const inherited = toYearPlanPayload(
+              JSON.parse(
+                JSON.stringify(await AnnualPlanService.getConfig(userId, earlier.year, tx as never))
+              )
+            );
+            await AnnualPlanService.saveConfig(
+              userId,
+              year,
+              { ...inherited, version: 0, moves: [] },
+              tx as never
+            );
+          }
+        }
         const overview = (await AnnualPlanService.getOverview(
           userId,
           year,

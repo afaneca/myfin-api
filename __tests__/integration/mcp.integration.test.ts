@@ -1885,6 +1885,69 @@ describe('Year planner moves at the same time', () => {
     await reader.close();
   });
 
+  test('moves work in a year that inherits its plan, and keep what it inherits', async () => {
+    const { user, session } = await createUser('mcp-move-inherit', true);
+    await enableMcp(session);
+    const { tokens } = await connectApp(session, true);
+    const year = new Date().getUTCFullYear();
+    const [a, b] = (
+      await prisma.categories.findMany({
+        where: { users_user_id: user.user_id, status: 'Ativa', exclude_from_budgets: 0 },
+        orderBy: { category_id: 'asc' },
+      })
+    ).map((cat) => Number(cat.category_id));
+    await sessionFetch(session, 'PUT', '/users/annual-planning', { enabled: true });
+    // Only last year has a plan; this year shows it as inherited
+    const saved = await sessionFetch(session, 'PUT', `/budgets/annual/${year - 1}/config`, {
+      version: 0,
+      plans: [
+        { category_id: a, margin: 100000, keep_surplus: true },
+        { category_id: b, margin: 100, keep_surplus: false },
+      ],
+      routes: [{ source_category_id: b, destination_category_id: a, percent: 25 }],
+      moves: [],
+    });
+    expect(saved.status).toBe(200);
+    const before = await sessionFetch(session, 'GET', `/budgets/annual/${year}/config`).then((r) =>
+      r.json()
+    );
+    expect(before).toMatchObject({ inherited: true, inherited_from_year: year - 1, version: 0 });
+
+    const reader = await mcpClient(tokens.access_token);
+    const planner = (await callTool(reader, 'get_year_planner', { year })).structuredContent;
+    const free = planner.overview.categories.find(
+      (c: Json) => Number(c.category_id) === a
+    ).free_now;
+    expect(free).toBeGreaterThan(1);
+    const share = Math.floor(free * 60) / 100;
+
+    const other = await mcpClient(tokens.access_token);
+    const move = (client: Client) =>
+      callTool(client, 'move_year_plan_money', {
+        year,
+        source_category_id: a,
+        destination_category_id: b,
+        amount: share,
+      });
+    const results = await Promise.all([move(reader), move(other)]);
+    const okResults = results.filter((r) => !r.isError);
+    expect(okResults, JSON.stringify(results.map((r) => r.content))).toHaveLength(1);
+    expect(JSON.stringify(results.find((r) => r.isError)?.content)).toMatch(
+      /only has [\d.]+ EUR available|kept changing/
+    );
+
+    const after = await sessionFetch(session, 'GET', `/budgets/annual/${year}/config`).then((r) =>
+      r.json()
+    );
+    expect(after.inherited).toBe(false);
+    expect(after.plans).toEqual(before.plans);
+    expect(after.routes).toEqual(before.routes);
+    expect(after.moves).toHaveLength(1);
+    expect(after.moves[0]).toMatchObject({ source_category_id: a, amount: share });
+    await reader.close();
+    await other.close();
+  });
+
   test('a move waits for a plan save in progress and checks the balance it leaves', async () => {
     const { user, session } = await createUser('mcp-move-lock', true);
     await enableMcp(session);
