@@ -193,3 +193,68 @@ describe('transactionService account ownership', () => {
     expect(mockedPrisma.transactions.update).not.toHaveBeenCalled();
   });
 });
+
+describe('transactionService category and entity ownership', () => {
+  const ownedAccount = () =>
+    mockedPrisma.accounts.findUnique.mockResolvedValue({ account_id: 5n } as never);
+  const newExpense = (fields: Record<string, unknown>) => ({
+    amount: 10,
+    category_id: null,
+    date_timestamp: 1_750_000_000,
+    description: 'test',
+    entity_id: null,
+    is_essential: false,
+    tags: [],
+    type: 'E',
+    account_from_id: 5n,
+    account_to_id: null,
+    ...fields,
+  });
+
+  test('createTransaction rejects a category that does not belong to the user', async () => {
+    ownedAccount();
+    mockedPrisma.categories.findFirst.mockResolvedValue(null);
+
+    await expect(
+      TransactionService.createTransaction(
+        USER_ID,
+        newExpense({ category_id: 3n }) as never,
+        mockedPrisma
+      )
+    ).rejects.toMatchObject({ code: APIError.notAuthorized().code });
+    expect(mockedPrisma.categories.findFirst).toHaveBeenCalledWith({
+      where: { category_id: 3n, users_user_id: USER_ID },
+      select: { category_id: true },
+    });
+    expect(mockedPrisma.transactions.create).not.toHaveBeenCalled();
+  });
+
+  test('createTransaction rejects an entity that does not belong to the user', async () => {
+    ownedAccount();
+    mockedPrisma.entities.findFirst.mockResolvedValue(null);
+
+    await expect(
+      TransactionService.createTransaction(
+        USER_ID,
+        newExpense({ entity_id: 4n }) as never,
+        mockedPrisma
+      )
+    ).rejects.toMatchObject({ code: APIError.notAuthorized().code });
+    expect(mockedPrisma.entities.findFirst).toHaveBeenCalledWith({
+      where: { entity_id: 4n, users_user_id: USER_ID },
+      select: { entity_id: true },
+    });
+    expect(mockedPrisma.transactions.create).not.toHaveBeenCalled();
+  });
+
+  test('createTransaction skips the checks when no category or entity is set', async () => {
+    ownedAccount();
+    mockedPrisma.transactions.create.mockRejectedValue(new Error('stop here'));
+
+    await expect(
+      TransactionService.createTransaction(USER_ID, newExpense({}) as never, mockedPrisma)
+    ).rejects.toThrow('stop here');
+    expect(mockedPrisma.categories.findFirst).not.toHaveBeenCalled();
+    expect(mockedPrisma.entities.findFirst).not.toHaveBeenCalled();
+  });
+});

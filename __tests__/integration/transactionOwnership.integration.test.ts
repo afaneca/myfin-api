@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import { prisma } from '../../src/config/prisma.js';
 import { MYFIN } from '../../src/consts.js';
+import CategoryService from '../../src/services/categoryService.js';
 import TagService from '../../src/services/tagService.js';
 import TransactionService from '../../src/services/transactionService.js';
 import UserService from '../../src/services/userService.js';
@@ -290,5 +291,152 @@ describe('transaction ownership checks', () => {
     // The intruder can still edit their own transaction within their own accounts
     await updateIntruderTrx({ new_amount: 70 });
     await assertCurrentAccountBalance(intruder.account.account_id, 70);
+  });
+
+  test("another user cannot attach the owner's categories or entities to transactions", async () => {
+    const owner = await createUserWithAccount('cat-owner');
+    const intruder = await createUserWithAccount('cat-intruder');
+    const createCategory = (userId: bigint, name: string) =>
+      prisma.categories.create({
+        data: {
+          name,
+          type: MYFIN.TRX_TYPES.EXPENSE,
+          users_user_id: userId,
+          status: MYFIN.CATEGORY_STATUS.ACTIVE,
+          exclude_from_budgets: 0,
+        },
+      });
+    const ownerCategory = await createCategory(owner.user.user_id, 'Groceries');
+    const intruderCategory = await createCategory(intruder.user.user_id, 'Groceries');
+    const ownerEntity = await prisma.entities.create({
+      data: { name: 'Supermarket', users_user_id: owner.user.user_id },
+    });
+    const intruderEntity = await prisma.entities.create({
+      data: { name: 'Supermarket', users_user_id: intruder.user.user_id },
+    });
+
+    const date = new Date(2025, 5, 15);
+    const timestamp = date.getTime() / 1000;
+    const expense = (account: bigint, fields: Record<string, unknown> = {}) => ({
+      account_from_id: account,
+      account_to_id: null,
+      amount: 20,
+      category_id: null,
+      date_timestamp: timestamp,
+      description: 'groceries',
+      entity_id: null,
+      is_essential: false,
+      tags: [],
+      type: MYFIN.TRX_TYPES.EXPENSE,
+      ...fields,
+    });
+
+    // Owner flows: own category/entity and no category/entity both work
+    await TransactionService.createTransaction(
+      owner.user.user_id,
+      expense(owner.account.account_id, {
+        category_id: ownerCategory.category_id,
+        entity_id: ownerEntity.entity_id,
+      })
+    );
+    await TransactionService.createTransaction(
+      owner.user.user_id,
+      expense(owner.account.account_id)
+    );
+
+    // The intruder cannot create a transaction with the owner's category or entity
+    await expectThrowErrorCode(
+      () =>
+        TransactionService.createTransaction(
+          intruder.user.user_id,
+          expense(intruder.account.account_id, { category_id: ownerCategory.category_id })
+        ),
+      401
+    );
+    await expectThrowErrorCode(
+      () =>
+        TransactionService.createTransaction(
+          intruder.user.user_id,
+          expense(intruder.account.account_id, { entity_id: ownerEntity.entity_id })
+        ),
+      401
+    );
+
+    // ...nor move one of their own transactions (or a split of it) to them
+    const intruderTrx = await TransactionService.createTransaction(
+      intruder.user.user_id,
+      expense(intruder.account.account_id, {
+        category_id: intruderCategory.category_id,
+        entity_id: intruderEntity.entity_id,
+      })
+    );
+    const updateIntruderTrx = (fields: Record<string, unknown>) =>
+      TransactionService.updateTransaction(intruder.user.user_id, {
+        new_amount: 20,
+        new_account_from_id: intruder.account.account_id,
+        new_account_to_id: null,
+        new_entity_id: intruderEntity.entity_id,
+        new_category_id: intruderCategory.category_id,
+        new_type: MYFIN.TRX_TYPES.EXPENSE,
+        new_description: 'groceries',
+        new_date_timestamp: timestamp,
+        new_is_essential: false,
+        tags: [],
+        is_split: false,
+        split_tags: null,
+        transaction_id: intruderTrx.transaction_id,
+        ...fields,
+      });
+    await expectThrowErrorCode(
+      () => updateIntruderTrx({ new_category_id: ownerCategory.category_id }),
+      401
+    );
+    await expectThrowErrorCode(
+      () => updateIntruderTrx({ new_entity_id: ownerEntity.entity_id }),
+      401
+    );
+    const split = {
+      new_amount: 10,
+      is_split: true,
+      split_amount: 10,
+      split_type: MYFIN.TRX_TYPES.EXPENSE,
+      split_account_from: intruder.account.account_id,
+      split_description: 'split',
+      split_tags: [],
+    };
+    await expectThrowErrorCode(
+      () => updateIntruderTrx({ ...split, split_category: ownerCategory.category_id }),
+      401
+    );
+    await expectThrowErrorCode(
+      () => updateIntruderTrx({ ...split, split_entity: ownerEntity.entity_id }),
+      401
+    );
+
+    // The owner's budget totals only include the owner's transaction
+    const ownerAmounts = await CategoryService.getAmountForCategoryInMonth(
+      ownerCategory.category_id,
+      6,
+      2025
+    );
+    expect(Number(ownerAmounts.category_balance_debit)).toBe(20_00);
+    expect(
+      await prisma.transactions.count({
+        where: {
+          OR: [
+            { categories_category_id: ownerCategory.category_id },
+            { entities_entity_id: ownerEntity.entity_id },
+          ],
+        },
+      })
+    ).toBe(1);
+
+    // The intruder can still edit their own transaction with their own category/entity
+    await updateIntruderTrx({ new_amount: 30 });
+    const updated = await prisma.transactions.findUniqueOrThrow({
+      where: { transaction_id: intruderTrx.transaction_id },
+    });
+    expect(updated.amount).toBe(30_00n);
+    expect(updated.categories_category_id).toBe(intruderCategory.category_id);
   });
 });

@@ -278,6 +278,33 @@ const assertAccountsBelongToUser = async (
   }
 };
 
+/**
+ * Throws if any of the given categories or entities (ignoring empty ones) does not belong to the user.
+ */
+const assertCategoriesAndEntitiesBelongToUser = async (
+  userId: bigint,
+  categoryIds: Array<bigint | number | null | undefined>,
+  entityIds: Array<bigint | number | null | undefined>,
+  dbClient = prisma
+) => {
+  for (const categoryId of categoryIds) {
+    if (categoryId == null) continue;
+    const category = await dbClient.categories.findFirst({
+      where: { category_id: BigInt(categoryId), users_user_id: userId },
+      select: { category_id: true },
+    });
+    if (!category) throw APIError.notAuthorized();
+  }
+  for (const entityId of entityIds) {
+    if (entityId == null) continue;
+    const entity = await dbClient.entities.findFirst({
+      where: { entity_id: BigInt(entityId), users_user_id: userId },
+      select: { entity_id: true },
+    });
+    if (!entity) throw APIError.notAuthorized();
+  }
+};
+
 const createTransaction = async (
   userId: bigint,
   trx: CreateTransactionType,
@@ -286,8 +313,14 @@ const createTransaction = async (
   //Logger.addStringifiedLog(trx);
   trx.amount = ConvertUtils.convertFloatToBigInteger(trx.amount);
   return performDatabaseRequest(async (prismaTx) => {
-    // Make sure account(s) belong to user
+    // Make sure account(s), category and entity belong to user
     await assertAccountsBelongToUser(userId, [trx.account_from_id, trx.account_to_id], prismaTx);
+    await assertCategoriesAndEntitiesBelongToUser(
+      userId,
+      [trx.category_id],
+      [trx.entity_id],
+      prismaTx
+    );
 
     // Add transaction
     const addedTrx = await prismaTx.transactions.create({
@@ -598,7 +631,7 @@ const updateTransaction = async (
       trx.new_date_timestamp
     );
 
-    // Make sure account(s) belong to user
+    // Make sure account(s), category and entity belong to user
     await assertAccountsBelongToUser(
       userId,
       [
@@ -607,6 +640,12 @@ const updateTransaction = async (
         trx.split_account_from,
         trx.split_account_to,
       ],
+      prismaTx
+    );
+    await assertCategoriesAndEntitiesBelongToUser(
+      userId,
+      [trx.new_category_id, trx.split_category],
+      [trx.new_entity_id, trx.split_entity],
       prismaTx
     );
 
