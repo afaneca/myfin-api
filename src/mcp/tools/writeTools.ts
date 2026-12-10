@@ -11,7 +11,12 @@ import { InternalApiError } from '../internalApi.js';
 import { amount, isoDate, optionalId, trxTypeCode, trxTypeLabel, yearMonth } from './format.js';
 import { findOwnedTransaction } from './transactionLookup.js';
 import { type McpToolDefinition, type ToolContext, ToolInputError, defineTool } from './types.js';
-import { requireYearPlanner, updateYearPlan } from './yearPlan.js';
+import {
+  YearPlanMoveRefused,
+  requireYearPlanner,
+  saveYearPlanMove,
+  updateYearPlan,
+} from './yearPlan.js';
 
 /**
  * Tools that change data. They are only listed to grants with full access, may only call routes in
@@ -604,39 +609,26 @@ const moveYearPlanMoney = defineTool({
   annotations: WRITE,
   run: async (args, ctx) => {
     const { year, source_category_id: source, destination_category_id: destination } = args;
-    let available = 0;
-    // Checked against the version being saved: a move saved meanwhile by someone else makes the
-    // save conflict, and the retry checks the balance again
-    const checkAvailable = async () => {
-      const overview = await requireYearPlanner(ctx, year);
-      const sourceCategory = (overview.categories ?? []).find(
-        (cat: Json) => Number(cat.category_id) === source
-      );
-      if (!sourceCategory) {
-        throw new ToolInputError(`Category ${source} has no yearly margin in ${year}.`);
-      }
-      available = amount(sourceCategory.free_now);
-      if (args.amount > available + 0.0001) {
-        throw new ToolInputError(
-          `Category ${source} only has ${available} ${ctx.currency} available in ${year}; nothing was moved.`
-        );
-      }
-    };
     await requireYearPlanner(ctx, year);
     const movedTimestamp = Math.floor(Date.now() / 1000);
-    const { saved } = await updateYearPlan(
-      ctx,
-      year,
-      (draft) => {
-        draft.moves.push({
-          source_category_id: source,
-          destination_category_id: destination,
-          amount: args.amount,
-          moved_timestamp: movedTimestamp,
-        });
-      },
-      checkAvailable
-    );
+    const { saved, available } = await saveYearPlanMove(ctx.userId, year, {
+      source_category_id: source,
+      destination_category_id: destination,
+      amount: args.amount,
+      moved_timestamp: movedTimestamp,
+    }).catch((err) => {
+      if (err instanceof YearPlanMoveRefused) {
+        throw new ToolInputError(
+          err.available === null
+            ? `Category ${source} has no yearly margin in ${year}.`
+            : `Category ${source} only has ${err.available} ${ctx.currency} available in ${year}; nothing was moved.`
+        );
+      }
+      if (typeof err?.code === 'number' && !(err instanceof ToolInputError)) {
+        throw new InternalApiError(err.code, err.message, err.rationale);
+      }
+      throw err;
+    });
     const move = (saved.moves ?? [])
       .filter(
         (m: Json) =>

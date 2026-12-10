@@ -4,6 +4,7 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 import { prisma } from '../../src/config/prisma.js';
 import { computeS256Challenge, hashToken } from '../../src/mcp/oauth/tokenCrypto.js';
+import AnnualPlanService from '../../src/services/annualPlanService.js';
 import McpAuthService from '../../src/services/mcpAuthService.js';
 import UserService from '../../src/services/userService.js';
 
@@ -1721,6 +1722,81 @@ describe('Year planner moves at the same time', () => {
     expect(config.moves).toHaveLength(1);
     await first.close();
     await reader.close();
+  });
+
+  test('a move waits for a plan save in progress and checks the balance it leaves', async () => {
+    const { user, session } = await createUser('mcp-move-lock', true);
+    await enableMcp(session);
+    const { tokens } = await connectApp(session, true);
+    const year = new Date().getUTCFullYear();
+    const [a, b] = (
+      await prisma.categories.findMany({
+        where: { users_user_id: user.user_id, status: 'Ativa', exclude_from_budgets: 0 },
+        orderBy: { category_id: 'asc' },
+      })
+    ).map((cat) => Number(cat.category_id));
+    await sessionFetch(session, 'PUT', '/users/annual-planning', { enabled: true });
+    await sessionFetch(session, 'PUT', `/budgets/annual/${year}/config`, {
+      version: 0,
+      plans: [
+        { category_id: a, margin: 100000, keep_surplus: true },
+        { category_id: b, margin: 100, keep_surplus: true },
+      ],
+      routes: [],
+      moves: [],
+    });
+    const client = await mcpClient(tokens.access_token);
+    const planner = (await callTool(client, 'get_year_planner', { year })).structuredContent;
+    const free = planner.overview.categories.find(
+      (c: Json) => Number(c.category_id) === a
+    ).free_now;
+    const share = Math.floor(free * 60) / 100;
+
+    // Another save of this year's plan holds the year's lock while the app asks for its move
+    let pending: Promise<Json> | undefined;
+    await prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT version FROM annual_plan_years
+          WHERE users_user_id = ${user.user_id} AND year = ${year} FOR UPDATE`;
+        const config = JSON.parse(
+          JSON.stringify(await AnnualPlanService.getConfig(user.user_id, year, tx as never))
+        );
+        await AnnualPlanService.saveConfig(
+          user.user_id,
+          year,
+          {
+            version: config.version,
+            plans: config.plans,
+            routes: [],
+            moves: [
+              {
+                source_category_id: a,
+                destination_category_id: b,
+                amount: share,
+                moved_timestamp: Math.floor(Date.now() / 1000),
+              },
+            ],
+          } as never,
+          tx as never
+        );
+        pending = callTool(client, 'move_year_plan_money', {
+          year,
+          source_category_id: a,
+          destination_category_id: b,
+          amount: share,
+        });
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+      },
+      { timeout: 10_000 }
+    );
+    const result = await pending;
+    expect(result?.isError).toBe(true);
+    expect(JSON.stringify(result?.content)).toMatch(/only has [\d.]+ EUR available/);
+    const config = await sessionFetch(session, 'GET', `/budgets/annual/${year}/config`).then((r) =>
+      r.json()
+    );
+    expect(config.moves).toHaveLength(1);
+    await client.close();
   });
 });
 
