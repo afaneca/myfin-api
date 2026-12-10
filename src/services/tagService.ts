@@ -168,14 +168,21 @@ const addTagToTransaction = async (
       throw APIError.notAuthorized();
     }
 
-    return prismaTx.transaction_has_tags.create({
-      data: {
-        transactions_transaction_id: transactionId,
-        tags_tag_id: tagId,
-      },
-    });
+    return linkTagToTransaction(transactionId, tagId, prismaTx);
   }, dbClient);
 };
+
+/**
+ * Links a tag to a transaction without any ownership checks. Callers must make sure both
+ * the transaction and the tag belong to the user.
+ */
+const linkTagToTransaction = async (transactionId: bigint, tagId: bigint, dbClient = prisma) =>
+  dbClient.transaction_has_tags.create({
+    data: {
+      transactions_transaction_id: transactionId,
+      tags_tag_id: tagId,
+    },
+  });
 
 /**
  * Associates the specified tag with the transaction.
@@ -193,6 +200,10 @@ const addTagToTransactionByName = async (
   dbClient = undefined
 ) => {
   return performDatabaseRequest(async (prismaTx) => {
+    if (!(await TransactionService.doesTransactionBelongToUser(userId, transactionId, prismaTx))) {
+      throw APIError.notAuthorized();
+    }
+
     // Check if tag already exists (and add if createIfNeeded=true & it does not exist)
     let tag = null;
     if (createIfNeeded) {
@@ -223,8 +234,8 @@ const addTagToTransactionByName = async (
       throw APIError.notFound('The specified tag could not be found!');
     }
 
-    // Associate it with the specified transaction
-    return addTagToTransaction(userId, transactionId, tag.tag_id, prismaTx);
+    // Associate it with the specified transaction (the tag above always belongs to the user)
+    return linkTagToTransaction(transactionId, tag.tag_id, prismaTx);
   }, dbClient);
 };
 

@@ -273,6 +273,17 @@ describe('transaction ownership checks', () => {
       401
     );
 
+    // Bulk imports are checked the same way
+    await expectThrowErrorCode(
+      () =>
+        TransactionService.createTransactionsInBulk(intruder.user.user_id, [
+          newTrx({ account_to_id: owner.account.account_id }),
+        ]),
+      401
+    );
+    // Missing and foreign transactions get the same answer
+    await expectThrowErrorCode(() => updateIntruderTrx({ transaction_id: 999_999_999n }), 401);
+
     // Nothing changed for either user
     await assertCurrentAccountBalance(owner.account.account_id, 300);
     await assertCurrentAccountBalance(ownerSavings.account_id, 200);

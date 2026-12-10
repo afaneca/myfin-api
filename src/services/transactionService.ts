@@ -428,21 +428,7 @@ const createTransactionsInBulk = async (
         continue;
       }
 
-      // Both accounts (if defined) need to belong to the user making the request
-      if (
-        trx.account_from_id &&
-        !(await AccountService.doesAccountBelongToUser(userId, trx.account_from_id))
-      ) {
-        throw APIError.notAuthorized();
-      }
-
-      if (
-        trx.account_to_id &&
-        !(await AccountService.doesAccountBelongToUser(userId, trx.account_to_id))
-      ) {
-        throw APIError.notAuthorized();
-      }
-
+      // createTransaction rejects accounts, categories and entities that don't belong to the user
       await createTransaction(userId, trx, prismaTx);
       importedCnt++;
     }
@@ -578,12 +564,13 @@ const updateTransaction = async (
   };
   /* trx.amount = ConvertUtils.convertFloatToBigInteger(trx.amount); */
   await performDatabaseRequest(async (prismaTx) => {
-    const outdatedTrx = await prismaTx.transactions.findUniqueOrThrow({
-      where: { transaction_id: trx.transaction_id },
-    });
+    // Same response for missing and foreign transactions, so ids can't be probed
     if (!(await doesTransactionBelongToUser(userId, trx.transaction_id, prismaTx))) {
       throw APIError.notAuthorized();
     }
+    const outdatedTrx = await prismaTx.transactions.findUniqueOrThrow({
+      where: { transaction_id: trx.transaction_id },
+    });
 
     const oldType = outdatedTrx.type;
     const oldTimestamp = outdatedTrx.date_timestamp;
