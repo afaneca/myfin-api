@@ -55,13 +55,17 @@ const doesTransactionBelongToUser = async (
     },
   });
   if (!trx) return false;
+  // Same rule as deleting a transaction: either of its accounts must belong to the user.
+  const accountIds = [trx.accounts_account_from_id, trx.accounts_account_to_id].filter(
+    (accountId) => accountId != null
+  );
+  if (accountIds.length === 0) return false;
   const result = await dbClient.accounts.findFirst({
     where: {
-      OR: [
-        { account_id: trx.accounts_account_from_id || -1 },
-        { account_id: trx.accounts_account_to_id || -1 },
-      ],
+      account_id: { in: accountIds },
+      users_user_id: userId,
     },
+    select: { account_id: true },
   });
 
   return result !== null;
@@ -524,6 +528,9 @@ const updateTransaction = async (
     const outdatedTrx = await prismaTx.transactions.findUniqueOrThrow({
       where: { transaction_id: trx.transaction_id },
     });
+    if (!(await doesTransactionBelongToUser(userId, trx.transaction_id, prismaTx))) {
+      throw APIError.notAuthorized();
+    }
 
     const oldType = outdatedTrx.type;
     const oldTimestamp = outdatedTrx.date_timestamp;

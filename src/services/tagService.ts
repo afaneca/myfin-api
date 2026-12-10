@@ -145,6 +145,19 @@ const addTagToTransaction = async (
   dbClient = prisma
 ) => {
   return performDatabaseRequest(async (prismaTx) => {
+    const transactionBelongsToUser = await TransactionService.doesTransactionBelongToUser(
+      userId,
+      transactionId,
+      prismaTx
+    );
+    const tag = await prismaTx.tags.findFirst({
+      where: { tag_id: tagId, users_user_id: userId },
+      select: { tag_id: true },
+    });
+    if (!transactionBelongsToUser || !tag) {
+      throw APIError.notAuthorized();
+    }
+
     return prismaTx.transaction_has_tags.create({
       data: {
         transactions_transaction_id: transactionId,
