@@ -24,10 +24,10 @@ const row = (overrides: Record<string, unknown> = {}) =>
 const parse = (args: unknown) => importInputSchema.safeParse(args);
 
 describe('import tool list', () => {
-  test('preview is read-only for every grant, import needs full access and confirmation', () => {
+  test('both need full access; the preview changes nothing, the import needs confirmation', () => {
     const [preview, importTool] = transactionImportTools;
     expect(preview.name).toBe('preview_transaction_import');
-    expect(preview.access).toBe('read');
+    expect(preview.access).toBe('write');
     expect(preview.annotations?.readOnlyHint).toBe(true);
     expect(importTool.name).toBe('import_transactions');
     expect(importTool.access).toBe('write');

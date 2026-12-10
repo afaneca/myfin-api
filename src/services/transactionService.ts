@@ -754,10 +754,20 @@ export type TransactionPatch = {
 
 const keep = <T>(value: T | undefined, current: T) => (value === undefined ? current : value);
 
+/** Reads a transaction with the names of its category, entity, accounts and tags. */
+export const TRANSACTION_WITH_NAMES = {
+  categories: { select: { name: true } },
+  entities: { select: { name: true } },
+  accounts_transactions_accounts_account_from_idToaccounts: { select: { name: true } },
+  accounts_transactions_accounts_account_to_idToaccounts: { select: { name: true } },
+  transaction_has_tags: { include: { tags: { select: { tag_id: true, name: true } } } },
+} as const;
+
 /**
  * Changes some fields of a transaction and keeps the rest. The row is locked while the fields are
  * merged, so an edit saved elsewhere at the same time is never overwritten with stale values.
  * Changing the type to expense clears the destination account, and to income the source account.
+ * Returns the transaction just before and just after this change, both read under the lock.
  */
 const patchTransaction = async (userId: bigint, transactionId: bigint, patch: TransactionPatch) =>
   prisma.$transaction(
@@ -768,6 +778,7 @@ const patchTransaction = async (userId: bigint, transactionId: bigint, patch: Tr
       }
       const current = await tx.transactions.findUniqueOrThrow({
         where: { transaction_id: transactionId },
+        include: TRANSACTION_WITH_NAMES,
       });
       const type = keep(patch.type, current.type);
       let accountFromId = keep(patch.account_from_id, current.accounts_account_from_id);
@@ -797,6 +808,11 @@ const patchTransaction = async (userId: bigint, transactionId: bigint, patch: Tr
         },
         tx as never
       );
+      const after = await tx.transactions.findUniqueOrThrow({
+        where: { transaction_id: transactionId },
+        include: TRANSACTION_WITH_NAMES,
+      });
+      return { before: current, after };
     },
     { timeout: 30_000 }
   );

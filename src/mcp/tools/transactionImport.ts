@@ -334,12 +334,14 @@ const runImport = async (args: ImportInput, ctx: ToolContext, dryRun: boolean) =
 
 const previewTransactionImport = defineTool({
   name: 'preview_transaction_import',
-  access: 'read',
+  // It rehearses the real import (and rolls it back), so it needs the same access as the import
+  access: 'write',
   title: 'Preview a transaction import',
-  description: `Shows what importing several transactions into one account would do, without changing anything. ${WORKFLOW} Category, entity and transfer account are suggested by the user's rules, like the import in the web app; rows can override them. Rows that look like a transaction already in MyFin (transaction_id), or that repeat an earlier row of the same call (same_as_row, as when two screenshots overlap), are flagged as possible_duplicate and won't be imported unless include_duplicate is set; ask the user about them. Also returns each touched account's balance now and after the import (balances), worked out by running the import and undoing it, so they are what import_transactions will produce. ${BALANCE_CHECK} Show the user the result as a numbered table (date, description, amount, type, category, entity, duplicate), and the balance check if there is one, before calling import_transactions. At most ${MAX_IMPORT_ROWS} rows per call.`,
+  description: `Shows what importing several transactions into one account would do, without changing anything. Needs full access, like import_transactions, because it rehearses the import and then undoes it. ${WORKFLOW} Category, entity and transfer account are suggested by the user's rules, like the import in the web app; rows can override them. Rows that look like a transaction already in MyFin (transaction_id), or that repeat an earlier row of the same call (same_as_row, as when two screenshots overlap), are flagged as possible_duplicate and won't be imported unless include_duplicate is set; ask the user about them. Also returns each touched account's balance now and after the import (balances), worked out by running the import and undoing it, so they are what import_transactions will produce. ${BALANCE_CHECK} Show the user the result as a numbered table (date, description, amount, type, category, entity, duplicate), and the balance check if there is one, before calling import_transactions. At most ${MAX_IMPORT_ROWS} rows per call.`,
   inputSchema: importInputSchema,
   annotations: READ_ONLY,
   run: async (args, ctx) => {
+    ctx.setAuditRecord(`preview account ${args.account_id} rows ${args.rows.length}`);
     const outcome = await runImport(args, ctx, true);
     const rows = outcome.rows;
     return {
@@ -358,7 +360,7 @@ const importTransactions = defineTool({
   name: 'import_transactions',
   access: 'write',
   title: 'Import several transactions',
-  description: `Adds several transactions to one account in a single step: either all of them are created or none. ${WORKFLOW} Always call preview_transaction_import first with the same rows, show the user the preview table and wait for their explicit confirmation before calling this. Rows flagged as possible duplicates are skipped unless the row sets include_duplicate: true. Returns the id of every created transaction, so a mistake can be undone with delete_transaction, and the accounts' new balances. Pass the same bank_balance as in the preview to get the comparison again after the import. At most ${MAX_IMPORT_ROWS} rows per call.`,
+  description: `Adds several transactions to one account in a single step: either all of them are created or none. ${WORKFLOW} Always call preview_transaction_import first with the same rows, show the user the preview table and wait for their explicit confirmation before calling this. Rows flagged as possible duplicates are skipped unless the row sets include_duplicate: true. Rows with include_duplicate skip the duplicate check entirely, so if a call fails or times out, call preview_transaction_import again before retrying: it flags the rows an earlier call already saved. Returns the id of every created transaction, so a mistake can be undone with delete_transaction, and the accounts' new balances. Pass the same bank_balance as in the preview to get the comparison again after the import. At most ${MAX_IMPORT_ROWS} rows per call.`,
   inputSchema: importInputSchema,
   annotations: {
     readOnlyHint: false,

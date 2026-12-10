@@ -37,7 +37,6 @@ const READ_TOOLS = [
   'get_investments',
   'list_goals',
   'suggest_category',
-  'preview_transaction_import',
 ];
 
 const WRITE_TOOLS = [
@@ -52,6 +51,7 @@ const WRITE_TOOLS = [
   'set_year_plan_route',
   'move_year_plan_money',
   'update_asset_value',
+  'preview_transaction_import',
   'import_transactions',
 ];
 
@@ -285,10 +285,6 @@ describe('MCP OAuth flow and read tools', () => {
       get_category_trend: { category_id: categoryId },
       get_yearly_totals: { year },
       suggest_category: { description: 'Monthly wage', amount: 10, type: 'income' },
-      preview_transaction_import: {
-        account_id: Number(account.account_id),
-        rows: [{ date: '2026-11-19', description: 'Lunch', amount: 9, type: 'expense' }],
-      },
     };
     for (const name of READ_TOOLS) {
       const result = await callTool(client, name, args[name] ?? {});
@@ -691,7 +687,9 @@ describe('MCP write tools', () => {
     const tools = (await client.listTools()).tools;
     expect(tools.map((t) => t.name).sort()).toEqual([...READ_TOOLS, ...WRITE_TOOLS].sort());
     for (const tool of tools.filter((t) => WRITE_TOOLS.includes(t.name))) {
-      expect(tool.annotations?.readOnlyHint, tool.name).toBe(false);
+      // The preview needs write access but leaves nothing changed
+      const changesData = tool.name !== 'preview_transaction_import';
+      expect(tool.annotations?.readOnlyHint, tool.name).toBe(!changesData);
     }
 
     const tag = (await ok(client, 'create_tag', { name: 'mcp-tag' })).tag;
@@ -1203,6 +1201,14 @@ describe('MCP transaction import', () => {
     expect(again.created[0]).toMatchObject({ row: 2, description: 'SUPERMARKET 123' });
     expect(again.skipped_duplicates.map((r: Json) => r.row)).toEqual([1, 3]);
     expect(await prisma.transactions.count()).toBe(countBefore + 3);
+
+    // Before retrying a call that included a duplicate, a new preview flags what it saved
+    const recheck = await result(client, 'preview_transaction_import', {
+      account_id: accountId,
+      rows,
+    });
+    expect(recheck.to_import).toBe(0);
+    expect(recheck.rows[1].possible_duplicate.transaction_id).toBeGreaterThan(0);
     log.mockRestore();
     await client.close();
   });
@@ -1466,23 +1472,24 @@ describe('MCP transaction import', () => {
     await b.close();
   }, 60_000);
 
-  test('read-only grants can preview but not import', async () => {
+  test('read-only grants can neither preview nor import', async () => {
     const { user, tokens, client } = await connect('mcp-import-reader', false);
     const accountId = Number((await firstAccount(user.user_id)).account_id);
     const rows = [{ date: '2026-11-19', description: 'Lunch', amount: 9, type: 'expense' }];
     const names = (await client.listTools()).tools.map((t) => t.name);
-    expect(names).toContain('preview_transaction_import');
+    expect(names).not.toContain('preview_transaction_import');
     expect(names).not.toContain('import_transactions');
-    await result(client, 'preview_transaction_import', { account_id: accountId, rows });
 
     const count = await prisma.transactions.count();
-    const call = await postMcp(tokens.access_token, {
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'tools/call',
-      params: { name: 'import_transactions', arguments: { account_id: accountId, rows } },
-    });
-    expect(call.status).toBe(403);
+    for (const name of ['preview_transaction_import', 'import_transactions']) {
+      const call = await postMcp(tokens.access_token, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name, arguments: { account_id: accountId, rows } },
+      });
+      expect(call.status, name).toBe(403);
+    }
     expect(await prisma.transactions.count()).toBe(count);
     await client.close();
   });
@@ -1883,6 +1890,8 @@ describe('update_transaction and concurrent edits', () => {
     expect(stored.description).toBe('After');
     expect(stored.amount).toBe(2500n);
     expect(stored.transaction_has_tags.map((t) => t.tags_tag_id)).toEqual([tag.tag_id]);
+    // Both snapshots are read under the lock: the amount changed elsewhere, not by this update
+    expect(result.structuredContent.before).toMatchObject({ amount: 25, description: 'Before' });
     expect(result.structuredContent.after).toMatchObject({ amount: 25, description: 'After' });
     await client.close();
   });

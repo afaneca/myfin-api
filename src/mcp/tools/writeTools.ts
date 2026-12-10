@@ -9,7 +9,7 @@ import AnnualPlanService from '../../services/annualPlanService.js';
 import TransactionService, { accountProblem } from '../../services/transactionService.js';
 import { rethrowServiceError } from '../internalApi.js';
 import { amount, isoDate, optionalId, trxTypeCode, yearMonth } from './format.js';
-import { findOwnedTransaction } from './transactionLookup.js';
+import { findOwnedTransaction, transactionView } from './transactionLookup.js';
 import { type McpToolDefinition, type ToolContext, ToolInputError, defineTool } from './types.js';
 
 /**
@@ -177,28 +177,38 @@ const updateTransaction = defineTool({
         'Nothing to change: pass at least one field besides transaction_id.'
       );
     }
-    const before = await requireTransaction(ctx, transactionId);
     const toId = (value: number | null | undefined): bigint | null | undefined =>
       value === null || value === undefined ? (value as null | undefined) : BigInt(value);
-    await TransactionService.patchTransaction(ctx.userId, BigInt(transactionId), {
-      type: args.type && trxTypeCode(args.type),
-      amount: args.amount,
-      date_timestamp: args.date === undefined ? undefined : dateToTimestamp(args.date),
-      description: args.description,
-      account_from_id: toId(args.account_from_id),
-      account_to_id: toId(args.account_to_id),
-      category_id: toId(args.category_id),
-      entity_id: toId(args.entity_id),
-      is_essential: args.is_essential,
-      tags: args.tag_ids === undefined ? undefined : await tagNamesFor(ctx, args.tag_ids),
-    }).catch(rethrowServiceError);
+    const tags = args.tag_ids === undefined ? undefined : await tagNamesFor(ctx, args.tag_ids);
+    const { before, after } = await TransactionService.patchTransaction(
+      ctx.userId,
+      BigInt(transactionId),
+      {
+        type: args.type && trxTypeCode(args.type),
+        amount: args.amount,
+        date_timestamp: args.date === undefined ? undefined : dateToTimestamp(args.date),
+        description: args.description,
+        account_from_id: toId(args.account_from_id),
+        account_to_id: toId(args.account_to_id),
+        category_id: toId(args.category_id),
+        entity_id: toId(args.entity_id),
+        is_essential: args.is_essential,
+        tags,
+      }
+    ).catch((err) => {
+      if (err?.code === 404) {
+        throw new ToolInputError(
+          `Transaction ${transactionId} was not found. Use search_transactions to find its id.`
+        );
+      }
+      return rethrowServiceError(err);
+    });
     ctx.setAuditRecord(`transaction ${transactionId}`);
-    const updated = await findOwnedTransaction(ctx.userId, transactionId);
     return {
       updated: true,
       currency: ctx.currency,
-      before,
-      after: updated,
+      before: transactionView(before),
+      after: transactionView(after),
     };
   },
 });

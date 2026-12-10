@@ -126,7 +126,6 @@ checks apply, and amounts are decimals in the user's currency.
 | `get_investments`                 | Assets, values and returns                                                 |
 | `list_goals`                      | Savings goals and their progress                                           |
 | `suggest_category`                | Category, entity and accounts the rules would assign to a transaction     |
-| `preview_transaction_import`      | What importing several rows would create: rules, duplicates, balances      |
 
 | Write tools              | Changes                                                                                      |
 |--------------------------|----------------------------------------------------------------------------------------------|
@@ -141,6 +140,7 @@ checks apply, and amounts are decimals in the user's currency.
 | `set_year_plan_route`    | Year planner: adds, changes or removes one surplus route                                     |
 | `move_year_plan_money`   | Year planner: moves money from a category's yearly balance to another category or out of it  |
 | `update_asset_value`     | Records an investment asset's value for a month                                              |
+| `preview_transaction_import` | What importing several rows would create: rules, duplicates, balances. Runs the import and undoes it, so it needs full access |
 | `import_transactions`    | Adds up to 100 transactions to one account at once, all or none, skipping likely duplicates |
 
 Write tools change one record per call, except `import_transactions`, which adds up to 100 transactions to one account
@@ -148,6 +148,7 @@ in a single database transaction. It's meant for rows an app read from a screens
 `preview_transaction_import` first, shows the user what will be added and asks before importing. Like the import in the
 web app, it applies the user's rules, and rows that look like a transaction already in MyFin (same amount and account,
 within a day and a half) or repeat an earlier row of the same import are skipped unless the app asks to include them.
+Included rows skip that check, so after a failed or timed-out import the app previews again before retrying.
 Both tools show each account's balance before and after; given the current balance the banking app shows
 (`bank_balance`), they also say whether MyFin's balance after the import matches it and by how much it differs, so the
 app can point out transactions that may be missing. Write tools can't delete accounts,

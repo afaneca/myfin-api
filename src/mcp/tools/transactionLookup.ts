@@ -1,5 +1,6 @@
 import { prisma } from '../../config/prisma.js';
-import TransactionService from '../../services/transactionService.js';
+import type { Prisma } from '../../generated/prisma/client.js';
+import TransactionService, { TRANSACTION_WITH_NAMES } from '../../services/transactionService.js';
 import { centsToAmount, isoDate, named, trxTypeLabel } from './format.js';
 
 /**
@@ -8,28 +9,18 @@ import { centsToAmount, isoDate, named, trxTypeLabel } from './format.js';
  * a transaction belongs to the user when either of its accounts does.
  */
 
-/** The transaction as tool results show it, or null when it isn't the user's. */
-export const findOwnedTransaction = async (userId: bigint, transactionId: number | bigint) => {
-  const id = BigInt(transactionId);
-  if (!(await TransactionService.doesTransactionBelongToUser(userId, id))) return null;
-  const trx = await prisma.transactions.findUnique({
-    where: { transaction_id: id },
-    include: {
-      categories: { select: { name: true } },
-      entities: { select: { name: true } },
-      accounts_transactions_accounts_account_from_idToaccounts: { select: { name: true } },
-      accounts_transactions_accounts_account_to_idToaccounts: { select: { name: true } },
-      transaction_has_tags: { include: { tags: { select: { tag_id: true, name: true } } } },
-    },
-  });
-  if (!trx) return null;
+type TransactionWithNames = Prisma.transactionsGetPayload<{
+  include: typeof TRANSACTION_WITH_NAMES;
+}>;
+
+/** The transaction as tool results show it. */
+export const transactionView = (trx: TransactionWithNames) => {
   const tags = trx.transaction_has_tags.map((link) => link.tags);
-  const amount = centsToAmount(trx.amount);
   return {
     transaction_id: Number(trx.transaction_id),
     date: isoDate(trx.date_timestamp),
     type: trxTypeLabel(trx.type),
-    amount,
+    amount: centsToAmount(trx.amount),
     description: trx.description ?? '',
     category: named(trx.categories_category_id, trx.categories?.name),
     entity: named(trx.entities_entity_id, trx.entities?.name),
@@ -44,4 +35,15 @@ export const findOwnedTransaction = async (userId: bigint, transactionId: number
     tags: tags.map((tag) => ({ id: Number(tag.tag_id), name: tag.name })),
     is_essential: trx.is_essential,
   };
+};
+
+/** The transaction as tool results show it, or null when it isn't the user's. */
+export const findOwnedTransaction = async (userId: bigint, transactionId: number | bigint) => {
+  const id = BigInt(transactionId);
+  if (!(await TransactionService.doesTransactionBelongToUser(userId, id))) return null;
+  const trx = await prisma.transactions.findUnique({
+    where: { transaction_id: id },
+    include: TRANSACTION_WITH_NAMES,
+  });
+  return trx && transactionView(trx);
 };
