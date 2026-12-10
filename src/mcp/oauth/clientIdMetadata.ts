@@ -48,6 +48,8 @@ for (const [net, prefix] of [
   ['::1', 128],
   ['100::', 64],
   ['2001:db8::', 32],
+  // 6to4 addresses carry an IPv4 address, which may be a private one
+  ['2002::', 16],
   ['fc00::', 7],
   ['fe80::', 10],
   ['fec0::', 10],

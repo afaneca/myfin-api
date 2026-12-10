@@ -54,6 +54,7 @@ describe('non-public addresses', () => {
     '::ffff:7f00:1',
     '::ffff:192.168.0.1',
     '64:ff9b::10.0.0.1',
+    '2002:c0a8:101::1',
     'not-an-ip',
   ])('%s is refused', (address) => {
     expect(isNonPublicAddress(address)).toBe(true);

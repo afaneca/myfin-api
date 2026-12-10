@@ -1,4 +1,5 @@
 import express, { type Request, type Response, type Router } from 'express';
+import { hourlyRateLimiter } from '../../middlewares/rateLimiter.js';
 import McpAuthService, { OAuthFlowError } from '../../services/mcpAuthService.js';
 import Logger from '../../utils/Logger.js';
 import { MCP_SCOPES, getMcpConfig } from '../config.js';
@@ -167,6 +168,9 @@ const revoke = async (req: Request, res: Response) => {
   }
 };
 
+export const REGISTER_LIMIT_PER_HOUR = 20;
+export const AUTHORIZE_LIMIT_PER_HOUR = 60;
+
 export const createOAuthRouter = (): Router => {
   const router = express.Router();
   router.get(
@@ -181,9 +185,10 @@ export const createOAuthRouter = (): Router => {
       res.json(authorizationServerMetadata());
     }
   );
-  router.get('/oauth/authorize', authorize);
+  // Each registration stores a client and each authorization may fetch a client's metadata URL
+  router.get('/oauth/authorize', hourlyRateLimiter(AUTHORIZE_LIMIT_PER_HOUR), authorize);
   router.post('/oauth/token', noStore, token);
-  router.post('/oauth/register', noStore, register);
+  router.post('/oauth/register', hourlyRateLimiter(REGISTER_LIMIT_PER_HOUR), noStore, register);
   router.post('/oauth/revoke', revoke);
   return router;
 };

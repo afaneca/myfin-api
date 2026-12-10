@@ -27,3 +27,20 @@ export const rateLimiter = (app?: Application): RequestHandler => {
     legacyHeaders: true,
   });
 };
+
+/**
+ * A stricter hourly limit per address, for public endpoints that anyone can call without signing
+ * in and that store something or fetch a URL each time (OAuth client registration and
+ * authorization).
+ */
+export const hourlyRateLimiter = (limit: number): RequestHandler =>
+  rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit,
+    legacyHeaders: false,
+    standardHeaders: 'draft-7',
+    message: {
+      error: 'temporarily_unavailable',
+      error_description: 'Too many requests from this address. Try again later.',
+    },
+  });

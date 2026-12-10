@@ -264,6 +264,10 @@ const approveAuthorization = async (
   const code = generateOpaqueToken('code');
   await withUserMcpLock(userId, async (tx, enabled) => {
     if (!enabled) throw APIError.forbidden('MCP is turned off for this user.');
+    // Codes only work for a minute, so the user's expired ones are of no more use
+    await tx.mcp_auth_codes.deleteMany({
+      where: { users_user_id: userId, expires_timestamp: { lt: now() } },
+    });
     await tx.mcp_auth_codes.create({
       data: {
         code_hash: hashToken(code),
@@ -310,6 +314,10 @@ const issueTokenPair = async (
   const accessToken = generateOpaqueToken('access');
   const refreshToken = generateOpaqueToken('refresh');
   const issuedAt = now();
+  // Expired tokens of the grant are of no more use (manual tokens have no expiry)
+  await tx.mcp_tokens.deleteMany({
+    where: { grant_id: grantId, expires_timestamp: { lt: issuedAt } },
+  });
   await tx.mcp_tokens.createMany({
     data: [
       {

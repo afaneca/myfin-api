@@ -19,6 +19,7 @@ const VERIFIER = 'test-verifier-0123456789-abcdefghijklmnopqrstuvwxyz';
 // These tests make far more than 100 requests a minute from one address.
 vi.mock('../../src/middlewares/rateLimiter.js', () => ({
   rateLimiter: () => (_req: unknown, _res: unknown, next: () => void) => next(),
+  hourlyRateLimiter: () => (_req: unknown, _res: unknown, next: () => void) => next(),
 }));
 
 const READ_TOOLS = [
@@ -448,7 +449,33 @@ describe('MCP token lifecycle', () => {
       data: { expires_timestamp: 1 },
     });
     expect((await exchange(expired)).status).toBe(400);
+    // The next approval deletes the user's expired codes
+    await getCode();
+    expect(await prisma.mcp_auth_codes.count({ where: { code_hash: hashToken(expired) } })).toBe(0);
     expect(user).toBeTruthy();
+  });
+
+  test('issuing new tokens deletes the expired ones of the connection', async () => {
+    const { session } = await createUser('mcp-cleanup');
+    await enableMcp(session);
+    const { clientId, tokens } = await connectApp(session);
+    const expiredHash = hashToken(tokens.access_token);
+    await prisma.mcp_tokens.update({
+      where: { token_hash: expiredHash },
+      data: { expires_timestamp: 1 },
+    });
+
+    const refreshed = await tokenRequest({
+      grant_type: 'refresh_token',
+      refresh_token: tokens.refresh_token,
+      client_id: clientId,
+    });
+    expect(refreshed.status).toBe(200);
+    expect(await prisma.mcp_tokens.count({ where: { token_hash: expiredHash } })).toBe(0);
+    // The used refresh token is kept until it expires, to catch its reuse
+    expect(
+      await prisma.mcp_tokens.count({ where: { token_hash: hashToken(tokens.refresh_token) } })
+    ).toBe(1);
   });
 
   test('authorize validates the client, redirect URI, PKCE and resource', async () => {
