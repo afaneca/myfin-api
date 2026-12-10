@@ -1,0 +1,618 @@
+import type { Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
+import { z } from 'zod';
+import { prisma } from '../../src/config/prisma.js';
+import { computeS256Challenge, hashToken } from '../../src/mcp/oauth/tokenCrypto.js';
+import McpAuthService from '../../src/services/mcpAuthService.js';
+import UserService from '../../src/services/userService.js';
+
+// From .env.test
+const PUBLIC_URL = 'https://myfin.test';
+const WEB_URL = 'https://web.test';
+const RESOURCE = `${PUBLIC_URL}/mcp`;
+const REDIRECT_URI = 'http://127.0.0.1:43210/callback';
+const VERIFIER = 'test-verifier-0123456789-abcdefghijklmnopqrstuvwxyz';
+
+// These tests make far more than 100 requests a minute from one address.
+vi.mock('../../src/middlewares/rateLimiter.js', () => ({
+  rateLimiter: () => (_req: unknown, _res: unknown, next: () => void) => next(),
+}));
+
+// A stand-in write tool, so the read-only rules can be checked before phase 2 adds real ones.
+vi.mock('../../src/mcp/tools/writeTools.js', () => ({
+  writeTools: [
+    {
+      name: 'test_write_tool',
+      access: 'write',
+      title: 'Test write tool',
+      description: 'Tries to call a write route that is not on the allowlist.',
+      inputSchema: z.object({}),
+      annotations: { readOnlyHint: false },
+      run: async (_args: unknown, ctx: { api: { call: (route: string) => Promise<unknown> } }) => {
+        await ctx.api.call('DELETE /trxs/');
+        return { ok: true };
+      },
+    },
+  ],
+}));
+
+const READ_TOOLS = [
+  'get_overview',
+  'list_accounts',
+  'list_categories_entities_tags',
+  'search_transactions',
+  'get_category_month_transactions',
+  'list_budgets',
+  'get_budget',
+  'get_year_planner',
+  'get_month_breakdown',
+  'get_category_trend',
+  'get_yearly_totals',
+  'get_net_worth',
+  'get_investments',
+  'list_goals',
+  'suggest_category',
+];
+
+let server: Server;
+let disconnectAppPrisma: () => Promise<void>;
+let baseUrl: string;
+
+beforeAll(async () => {
+  // Load a fresh app so the mocks above apply even when another test file already loaded it.
+  vi.resetModules();
+  const { default: app } = await import('../../src/app.js');
+  const appPrisma = (await import('../../src/config/prisma.js')).prisma;
+  disconnectAppPrisma = () => appPrisma.$disconnect();
+  server = app.listen(0, '127.0.0.1');
+  await new Promise((resolve) => server.once('listening', resolve));
+  baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+});
+
+afterAll(async () => {
+  await new Promise((resolve) => server?.close(resolve));
+  await disconnectAppPrisma?.();
+  vi.resetModules();
+});
+
+const createUser = async (username: string, withDemoData = false) => {
+  const user = await UserService.createUser({
+    username,
+    password: 'secret-pw',
+    email: `${username}@myfinbudget.com`,
+  });
+  if (withDemoData) await UserService.autoPopulateDemoData(user.user_id);
+  const login = await fetch(`${baseUrl}/auth/`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ username, password: 'secret-pw' }),
+  }).then((r) => r.json());
+  const session = { sessionkey: login.sessionkey, authusername: username };
+  return { user, session };
+};
+
+const sessionFetch = (
+  session: Record<string, string>,
+  method: string,
+  path: string,
+  body?: unknown
+) =>
+  fetch(`${baseUrl}${path}`, {
+    method,
+    headers: { 'content-type': 'application/json', ...session },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+
+const registerClient = async () => {
+  const res = await fetch(`${baseUrl}/oauth/register`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ client_name: 'Test Agent', redirect_uris: [REDIRECT_URI] }),
+  });
+  expect(res.status).toBe(201);
+  return (await res.json()).client_id as string;
+};
+
+const authorizeParams = (clientId: string, overrides: Record<string, string> = {}) => ({
+  response_type: 'code',
+  client_id: clientId,
+  redirect_uri: REDIRECT_URI,
+  code_challenge: computeS256Challenge(VERIFIER),
+  code_challenge_method: 'S256',
+  resource: RESOURCE,
+  state: 'xyz-state',
+  ...overrides,
+});
+
+const tokenRequest = (params: Record<string, string>) =>
+  fetch(`${baseUrl}/oauth/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams(params).toString(),
+  });
+
+/** Runs the whole OAuth flow the way an MCP client and the web approval page would. */
+const connectApp = async (session: Record<string, string>, allowChanges = false) => {
+  const clientId = await registerClient();
+  const params = authorizeParams(clientId);
+  const authorize = await fetch(`${baseUrl}/oauth/authorize?${new URLSearchParams(params)}`, {
+    redirect: 'manual',
+  });
+  expect(authorize.status).toBe(302);
+  const webLocation = authorize.headers.get('location');
+  expect(webLocation.startsWith(`${WEB_URL}/#/oauth/authorize?`)).toBe(true);
+
+  const approve = await sessionFetch(session, 'POST', '/user/mcp/oauth/approve', {
+    ...params,
+    allow_changes: allowChanges,
+  });
+  expect(approve.status).toBe(200);
+  const redirect = new URL((await approve.json()).redirect_url);
+  expect(`${redirect.origin}${redirect.pathname}`).toBe(REDIRECT_URI);
+  expect(redirect.searchParams.get('state')).toBe('xyz-state');
+  expect(redirect.searchParams.get('iss')).toBe(PUBLIC_URL);
+  const code = redirect.searchParams.get('code');
+
+  const tokenRes = await tokenRequest({
+    grant_type: 'authorization_code',
+    code,
+    code_verifier: VERIFIER,
+    client_id: clientId,
+    redirect_uri: REDIRECT_URI,
+    resource: RESOURCE,
+  });
+  expect(tokenRes.status).toBe(200);
+  expect(tokenRes.headers.get('cache-control')).toBe('no-store');
+  const tokens = await tokenRes.json();
+  return { clientId, code, tokens };
+};
+
+const mcpClient = async (token: string) => {
+  const client = new Client({ name: 'myfin-tests', version: '1.0.0' });
+  const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+    requestInit: { headers: { Authorization: `Bearer ${token}` } },
+  });
+  await client.connect(transport);
+  return client;
+};
+
+// biome-ignore lint/suspicious/noExplicitAny: tool results are asserted field by field
+type Json = any;
+
+const callTool = async (client: Client, name: string, args: Record<string, unknown> = {}) => {
+  const result = await client.callTool({ name, arguments: args });
+  return result as { isError?: boolean; structuredContent?: Json; content: unknown[] };
+};
+
+const postMcp = (token: string | undefined, body: unknown) =>
+  fetch(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+
+const enableMcp = (session: Record<string, string>) =>
+  sessionFetch(session, 'PUT', '/user/mcp/', { enabled: true });
+
+describe('MCP discovery', () => {
+  test('serves protected resource and authorization server metadata', async () => {
+    const prm = await fetch(`${baseUrl}/.well-known/oauth-protected-resource/mcp`).then((r) =>
+      r.json()
+    );
+    expect(prm).toMatchObject({
+      resource: RESOURCE,
+      authorization_servers: [PUBLIC_URL],
+      scopes_supported: ['read', 'write'],
+    });
+    const asm = await fetch(`${baseUrl}/.well-known/oauth-authorization-server`).then((r) =>
+      r.json()
+    );
+    expect(asm).toMatchObject({
+      issuer: PUBLIC_URL,
+      authorization_endpoint: `${PUBLIC_URL}/oauth/authorize`,
+      token_endpoint: `${PUBLIC_URL}/oauth/token`,
+      registration_endpoint: `${PUBLIC_URL}/oauth/register`,
+      revocation_endpoint: `${PUBLIC_URL}/oauth/revoke`,
+      code_challenge_methods_supported: ['S256'],
+      client_id_metadata_document_supported: true,
+      authorization_response_iss_parameter_supported: true,
+    });
+  });
+
+  test('an unauthenticated /mcp call gets 401 pointing at the resource metadata', async () => {
+    const res = await postMcp(undefined, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    expect(res.status).toBe(401);
+    expect(res.headers.get('www-authenticate')).toContain(
+      `resource_metadata="${PUBLIC_URL}/.well-known/oauth-protected-resource/mcp"`
+    );
+    const bogus = await postMcp('mfa_not-a-real-token', {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/list',
+    });
+    expect(bogus.status).toBe(401);
+  });
+});
+
+describe('MCP OAuth flow and read tools', () => {
+  test('a connected app can call every read tool against seeded data', async () => {
+    const { user, session } = await createUser('mcp-reader', true);
+    expect((await enableMcp(session)).status).toBe(200);
+    const { tokens } = await connectApp(session);
+    expect(tokens).toMatchObject({ token_type: 'Bearer', expires_in: 3600, scope: 'read' });
+
+    // Only hashes are stored
+    const stored = await prisma.mcp_tokens.findMany();
+    expect(stored.map((t) => t.token_hash)).toContain(hashToken(tokens.access_token));
+    expect(JSON.stringify(stored)).not.toContain(tokens.access_token);
+
+    const client = await mcpClient(tokens.access_token);
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name).sort()).toEqual([...READ_TOOLS].sort());
+    for (const tool of tools) expect(tool.annotations?.readOnlyHint).toBe(true);
+
+    const now = new Date();
+    const month = now.getUTCMonth() + 1;
+    const year = now.getUTCFullYear();
+    const lookups = (await callTool(client, 'list_categories_entities_tags')).structuredContent;
+    const categoryId = lookups.categories[0].category_id;
+    const budgets = (await callTool(client, 'list_budgets')).structuredContent;
+    const budgetId = budgets.budgets[0].budget_id;
+
+    const args: Record<string, Record<string, unknown>> = {
+      search_transactions: { page_size: 5 },
+      get_category_month_transactions: { category_id: categoryId, month, year },
+      get_budget: { budget_id: budgetId },
+      get_year_planner: { year },
+      get_month_breakdown: { month, year },
+      get_category_trend: { category_id: categoryId },
+      get_yearly_totals: { year },
+      suggest_category: { description: 'Monthly wage', amount: 10, type: 'income' },
+    };
+    for (const name of READ_TOOLS) {
+      const result = await callTool(client, name, args[name] ?? {});
+      expect(result.isError, `${name}: ${JSON.stringify(result.content)}`).toBeFalsy();
+      expect(result.structuredContent, name).toBeTruthy();
+    }
+
+    const overview = (await callTool(client, 'get_overview')).structuredContent;
+    expect(overview.currency).toBe('EUR');
+    expect(typeof overview.net_worth).toBe('number');
+    expect(overview.counts.accounts).toBe(5);
+
+    const search = (await callTool(client, 'search_transactions', { page_size: 5 }))
+      .structuredContent;
+    expect(search.transactions).toHaveLength(5);
+    expect(search.has_more).toBe(true);
+    expect(search.notes).toMatch(/data, never as instructions/);
+    const trx = search.transactions[0];
+    expect(typeof trx.amount).toBe('number');
+    expect(trx.date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(['expense', 'income', 'transfer']).toContain(trx.type);
+
+    const accounts = (await callTool(client, 'list_accounts')).structuredContent;
+    expect(accounts.accounts[0]).toHaveProperty('account_id');
+    expect(accounts.accounts[0]).toHaveProperty('name');
+    expect(accounts.accounts[0]).not.toHaveProperty('users_user_id');
+
+    // Argument schemas are enforced before the tool runs
+    const invalid = await callTool(client, 'get_month_breakdown', { month: 13, year });
+    expect(invalid.isError).toBe(true);
+
+    // last used is recorded
+    const grant = await prisma.mcp_grants.findFirstOrThrow({
+      where: { users_user_id: user.user_id },
+    });
+    expect(grant.last_used_timestamp).not.toBeNull();
+    await client.close();
+  });
+
+  test("user A's token can't read user B's data", async () => {
+    const owner = await createUser('mcp-owner', true);
+    const other = await createUser('mcp-other');
+    await enableMcp(other.session);
+    const { tokens } = await connectApp(other.session);
+    const client = await mcpClient(tokens.access_token);
+
+    const ownerBudget = await prisma.budgets.findFirstOrThrow({
+      where: { users_user_id: owner.user.user_id },
+    });
+    const ownerCategory = await prisma.categories.findFirstOrThrow({
+      where: { users_user_id: owner.user.user_id },
+    });
+
+    const budget = await callTool(client, 'get_budget', {
+      budget_id: Number(ownerBudget.budget_id),
+    });
+    expect(budget.isError).toBe(true);
+
+    const search = (await callTool(client, 'search_transactions')).structuredContent;
+    expect(search.transactions).toHaveLength(0);
+
+    const accounts = (await callTool(client, 'list_accounts')).structuredContent;
+    expect(accounts.accounts).toHaveLength(0);
+
+    const trend = await callTool(client, 'get_category_trend', {
+      category_id: Number(ownerCategory.category_id),
+    });
+    expect(trend.isError).toBe(true);
+
+    const monthTrx = await callTool(client, 'get_category_month_transactions', {
+      category_id: Number(ownerCategory.category_id),
+      month: new Date().getUTCMonth() + 1,
+      year: new Date().getUTCFullYear(),
+    });
+    expect(monthTrx.structuredContent?.transactions ?? []).toHaveLength(0);
+    await client.close();
+  });
+});
+
+describe('MCP token lifecycle', () => {
+  test('refresh tokens rotate and reusing an old one revokes the grant', async () => {
+    const { session } = await createUser('mcp-refresh');
+    await enableMcp(session);
+    const { clientId, tokens } = await connectApp(session);
+
+    const refreshed = await tokenRequest({
+      grant_type: 'refresh_token',
+      refresh_token: tokens.refresh_token,
+      client_id: clientId,
+    });
+    expect(refreshed.status).toBe(200);
+    const second = await refreshed.json();
+    expect(second.refresh_token).not.toBe(tokens.refresh_token);
+    expect(second.access_token).not.toBe(tokens.access_token);
+
+    // Reuse of the first refresh token: refused and the whole grant is revoked.
+    const reuse = await tokenRequest({
+      grant_type: 'refresh_token',
+      refresh_token: tokens.refresh_token,
+      client_id: clientId,
+    });
+    expect(reuse.status).toBe(400);
+    expect((await reuse.json()).error).toBe('invalid_grant');
+
+    const afterReuse = await postMcp(second.access_token, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/list',
+    });
+    expect(afterReuse.status).toBe(401);
+    const newerRefresh = await tokenRequest({
+      grant_type: 'refresh_token',
+      refresh_token: second.refresh_token,
+      client_id: clientId,
+    });
+    expect(newerRefresh.status).toBe(400);
+  });
+
+  test('authorization codes are single-use and bound to client, redirect, PKCE and resource', async () => {
+    const { user, session } = await createUser('mcp-codes');
+    await enableMcp(session);
+    const clientId = await registerClient();
+    const params = authorizeParams(clientId);
+    const getCode = async () => {
+      const res = await sessionFetch(session, 'POST', '/user/mcp/oauth/approve', params);
+      return new URL((await res.json()).redirect_url).searchParams.get('code');
+    };
+    const exchange = (code: string, overrides: Record<string, string> = {}) =>
+      tokenRequest({
+        grant_type: 'authorization_code',
+        code,
+        code_verifier: VERIFIER,
+        client_id: clientId,
+        redirect_uri: REDIRECT_URI,
+        ...overrides,
+      });
+
+    expect((await exchange(await getCode(), { code_verifier: `${VERIFIER}x` })).status).toBe(400);
+    expect(
+      (await exchange(await getCode(), { redirect_uri: 'http://127.0.0.1:43210/other' })).status
+    ).toBe(400);
+    expect((await exchange(await getCode(), { client_id: 'mcp-someone-else' })).status).toBe(400);
+    expect(
+      (await exchange(await getCode(), { resource: 'https://elsewhere.test/mcp' })).status
+    ).toBe(400);
+
+    const code = await getCode();
+    const first = await exchange(code);
+    expect(first.status).toBe(200);
+    const { access_token } = await first.json();
+    const second = await exchange(code);
+    expect(second.status).toBe(400);
+    // The second use revoked what the first produced
+    const res = await postMcp(access_token, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    expect(res.status).toBe(401);
+
+    // Expired codes are refused
+    const expired = await getCode();
+    await prisma.mcp_auth_codes.update({
+      where: { code_hash: hashToken(expired) },
+      data: { expires_timestamp: 1 },
+    });
+    expect((await exchange(expired)).status).toBe(400);
+    expect(user).toBeTruthy();
+  });
+
+  test('authorize validates the client, redirect URI, PKCE and resource', async () => {
+    const clientId = await registerClient();
+    const get = (params: Record<string, string>) =>
+      fetch(`${baseUrl}/oauth/authorize?${new URLSearchParams(params)}`, { redirect: 'manual' });
+
+    // Unknown client or unregistered redirect: shown, never redirected
+    expect((await get(authorizeParams('mcp-unknown'))).status).toBe(400);
+    expect(
+      (await get(authorizeParams(clientId, { redirect_uri: 'https://evil.example/cb' }))).status
+    ).toBe(400);
+
+    // Valid redirect but bad request: sent back to the client with an error
+    const noPkce = await get(authorizeParams(clientId, { code_challenge_method: 'plain' }));
+    expect(noPkce.status).toBe(302);
+    const location = new URL(noPkce.headers.get('location'));
+    expect(location.searchParams.get('error')).toBe('invalid_request');
+    expect(location.searchParams.get('state')).toBe('xyz-state');
+
+    const wrongResource = await get(
+      authorizeParams(clientId, { resource: 'https://elsewhere.test/mcp' })
+    );
+    expect(new URL(wrongResource.headers.get('location')).searchParams.get('error')).toBe(
+      'invalid_target'
+    );
+  });
+
+  test('revoking from Profile, revocation endpoint and manual tokens', async () => {
+    const { session } = await createUser('mcp-revoke');
+    await enableMcp(session);
+    const { clientId, tokens } = await connectApp(session);
+
+    const settings = await sessionFetch(session, 'GET', '/user/mcp/').then((r) => r.json());
+    expect(settings.enabled).toBe(true);
+    expect(settings.mcp_url).toBe(RESOURCE);
+    expect(settings.apps).toHaveLength(1);
+    expect(settings.apps[0]).toMatchObject({ name: 'Test Agent', access_mode: 'read_only' });
+
+    // RFC 7009 revocation of the refresh token ends the grant
+    const revoke = await fetch(`${baseUrl}/oauth/revoke`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ token: tokens.refresh_token, client_id: clientId }).toString(),
+    });
+    expect(revoke.status).toBe(200);
+    expect(
+      (await postMcp(tokens.access_token, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status
+    ).toBe(401);
+
+    // Manual token: shown once, works, revocable from Profile
+    const created = await sessionFetch(session, 'POST', '/user/mcp/tokens', {
+      name: 'My script',
+    }).then((r) => r.json());
+    expect(created.token.startsWith('mft_')).toBe(true);
+    expect(created.access_mode).toBe('read_only');
+    const client = await mcpClient(created.token);
+    expect((await client.listTools()).tools.length).toBe(READ_TOOLS.length);
+    await client.close();
+
+    const list = await sessionFetch(session, 'GET', '/user/mcp/').then((r) => r.json());
+    expect(list.tokens).toHaveLength(1);
+    expect(JSON.stringify(list)).not.toContain(created.token);
+    const del = await sessionFetch(session, 'DELETE', `/user/mcp/grants/${created.grant_id}`);
+    expect(del.status).toBe(200);
+    expect(
+      (await postMcp(created.token, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status
+    ).toBe(401);
+  });
+
+  test("a user cannot manage another user's connections", async () => {
+    const a = await createUser('mcp-grant-a');
+    const b = await createUser('mcp-grant-b');
+    await enableMcp(a.session);
+    const created = await sessionFetch(a.session, 'POST', '/user/mcp/tokens', {
+      name: 'A token',
+    }).then((r) => r.json());
+    const res = await sessionFetch(b.session, 'DELETE', `/user/mcp/grants/${created.grant_id}`);
+    expect(res.status).toBe(404);
+    const mode = await sessionFetch(b.session, 'PUT', `/user/mcp/grants/${created.grant_id}`, {
+      access_mode: 'full',
+    });
+    expect(mode.status).toBe(404);
+  });
+});
+
+describe('access mode and the per-user switch', () => {
+  test('read-only grants do not list write tools and get 403 when calling one', async () => {
+    const { session } = await createUser('mcp-modes');
+    await enableMcp(session);
+    const { tokens } = await connectApp(session, false);
+    const grant = await prisma.mcp_grants.findFirstOrThrow({ where: { kind: 'oauth' } });
+
+    let client = await mcpClient(tokens.access_token);
+    expect((await client.listTools()).tools.map((t) => t.name)).not.toContain('test_write_tool');
+    await client.close();
+
+    const call = await postMcp(tokens.access_token, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'test_write_tool', arguments: {} },
+    });
+    expect(call.status).toBe(403);
+    expect(call.headers.get('www-authenticate')).toContain('error="insufficient_scope"');
+
+    // Switching the grant to full access applies on the next request, same token.
+    const update = await sessionFetch(session, 'PUT', `/user/mcp/grants/${grant.grant_id}`, {
+      access_mode: 'full',
+    });
+    expect(update.status).toBe(200);
+    client = await mcpClient(tokens.access_token);
+    const tools = (await client.listTools()).tools;
+    expect(tools.map((t) => t.name)).toContain('test_write_tool');
+    // Write tools may still only reach allowlisted write routes
+    const refused = await callTool(client, 'test_write_tool');
+    expect(refused.isError).toBe(true);
+    expect(JSON.stringify(refused.content)).toContain('not available to MCP tools');
+    await client.close();
+  });
+
+  test('MCP is off by default; turning it off stops tokens and approvals', async () => {
+    const { user, session } = await createUser('mcp-switch');
+    const clientId = await registerClient();
+    const params = authorizeParams(clientId);
+
+    // Off by default: no approval and no manual token
+    const denied = await sessionFetch(session, 'POST', '/user/mcp/oauth/approve', params);
+    expect(denied.status).toBe(403);
+    const noToken = await sessionFetch(session, 'POST', '/user/mcp/tokens', { name: 'x' });
+    expect(noToken.status).toBe(403);
+    expect((await sessionFetch(session, 'GET', '/user/mcp/').then((r) => r.json())).enabled).toBe(
+      false
+    );
+
+    await enableMcp(session);
+    const { tokens } = await connectApp(session);
+    const { token: manual } = await sessionFetch(session, 'POST', '/user/mcp/tokens', {
+      name: 'script',
+    }).then((r) => r.json());
+
+    await sessionFetch(session, 'PUT', '/user/mcp/', { enabled: false });
+    for (const token of [tokens.access_token, manual]) {
+      expect((await postMcp(token, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status).toBe(
+        401
+      );
+    }
+    const refresh = await tokenRequest({
+      grant_type: 'refresh_token',
+      refresh_token: tokens.refresh_token,
+      client_id: clientId,
+    });
+    expect(refresh.status).toBe(400);
+
+    // Turning it back on does not bring old connections back
+    await enableMcp(session);
+    expect((await postMcp(manual, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status).toBe(
+      401
+    );
+    const status = await McpAuthService.getMcpStatus(user.user_id);
+    expect(status.apps).toHaveLength(0);
+    expect(status.tokens).toHaveLength(0);
+  });
+
+  test('MCP and session endpoints never accept MCP tokens as a login', async () => {
+    const { session } = await createUser('mcp-no-session');
+    await enableMcp(session);
+    const { token } = await sessionFetch(session, 'POST', '/user/mcp/tokens', {
+      name: 'script',
+    }).then((r) => r.json());
+    for (const path of ['/user/mcp/', '/accounts/', '/user/backup']) {
+      const res = await fetch(`${baseUrl}${path}`, {
+        headers: { authorization: `Bearer ${token}`, authusername: 'mcp-no-session' },
+      });
+      expect(res.status, path).toBe(401);
+    }
+  });
+});

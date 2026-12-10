@@ -78,6 +78,35 @@ if you want to deploy this solution to your own server.
 [Here](https://github.com/afaneca/myfin-api/wiki/Getting-started) you can find the full documentation on the
 first steps to get started.
 
+# 🤖 MCP server
+
+MyFin includes an [MCP](https://modelcontextprotocol.io) server at `/mcp`, so AI apps such as Claude, Cursor or your own
+agents can read your MyFin data. It uses the Streamable HTTP transport and the standard MCP sign-in (OAuth 2.1):
+the app opens the MyFin web app, you sign in and approve it, and it never sees your password.
+
+MCP is off for each user until they turn it on in **Profile > MCP**, where they can also see and revoke connected apps,
+switch an app between full and read-only access, and create manual tokens for scripts that can't do OAuth.
+
+| Env var          | Default                     | Meaning                                                                                                                     |
+|------------------|-----------------------------|-----------------------------------------------------------------------------------------------------------------------------|
+| `MCP_ENABLED`    | `true`                      | Set to `false` to turn MCP off for every user: `/mcp`, `/oauth/*`, `/.well-known/*` and the Profile MCP section go away.     |
+| `MCP_PUBLIC_URL` | none, required when enabled | Public address of this API as apps see it, e.g. `https://api.example.com`. It is the token issuer, and `<MCP_PUBLIC_URL>/mcp` is the address apps connect to. |
+| `MYFIN_WEB_URL`  | none, required when enabled | Public address of the MyFin web app, e.g. `https://myfin.example.com`, where you approve apps.                              |
+
+The API refuses to start when MCP is enabled and either URL is missing.
+
+To connect an app, give it `<MCP_PUBLIC_URL>/mcp`:
+
+- **claude.ai and the Claude apps**: Settings > Connectors > Add custom connector. Their connectors call your server from
+  the internet, so the API must be reachable over HTTPS.
+- **Claude Code**: `claude mcp add --transport http myfin https://api.example.com/mcp`, then `/mcp` to sign in.
+- **Scripts and agents without OAuth**: create a manual token in Profile and send it as `Authorization: Bearer <token>`.
+- **Testing**: `npx @modelcontextprotocol/inspector`, then connect to `<MCP_PUBLIC_URL>/mcp`.
+
+Behind a reverse proxy, pass `/mcp`, `/oauth/*` and `/.well-known/*` through to the API, and turn off response
+buffering for `/mcp` (nginx: `proxy_buffering off;`). If the API is served under a path prefix, apps also look for
+`/.well-known/oauth-authorization-server/<prefix>` at the root of the domain.
+
 # 🙋‍♂️ Contributing
 
 This was never meant to be anything other than a little passion project of mine. However, if you're interested in taking

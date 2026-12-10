@@ -48,6 +48,11 @@ services:
       # - TRUST_PROXY=1 trusts the first proxy hop (Traefik / Nginx proxy in front)
       # - Override with other values as needed (see README/.env.example)
       - TRUST_PROXY=1
+      # MCP server (see README). MCP_ENABLED=false turns it off for every user.
+      # When enabled, MCP_PUBLIC_URL (this API's public address) and MYFIN_WEB_URL are required.
+      - MCP_ENABLED=true
+      - MCP_PUBLIC_URL=http://localhost:8081
+      - MYFIN_WEB_URL=http://localhost:5173
     depends_on:
       db:
         condition: service_healthy

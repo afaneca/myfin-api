@@ -4,6 +4,7 @@ import express from 'express';
 import helmet from 'helmet';
 import { buildInfo } from './config/buildInfo.js';
 import { buildOpenApiDocument, registerSwagger } from './docs/openApi.js';
+import { registerMcp } from './mcp/index.js';
 import { apiErrorHandler, headerInjector, i18n, rateLimiter } from './middlewares/index.js';
 import router from './routes/router.js';
 import Logger from './utils/Logger.js';
@@ -46,6 +47,7 @@ app.get('/', (request, response) => {
 });
 
 router(app);
+registerMcp(app);
 app.use(apiErrorHandler);
 
 export default app;

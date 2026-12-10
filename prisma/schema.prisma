@@ -272,6 +272,9 @@ model users {
   category_annual_plans      category_annual_plans[]
   category_surplus_routes    category_surplus_routes[]
   annual_plan_moves          annual_plan_moves[]
+  mcp_enabled                Boolean                      @default(false)
+  mcp_grants                 mcp_grants[]
+  mcp_auth_codes             mcp_auth_codes[]
 }
 
 model tags {
@@ -409,4 +412,57 @@ model annual_plan_moves {
   @@index([users_user_id, year], map: "annual_plan_moves_user_year_idx")
   @@index([source_category_id], map: "annual_plan_moves_source_idx")
   @@index([destination_category_id], map: "annual_plan_moves_destination_idx")
+}
+
+model mcp_oauth_clients {
+  client_id         String @id @db.VarChar(255)
+  client_name       String @db.VarChar(255)
+  redirect_uris     String @db.Text
+  created_timestamp BigInt @default(0)
+}
+
+model mcp_grants {
+  grant_id               BigInt       @id @default(autoincrement())
+  users_user_id          BigInt
+  kind                   String       @db.VarChar(16)
+  client_id              String?      @db.VarChar(2048)
+  name                   String       @db.VarChar(255)
+  access_mode            String       @db.VarChar(16)
+  created_timestamp      BigInt       @default(0)
+  last_used_timestamp    BigInt?
+  revoked_timestamp      BigInt?
+  users                  users        @relation(fields: [users_user_id], references: [user_id], onDelete: Cascade, onUpdate: NoAction, map: "mcp_grants_users_user_id_fk")
+  mcp_tokens             mcp_tokens[]
+
+  @@index([users_user_id], map: "mcp_grants_user_idx")
+}
+
+model mcp_auth_codes {
+  code_hash             String  @id @db.Char(64)
+  users_user_id         BigInt
+  client_id             String  @db.VarChar(2048)
+  client_name           String  @db.VarChar(255)
+  redirect_uri          String  @db.VarChar(2048)
+  code_challenge        String  @db.VarChar(128)
+  resource              String  @db.VarChar(2048)
+  access_mode           String  @db.VarChar(16)
+  expires_timestamp     BigInt
+  used_timestamp        BigInt?
+  grant_id              BigInt?
+  users                 users   @relation(fields: [users_user_id], references: [user_id], onDelete: Cascade, onUpdate: NoAction, map: "mcp_auth_codes_users_user_id_fk")
+
+  @@index([users_user_id], map: "mcp_auth_codes_user_idx")
+}
+
+model mcp_tokens {
+  token_hash         String     @id @db.Char(64)
+  grant_id           BigInt
+  type               String     @db.VarChar(16)
+  resource           String     @db.VarChar(2048)
+  expires_timestamp  BigInt?
+  created_timestamp  BigInt     @default(0)
+  consumed_timestamp BigInt?
+  grant              mcp_grants @relation(fields: [grant_id], references: [grant_id], onDelete: Cascade, onUpdate: NoAction, map: "mcp_tokens_grant_id_fk")
+
+  @@index([grant_id], map: "mcp_tokens_grant_idx")
 }
