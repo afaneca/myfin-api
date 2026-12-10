@@ -1,21 +1,15 @@
 import { describe, expect, test } from 'vitest';
 import {
-  type AccountBalance,
-  DUPLICATE_WINDOW_SECONDS,
-  type Duplicate,
-  type ExistingTransaction,
   MAX_IMPORT_ROWS,
-  type PlannedRow,
   compareWithBank,
-  findDuplicates,
   importInputSchema,
   planRow,
   projectBalances,
-  rowAccounts,
   transactionImportTools,
 } from '../../../src/mcp/tools/transactionImport.js';
 import { ToolInputError } from '../../../src/mcp/tools/types.js';
 import { dateToTimestamp } from '../../../src/mcp/tools/writeTools.js';
+import type { AccountBalance } from '../../../src/services/transactionImportService.js';
 
 const ACCOUNT = 10;
 const row = (overrides: Record<string, unknown> = {}) =>
@@ -177,127 +171,15 @@ describe('planRow', () => {
   });
 });
 
-describe('findDuplicates', () => {
-  const planned = (
-    n: number,
-    overrides: Record<string, unknown> = {},
-    suggestion = {}
-  ): PlannedRow => planRow(n, ACCOUNT, row(overrides), suggestion, []);
-  const existing = (
-    id: number,
-    date: string,
-    overrides: Partial<ExistingTransaction> = {}
-  ): ExistingTransaction => ({
-    transactionId: id,
-    dateTimestamp: dateToTimestamp(date),
-    amount: 2.5,
-    description: 'COFFEE SHOP',
-    accountFromId: ACCOUNT,
-    accountToId: null,
-    ...overrides,
-  });
-  const matchedTrx = (matches: Map<number, Duplicate>, rowNumber: number) => {
-    const match = matches.get(rowNumber);
-    return match?.kind === 'existing' ? match.trx.transactionId : undefined;
-  };
-  const matchedRow = (matches: Map<number, Duplicate>, rowNumber: number) => {
-    const match = matches.get(rowNumber);
-    return match?.kind === 'row' ? match.row.row : undefined;
-  };
-
-  test('matches same account, amount and direction on the same day', () => {
-    const matches = findDuplicates([planned(0)], [existing(1, '2026-12-01')]);
-    expect(matchedTrx(matches, 1)).toBe(1);
-  });
-
-  test('allows for dates stored at local midnight, but not two days away', () => {
-    // 2026-12-01 at local midnight in UTC+1 is 2026-11-30 23:00 UTC
-    const localMidnight = Date.UTC(2026, 10, 30, 23) / 1000;
-    expect(
-      findDuplicates([planned(0)], [existing(1, '2026-12-01', { dateTimestamp: localMidnight })])
-        .size
-    ).toBe(1);
-    expect(findDuplicates([planned(0)], [existing(1, '2026-11-29')]).size).toBe(0);
-    expect(DUPLICATE_WINDOW_SECONDS).toBeLessThan(2 * 24 * 60 * 60);
-  });
-
-  test('ignores a different amount or direction', () => {
-    const others = [
-      existing(1, '2026-12-01', { amount: 2.51 }),
-      existing(2, '2026-12-01', { accountFromId: null, accountToId: ACCOUNT }),
-    ];
-    expect(findDuplicates([planned(0)], others).size).toBe(0);
-    expect(matchedTrx(findDuplicates([planned(0, { type: 'income' })], others), 1)).toBe(2);
-  });
-
-  test('each existing transaction matches one row, the closest date first', () => {
-    const rows = [planned(0, { date: '2026-12-02' }), planned(1), planned(2)];
-    const matches = findDuplicates(rows, [existing(1, '2026-12-01'), existing(2, '2026-12-02')]);
-    expect(matchedTrx(matches, 1)).toBe(2);
-    expect(matchedTrx(matches, 2)).toBe(1);
-    // The third coffee has no transaction left, but repeats the second row of the same day
-    expect(matchedRow(matches, 3)).toBe(2);
-  });
-
-  test('a row repeated in the same import is flagged once it has been seen', () => {
-    const rows = [
-      planned(0),
-      planned(1, { description: '  coffee ' }),
-      planned(2, { description: 'Tea' }),
-      planned(3, { date: '2026-12-02' }),
-      planned(4, { amount: 3 }),
-      planned(5, { type: 'income' }),
-      planned(6, { transfer_account_id: 20 }),
-      planned(7),
-    ];
-    const matches = findDuplicates(rows, []);
-    expect(matchedRow(matches, 1)).toBeUndefined();
-    expect(matchedRow(matches, 2)).toBe(1);
-    // Different description, date, amount, direction or accounts: not the same row
-    for (const n of [3, 4, 5, 6, 7]) expect(matches.has(n)).toBe(false);
-    expect(matchedRow(matches, 8)).toBe(1);
-  });
-
-  test('a row the rules send to another account is compared with that account', () => {
-    // The rule makes the row an expense of account 30, so the imported account isn't involved
-    const moved = planned(0, {}, { selectedAccountFromID: 30 });
-    expect(moved).toMatchObject({ accountFromId: 30, accountToId: null });
-    const matches = findDuplicates([moved], [existing(1, '2026-12-01', { accountFromId: 30 })]);
-    expect(matchedTrx(matches, 1)).toBe(1);
-    expect(findDuplicates([moved], [existing(2, '2026-12-01')]).size).toBe(0);
-    expect(rowAccounts(ACCOUNT, [moved])).toEqual([ACCOUNT, 30]);
-  });
-
-  test('a transfer row matches either side recorded on its own', () => {
-    const transfer = planned(0, { transfer_account_id: 20 });
-    const asExpense = existing(1, '2026-12-01');
-    const asIncome = existing(2, '2026-12-01', { accountFromId: null, accountToId: 20 });
-    const elsewhere = existing(3, '2026-12-01', { accountFromId: 20 });
-    expect(matchedTrx(findDuplicates([transfer], [asExpense]), 1)).toBe(1);
-    expect(matchedTrx(findDuplicates([transfer], [asIncome]), 1)).toBe(2);
-    expect(findDuplicates([transfer], [elsewhere]).size).toBe(0);
-    // Two transfers: both accounts must be the same, in the same direction
-    const toB = existing(4, '2026-12-01', { accountToId: 20 });
-    const toC = existing(5, '2026-12-01', { accountToId: 30 });
-    const fromB = existing(6, '2026-12-01', { accountFromId: 20, accountToId: ACCOUNT });
-    expect(matchedTrx(findDuplicates([transfer], [toB]), 1)).toBe(4);
-    expect(findDuplicates([transfer], [toC]).size).toBe(0);
-    expect(findDuplicates([transfer], [fromB]).size).toBe(0);
-    // A plain expense row still matches a transfer MyFin recorded out of the account
-    expect(matchedTrx(findDuplicates([planned(0)], [toC]), 1)).toBe(5);
-    expect(rowAccounts(ACCOUNT, [transfer, planned(1)])).toEqual([ACCOUNT, 20]);
-  });
-});
-
 describe('balance check', () => {
-  const account: AccountBalance = { accountId: ACCOUNT, name: 'Checking', currentCents: 97_970 };
+  const account: AccountBalance = { accountId: ACCOUNT, name: 'Checking', balanceCents: 97_970 };
 
   test('balances before and after, in cents', () => {
-    const savings = { accountId: 20, name: 'Savings', currentCents: 5_000 };
+    const savings = { accountId: 20, name: 'Savings', balanceCents: 5_000 };
     expect(
       projectBalances(
-        [{ ...account, currentCents: 100_000 }, savings],
-        [account, { ...savings, currentCents: 10_000 }]
+        [{ ...account, balanceCents: 100_000 }, savings],
+        [account, { ...savings, balanceCents: 10_000 }]
       )
     ).toEqual([
       {
@@ -318,7 +200,7 @@ describe('balance check', () => {
       status: 'matches',
     });
     // 0.1 + 0.2 in floats is 0.30000000000000004; cents avoid that
-    const more = compareWithBank({ ...account, currentCents: 30 }, 0.1 + 0.2 + 0.01);
+    const more = compareWithBank({ ...account, balanceCents: 30 }, 0.1 + 0.2 + 0.01);
     expect(more).toMatchObject({ discrepancy: 0.01, status: 'differs' });
     expect(more.summary).toContain('the bank shows 0.01 more than MyFin');
     const less = compareWithBank(account, 900);

@@ -1,11 +1,11 @@
 import { z } from 'zod';
-import { prisma } from '../../config/prisma.js';
-import { Prisma } from '../../generated/prisma/client.js';
-import TransactionService, {
-  BULK_IMPORT_TRANSACTION_CONFIG,
-} from '../../services/transactionService.js';
+import TransactionImportService, {
+  type AccountBalance,
+  type Duplicate,
+  type ImportRow,
+} from '../../services/transactionImportService.js';
 import { InternalApiError } from '../internalApi.js';
-import { centsToAmount, isoDate, named, optionalId, trxTypeCode } from './format.js';
+import { isoDate, named, optionalId, trxTypeCode } from './format.js';
 import { type McpToolDefinition, type ToolContext, ToolInputError, defineTool } from './types.js';
 import {
   dateSchema,
@@ -15,18 +15,15 @@ import {
 } from './writeTools.js';
 
 /**
- * Bulk import of transactions the model read from a screenshot or pasted text. Both tools go
- * through the same two steps as the web app's import: /trxs/import/step1 applies the user's rules,
- * /trxs/import/step2 creates the rows in one database transaction.
+ * Bulk import of transactions the model read from a screenshot or pasted text. Like the web app's
+ * import, /trxs/import/step1 applies the user's rules; TransactionImportService then checks for
+ * duplicates and adds the rows in one database transaction.
  */
 
 // biome-ignore lint/suspicious/noExplicitAny: REST payloads are untyped JSON
 type Json = any;
 
 export const MAX_IMPORT_ROWS = 100;
-
-/** Existing transactions this close to a row's stored date can be its duplicate. */
-export const DUPLICATE_WINDOW_SECONDS = 36 * 60 * 60;
 
 const idSchema = z.number().int().positive();
 const nullableId = idSchema.nullable();
@@ -58,7 +55,7 @@ const rowSchema = z.object({
     .describe('Import this row even if it looks like a transaction that already exists'),
 });
 
-export type ImportRow = z.infer<typeof rowSchema>;
+export type RowInput = z.infer<typeof rowSchema>;
 
 export const importInputSchema = z.object({
   account_id: idSchema.describe('The account the rows come from (see list_accounts)'),
@@ -86,24 +83,11 @@ type RuleSuggestion = {
   isEssential?: boolean | null;
 };
 
-export type PlannedRow = {
-  row: number;
-  dateTimestamp: number;
+export type PlannedRow = ImportRow & {
   date: string;
-  description: string;
-  amount: number;
   type: 'expense' | 'income' | 'transfer';
-  accountFromId: number | null;
-  accountToId: number | null;
-  categoryId: number | null;
-  entityId: number | null;
-  tagNames: string[];
-  isEssential: boolean;
   matchingRuleId: number | null;
-  includeDuplicate: boolean;
 };
-
-const toBigInt = (id: number | null) => (id === null ? undefined : BigInt(id));
 
 const pick = <T>(override: T | undefined, suggestion: T) =>
   override === undefined ? suggestion : override;
@@ -120,7 +104,7 @@ const typeFor = (accountFromId: number | null, accountToId: number | null) => {
 export const planRow = (
   index: number,
   accountId: number,
-  row: ImportRow,
+  row: RowInput,
   suggestion: RuleSuggestion,
   tagNames: string[]
 ): PlannedRow => {
@@ -164,168 +148,19 @@ export const planRow = (
   };
 };
 
-export type ExistingTransaction = {
-  transactionId: number;
-  dateTimestamp: number;
-  amount: number;
-  description: string;
-  accountFromId: number | null;
-  accountToId: number | null;
-};
-
-/** What a row may repeat: a transaction already in MyFin, or an earlier row of the same import. */
-export type Duplicate =
-  | { kind: 'existing'; trx: ExistingTransaction }
-  | { kind: 'row'; row: PlannedRow };
-
-const isTransfer = (trx: { accountFromId: number | null; accountToId: number | null }) =>
-  trx.accountFromId !== null && trx.accountToId !== null;
-
-/**
- * The two move money between the same accounts. Two transfers must have the same source and the
- * same destination. Otherwise one side is enough, so a transfer row is found whether the existing
- * transaction was recorded as the expense in its source account or as the income in its
- * destination, and a plain row is found if MyFin has it as a transfer from or to that account.
- */
-export const sameAccounts = (
-  row: Pick<PlannedRow, 'accountFromId' | 'accountToId'>,
-  trx: Pick<ExistingTransaction, 'accountFromId' | 'accountToId'>
-) =>
-  isTransfer(row) && isTransfer(trx)
-    ? trx.accountFromId === row.accountFromId && trx.accountToId === row.accountToId
-    : (row.accountFromId !== null && trx.accountFromId === row.accountFromId) ||
-      (row.accountToId !== null && trx.accountToId === row.accountToId);
-
-const sameText = (a: string, b: string) =>
-  a.trim().replace(/\s+/g, ' ').toLowerCase() === b.trim().replace(/\s+/g, ' ').toLowerCase();
-
-/**
- * The duplicate check both tools use. A row repeats:
- * - an existing transaction with the same amount, moving money out of or into the same account as
- *   the row (after the rules picked its accounts), within a day and a half of the row's date
- *   (imports elsewhere store dates at local midnight, so the stored UTC day can differ). Each
- *   existing transaction matches at most one row, the closest in time first;
- * - otherwise, an earlier row of the same import with the same date, amount, accounts and
- *   description, as when two screenshots overlap.
- */
-export const findDuplicates = (
-  rows: PlannedRow[],
-  existing: ExistingTransaction[]
-): Map<number, Duplicate> => {
-  const matches = new Map<number, Duplicate>();
-  const used = new Set<number>();
-  rows.forEach((row, index) => {
-    const candidates = existing
-      .filter(
-        (trx) =>
-          !used.has(trx.transactionId) &&
-          Math.round(trx.amount * 100) === Math.round(row.amount * 100) &&
-          sameAccounts(row, trx) &&
-          Math.abs(trx.dateTimestamp - row.dateTimestamp) <= DUPLICATE_WINDOW_SECONDS
-      )
-      .sort(
-        (a, b) =>
-          Math.abs(a.dateTimestamp - row.dateTimestamp) -
-          Math.abs(b.dateTimestamp - row.dateTimestamp)
-      );
-    if (candidates.length) {
-      matches.set(row.row, { kind: 'existing', trx: candidates[0] });
-      used.add(candidates[0].transactionId);
-      return;
-    }
-    const earlier = rows
-      .slice(0, index)
-      .find(
-        (other) =>
-          other.dateTimestamp === row.dateTimestamp &&
-          Math.round(other.amount * 100) === Math.round(row.amount * 100) &&
-          other.accountFromId === row.accountFromId &&
-          other.accountToId === row.accountToId &&
-          sameText(other.description, row.description)
-      );
-    if (earlier) matches.set(row.row, { kind: 'row', row: earlier });
-  });
-  return matches;
-};
-
-/** Every account the rows take money from or put money into, the imported one included. */
-export const rowAccounts = (accountId: number, rows: PlannedRow[]) =>
-  [
-    ...new Set(
-      [accountId, ...rows.flatMap((row) => [row.accountFromId, row.accountToId])].filter(
-        (id): id is number => id !== null
-      )
-    ),
-  ].sort((a, b) => a - b);
-
-/** The transactions of those accounts around the rows' dates. Only called after step1's checks. */
-const loadExisting = async (
-  userId: bigint,
-  accountIds: number[],
-  rows: PlannedRow[],
-  dbClient: Prisma.TransactionClient
-): Promise<ExistingTransaction[]> => {
-  const timestamps = rows.map((row) => row.dateTimestamp);
-  const accounts = accountIds.map(BigInt);
-  const found = await dbClient.transactions.findMany({
-    where: {
-      date_timestamp: {
-        gte: Math.min(...timestamps) - DUPLICATE_WINDOW_SECONDS,
-        lte: Math.max(...timestamps) + DUPLICATE_WINDOW_SECONDS,
-      },
-      OR: [
-        {
-          accounts_account_from_id: { in: accounts },
-          accounts_transactions_accounts_account_from_idToaccounts: { users_user_id: userId },
-        },
-        {
-          accounts_account_to_id: { in: accounts },
-          accounts_transactions_accounts_account_to_idToaccounts: { users_user_id: userId },
-        },
-      ],
-    },
-    select: {
-      transaction_id: true,
-      date_timestamp: true,
-      amount: true,
-      description: true,
-      accounts_account_from_id: true,
-      accounts_account_to_id: true,
-    },
-  });
-  return found.map((trx) => ({
-    transactionId: Number(trx.transaction_id),
-    dateTimestamp: Number(trx.date_timestamp),
-    amount: centsToAmount(trx.amount),
-    description: trx.description ?? '',
-    accountFromId: optionalId(trx.accounts_account_from_id),
-    accountToId: optionalId(trx.accounts_account_to_id),
-  }));
-};
-
-/** Loads what the rows could repeat and finds the duplicates, for the preview and the import. */
-const detectDuplicates = async (
-  userId: bigint,
-  accountId: number,
-  rows: PlannedRow[],
-  dbClient: Prisma.TransactionClient = prisma
-) => findDuplicates(rows, await loadExisting(userId, rowAccounts(accountId, rows), rows, dbClient));
-
 const toCents = (value: number) => Math.round(value * 100);
-
-export type AccountBalance = { accountId: number; name: string; currentCents: number };
 
 /** Each touched account's balance before the import, the change and the balance after it. */
 export const projectBalances = (before: AccountBalance[], after: AccountBalance[]) =>
   before.map((account) => {
     const afterCents =
-      after.find((other) => other.accountId === account.accountId)?.currentCents ??
-      account.currentCents;
+      after.find((other) => other.accountId === account.accountId)?.balanceCents ??
+      account.balanceCents;
     return {
       account_id: account.accountId,
       name: account.name,
-      current_balance: account.currentCents / 100,
-      change: (afterCents - account.currentCents) / 100,
+      current_balance: account.balanceCents / 100,
+      change: (afterCents - account.balanceCents) / 100,
       projected_balance: afterCents / 100,
     };
   });
@@ -333,8 +168,8 @@ export const projectBalances = (before: AccountBalance[], after: AccountBalance[
 /** Compares the account's balance in MyFin after the import with the one the bank shows. */
 export const compareWithBank = (account: AccountBalance, bankBalance: number) => {
   const bankCents = toCents(bankBalance);
-  const discrepancyCents = bankCents - account.currentCents;
-  const myfin = account.currentCents / 100;
+  const discrepancyCents = bankCents - account.balanceCents;
+  const myfin = account.balanceCents / 100;
   return {
     account_id: account.accountId,
     bank_balance: bankCents / 100,
@@ -346,25 +181,6 @@ export const compareWithBank = (account: AccountBalance, bankBalance: number) =>
         ? `${account.name}: MyFin's balance after the import matches the bank (${myfin}).`
         : `${account.name}: the bank shows ${Math.abs(discrepancyCents) / 100} ${discrepancyCents > 0 ? 'more' : 'less'} than MyFin after the import (${bankCents / 100} vs ${myfin}).`,
   };
-};
-
-/** Current balances of the accounts, as MyFin shows them (accounts.current_balance). */
-const loadBalances = async (
-  userId: bigint,
-  accountIds: number[],
-  names: Map<number, string>,
-  dbClient: Prisma.TransactionClient = prisma
-): Promise<AccountBalance[]> => {
-  const found = await dbClient.accounts.findMany({
-    where: { account_id: { in: accountIds.map(BigInt) }, users_user_id: userId },
-    select: { account_id: true, name: true, current_balance: true },
-    orderBy: { account_id: 'asc' },
-  });
-  return found.map((account) => ({
-    accountId: Number(account.account_id),
-    name: names.get(Number(account.account_id)) ?? account.name,
-    currentCents: Number(account.current_balance ?? 0),
-  }));
 };
 
 const nameMap = (items: Json[] | undefined, idKey: string) =>
@@ -442,6 +258,7 @@ const buildPlan = async (args: ImportInput, ctx: ToolContext) => {
   );
   const view = (row: PlannedRow, duplicates: Map<number, Duplicate>) => {
     const duplicate = duplicates.get(row.row);
+    const earlier = duplicate?.kind === 'earlier_row' ? planned[duplicate.row - 1] : undefined;
     return {
       row: row.row,
       date: row.date,
@@ -463,19 +280,19 @@ const buildPlan = async (args: ImportInput, ctx: ToolContext) => {
               amount: duplicate.trx.amount,
               description: duplicate.trx.description,
             }
-          : duplicate?.kind === 'row'
+          : earlier
             ? {
-                same_as_row: duplicate.row.row,
-                date: duplicate.row.date,
-                amount: duplicate.row.amount,
-                description: duplicate.row.description,
+                same_as_row: earlier.row,
+                date: earlier.date,
+                amount: earlier.amount,
+                description: earlier.description,
               }
             : null,
       will_import: !duplicate || row.includeDuplicate,
     };
   };
 
-  return { planned, view, accounts };
+  return { planned, view };
 };
 
 const READ_ONLY = {
@@ -491,88 +308,33 @@ const WORKFLOW =
 const BALANCE_CHECK =
   "If the screenshot or text shows the account's current balance, or the user mentions it, pass it as bank_balance; if none is visible you may ask, but it is optional. bank_check then compares it with MyFin's balance after the import. When it differs, tell the user the difference and the likely causes (transactions not in the screenshot, pending ones, rows flagged as duplicates that may be new, transactions dated in the future, or a balance shown for an earlier day) and let them decide; never add or change transactions on your own to make the balances match.";
 
-/** Thrown to roll back a preview's dry run, carrying what it found. */
-class DryRun<T> extends Error {
-  outcome: T;
-
-  constructor(outcome: T) {
-    super('Preview only');
-    this.outcome = outcome;
-  }
-}
-
 /**
- * Imports the rows in one database transaction and reads the result. The preview runs exactly
- * this and rolls it back, so its duplicates, balances and bank check are the ones the import will
- * produce: MyFin's own balance recalculation and stored dates, not a separate prediction.
- *
- * The duplicate check and the inserts run while holding the row locks of every account the rows
- * touch, so two imports of the same rows at once can't both add them (locked in id order, so
- * imports into different accounts can't deadlock). This calls the service behind
- * /trxs/import/step2 directly to share that transaction; like the route, it refuses accounts,
- * categories and entities of other users.
+ * Imports the planned rows, or with dryRun imports and rolls back, so the preview's duplicates and
+ * balances are the ones the import will produce.
  */
-const runImport = async (
-  args: ImportInput,
-  ctx: ToolContext,
-  plan: Awaited<ReturnType<typeof buildPlan>>,
-  dryRun: boolean
-) => {
-  const { planned, view, accounts } = plan;
-  const touched = rowAccounts(args.account_id, planned);
-  const work = async (tx: Prisma.TransactionClient) => {
-    await tx.$queryRaw`SELECT account_id FROM accounts WHERE account_id IN (${Prisma.join(touched.map(BigInt))}) AND users_user_id = ${ctx.userId} ORDER BY account_id FOR UPDATE`;
-    const duplicates = await detectDuplicates(ctx.userId, args.account_id, planned, tx);
-    const rows = planned.map((row) => ({ row, view: view(row, duplicates) }));
-    const toImport = rows.filter((entry) => entry.view.will_import);
-    const before = await loadBalances(ctx.userId, touched, accounts, tx);
-    const ids = toImport.length
-      ? await TransactionService.createTransactionsInBulk(
-          ctx.userId,
-          toImport.map(({ row }) => ({
-            amount: row.amount,
-            type: trxTypeCode(row.type),
-            date_timestamp: row.dateTimestamp,
-            description: row.description,
-            account_from_id: toBigInt(row.accountFromId),
-            account_to_id: toBigInt(row.accountToId),
-            category_id: toBigInt(row.categoryId),
-            entity_id: toBigInt(row.entityId),
-            is_essential: row.isEssential,
-            tags: row.tagNames,
-          })),
-          tx as never
-        )
-      : [];
-    const after = await loadBalances(ctx.userId, touched, accounts, tx);
-    const main = after.find((account) => account.accountId === args.account_id);
-    const bankCheck =
-      args.bank_balance === undefined || !main ? null : compareWithBank(main, args.bank_balance);
-    const outcome = {
-      rows,
-      toImport,
-      skipped: rows.filter((entry) => !entry.view.will_import),
-      createdIds: ids.map(Number),
-      before,
-      after,
-      bankCheck,
-    };
-    if (dryRun) throw new DryRun(outcome);
-    return outcome;
-  };
-  try {
-    return await prisma.$transaction(work, BULK_IMPORT_TRANSACTION_CONFIG);
-  } catch (err) {
-    if (err instanceof DryRun) return err.outcome as Awaited<ReturnType<typeof work>>;
-    if (typeof (err as Json)?.code === 'number' && !(err instanceof ToolInputError)) {
-      throw new InternalApiError(
-        (err as Json).code,
-        (err as Json).message,
-        (err as Json).rationale
-      );
-    }
+const runImport = async (args: ImportInput, ctx: ToolContext, dryRun: boolean) => {
+  const { planned, view } = await buildPlan(args, ctx);
+  const outcome = await TransactionImportService.importTransactions(
+    ctx.userId,
+    args.account_id,
+    planned,
+    { dryRun }
+  ).catch((err) => {
+    // Service errors (APIError) carry an HTTP status; report them like a REST call's
+    if (typeof err?.code === 'number')
+      throw new InternalApiError(err.code, err.message, err.rationale);
     throw err;
-  }
+  });
+  const main = outcome.after.find((account) => account.accountId === args.account_id);
+  const views = planned.map((row) => view(row, outcome.duplicates));
+  return {
+    ...outcome,
+    rows: views,
+    created: outcome.toImport.map((row) => views[row.row - 1]),
+    skipped: views.filter((row) => !row.will_import),
+    bankCheck:
+      args.bank_balance === undefined || !main ? null : compareWithBank(main, args.bank_balance),
+  };
 };
 
 const previewTransactionImport = defineTool({
@@ -583,9 +345,8 @@ const previewTransactionImport = defineTool({
   inputSchema: importInputSchema,
   annotations: READ_ONLY,
   run: async (args, ctx) => {
-    const plan = await buildPlan(args, ctx);
-    const outcome = await runImport(args, ctx, plan, true);
-    const rows = outcome.rows.map((entry) => entry.view);
+    const outcome = await runImport(args, ctx, true);
+    const rows = outcome.rows;
     return {
       currency: ctx.currency,
       account_id: args.account_id,
@@ -612,28 +373,22 @@ const importTransactions = defineTool({
   },
   run: async (args, ctx) => {
     ctx.setAuditRecord(`account ${args.account_id} rows ${args.rows.length}`);
-    const plan = await buildPlan(args, ctx);
-    const { toImport, skipped, createdIds, after, bankCheck } = await runImport(
-      args,
-      ctx,
-      plan,
-      false
-    );
+    const { created, skipped, createdIds, after, bankCheck } = await runImport(args, ctx, false);
     ctx.setAuditRecord(
       `account ${args.account_id} created ${createdIds.length} skipped ${skipped.length}`
     );
     return {
       imported: createdIds.length,
       currency: ctx.currency,
-      created: toImport.map((entry, index) => ({
+      created: created.map((row, index) => ({
         transaction_id: createdIds[index] ?? null,
-        ...entry.view,
+        ...row,
       })),
-      skipped_duplicates: skipped.map((entry) => entry.view),
+      skipped_duplicates: skipped,
       balances: after.map((account) => ({
         account_id: account.accountId,
         name: account.name,
-        balance: account.currentCents / 100,
+        balance: account.balanceCents / 100,
       })),
       bank_check: bankCheck,
     };
