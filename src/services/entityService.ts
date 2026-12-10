@@ -1,6 +1,7 @@
 import { prisma } from '../config/prisma.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import DateTimeUtils from '../utils/DateTimeUtils.js';
+import { buildExcludedAccountsSqlFilter } from '../utils/excludedAccountsSqlFilter.js';
 import { yearlyTransactionOwnershipFilter } from '../utils/yearlyTransactionOwnershipFilter.js';
 
 export interface Entity {
@@ -58,23 +59,6 @@ const getCountOfUserEntities = async (userId, dbClient = prisma) =>
     where: { users_user_id: userId },
   });
 
-const buildSqlForExcludedAccountsList = (excludedAccs) => {
-  if (!excludedAccs || excludedAccs.length === 0) {
-    return ' 1 == 1';
-  }
-  let sql = ' (';
-  for (let cnt = 0; cnt < excludedAccs.length; cnt++) {
-    const acc = excludedAccs[cnt].account_id;
-    sql += ` '${acc}' `;
-
-    if (cnt !== excludedAccs.length - 1) {
-      sql += ', ';
-    }
-  }
-  sql += ') ';
-  return sql;
-};
-
 const getAmountForEntityInPeriod = async (
   entityId: number | bigint,
   fromDate: number,
@@ -85,29 +69,18 @@ const getAmountForEntityInPeriod = async (
 ): Promise<{ entity_balance_credit: number; entity_balance_debit: number }> => {
   /*  Logger.addLog(
            `Entity: ${entityId} | fromDate: ${fromDate} | toDate: ${toDate} | includeTransfers: ${includeTransfers}`); */
-  let accsExclusionSqlExcerptAccountsTo = '';
-  let accsExclusionSqlExcerptAccountsFrom = '';
-  let accountsToExcludeListInSQL = '';
-
-  const listOfAccountsToExclude = await dbClient.accounts.findMany({
-    where: { exclude_from_budgets: true },
-  });
-  if (!listOfAccountsToExclude || listOfAccountsToExclude.length < 1) {
-    accsExclusionSqlExcerptAccountsTo = ' 1 = 1 ';
-    accsExclusionSqlExcerptAccountsFrom = ' 1 = 1 ';
-  } else {
-    accountsToExcludeListInSQL = buildSqlForExcludedAccountsList(listOfAccountsToExclude);
-    accsExclusionSqlExcerptAccountsTo = `accounts_account_to_id NOT IN ${accountsToExcludeListInSQL} `;
-    accsExclusionSqlExcerptAccountsFrom = `accounts_account_from_id NOT IN ${accountsToExcludeListInSQL} `;
-  }
+  const { accountToIsNotExcluded, accountFromIsNotExcluded } = await buildExcludedAccountsSqlFilter(
+    dbClient,
+    userId
+  );
 
   if (includeTransfers) {
     return dbClient.$queryRaw`SELECT sum(if(type = 'I' OR
-                                                (type = 'T' AND ${accsExclusionSqlExcerptAccountsTo}),
+                                                (type = 'T' AND ${accountToIsNotExcluded}),
                                                 amount,
                                                 0)) as 'entity_balance_credit',
                                          sum(if(type = 'E' OR
-                                                (type = 'T' AND ${accsExclusionSqlExcerptAccountsFrom}),
+                                                (type = 'T' AND ${accountFromIsNotExcluded}),
                                                 amount,
                                                 0)) as 'entity_balance_debit'
                                   FROM transactions

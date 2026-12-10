@@ -1,6 +1,7 @@
 import { performDatabaseRequest, prisma } from '../config/prisma.js';
 import APIError from '../errorHandling/apiError.js';
 import DateTimeUtils from '../utils/DateTimeUtils.js';
+import { buildExcludedAccountsSqlFilter } from '../utils/excludedAccountsSqlFilter.js';
 import { yearlyTransactionOwnershipFilter } from '../utils/yearlyTransactionOwnershipFilter.js';
 import type { CalculatedEntityAmounts } from './entityService.js';
 import TransactionService from './transactionService.js';
@@ -218,23 +219,6 @@ const addTagToTransactionByName = async (
   }, dbClient);
 };
 
-const buildSqlForExcludedAccountsList = (excludedAccs) => {
-  if (!excludedAccs || excludedAccs.length === 0) {
-    return ' 1 == 1';
-  }
-  let sql = ' (';
-  for (let cnt = 0; cnt < excludedAccs.length; cnt++) {
-    const acc = excludedAccs[cnt].account_id;
-    sql += ` '${acc}' `;
-
-    if (cnt !== excludedAccs.length - 1) {
-      sql += ', ';
-    }
-  }
-  sql += ') ';
-  return sql;
-};
-
 export interface CalculatedTagAmounts {
   tag_balance_credit: number;
   tag_balance_debit: number;
@@ -248,29 +232,18 @@ const getAmountForTagInPeriod = async (
   dbClient = prisma,
   userId?: bigint
 ): Promise<CalculatedTagAmounts> => {
-  let accsExclusionSqlExcerptAccountsTo = '';
-  let accsExclusionSqlExcerptAccountsFrom = '';
-  let accountsToExcludeListInSQL = '';
-
-  const listOfAccountsToExclude = await dbClient.accounts.findMany({
-    where: { exclude_from_budgets: true },
-  });
-  if (!listOfAccountsToExclude || listOfAccountsToExclude.length < 1) {
-    accsExclusionSqlExcerptAccountsTo = ' 1 = 1 ';
-    accsExclusionSqlExcerptAccountsFrom = ' 1 = 1 ';
-  } else {
-    accountsToExcludeListInSQL = buildSqlForExcludedAccountsList(listOfAccountsToExclude);
-    accsExclusionSqlExcerptAccountsTo = `accounts_account_to_id NOT IN ${accountsToExcludeListInSQL} `;
-    accsExclusionSqlExcerptAccountsFrom = `accounts_account_from_id NOT IN ${accountsToExcludeListInSQL} `;
-  }
+  const { accountToIsNotExcluded, accountFromIsNotExcluded } = await buildExcludedAccountsSqlFilter(
+    dbClient,
+    userId
+  );
 
   if (includeTransfers) {
     return dbClient.$queryRaw`SELECT sum(if(type = 'I' OR
-                                                (type = 'T' AND ${accsExclusionSqlExcerptAccountsTo}),
+                                                (type = 'T' AND ${accountToIsNotExcluded}),
                                                 amount,
                                                 0)) as 'tag_balance_credit',
                                          sum(if(type = 'E' OR
-                                                (type = 'T' AND ${accsExclusionSqlExcerptAccountsFrom}),
+                                                (type = 'T' AND ${accountFromIsNotExcluded}),
                                                 amount,
                                                 0)) as 'tag_balance_debit'
                                   FROM (SELECT amount, type, accounts_account_from_id, accounts_account_to_id
