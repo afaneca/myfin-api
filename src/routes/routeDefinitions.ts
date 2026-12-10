@@ -300,6 +300,14 @@ export const routeGroups: RouteGroup[] = [
   },
   {
     tag: 'MCP',
+    basePath: '/user/mcp-status',
+    controller: McpController as ControllerModule,
+    controllerSourceBaseUrl: new URL('../controllers/mcpController', import.meta.url).href,
+    // Always registered: tells the web app whether MCP is on, off or not set up yet
+    routes: [{ method: 'get', path: '/', handlerName: 'getMcpServerStatus' }],
+  },
+  {
+    tag: 'MCP',
     basePath: '/user/mcp',
     controller: McpController as ControllerModule,
     controllerSourceBaseUrl: new URL('../controllers/mcpController', import.meta.url).href,

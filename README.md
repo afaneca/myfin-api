@@ -87,14 +87,18 @@ the app opens the MyFin web app, you sign in and approve it, and it never sees y
 MCP is off for each user until they turn it on in **Profile > MCP**, where they can also see and revoke connected apps,
 switch an app between full and read-only access, and create manual tokens for scripts that can't do OAuth.
 
+The full guide (setup, connecting apps, every tool and troubleshooting) is in the
+[MyFin wiki](https://myfinbudget.com/goto/wiki-mcp).
+
 | Env var          | Default                     | Meaning                                                                                                                     |
 |------------------|-----------------------------|-----------------------------------------------------------------------------------------------------------------------------|
 | `MCP_ENABLED`    | `true`                      | Set to `false` to turn MCP off for every user: `/mcp`, `/oauth/*`, `/.well-known/*` and the Profile MCP section go away.     |
 | `MCP_PUBLIC_URL` | none, needed for MCP        | Public address of this API as apps see it, e.g. `https://api.example.com`. It is the token issuer, and `<MCP_PUBLIC_URL>/mcp` is the address apps connect to. |
 | `MYFIN_WEB_URL`  | none, needed for MCP        | Public address of the MyFin web app, e.g. `https://myfin.example.com`, where you approve apps.                              |
 
-If either URL is unset, MCP stays off for every user (as with `MCP_ENABLED=false`) and the API logs a warning at
-startup naming the missing variable, so existing installs keep working after an upgrade. A URL that is set but
+If either URL is unset, MCP stays off for every user and the API logs a warning at startup naming the missing
+variable, so existing installs keep working after an upgrade. Profile then shows a note that MCP isn't set up yet,
+with a link to the setup guide (with `MCP_ENABLED=false` the section is hidden instead). A URL that is set but
 invalid stops the API from starting.
 
 ## Tools

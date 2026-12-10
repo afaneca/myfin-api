@@ -1,6 +1,6 @@
 import type { Express } from 'express';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { isMcpEnabled, resetMcpConfigCache } from '../../../src/mcp/config.js';
+import { getMcpServerStatus, isMcpEnabled, resetMcpConfigCache } from '../../../src/mcp/config.js';
 import { registerMcp } from '../../../src/mcp/index.js';
 
 const saved = { ...process.env };
@@ -78,5 +78,21 @@ describe('registerMcp', () => {
       expect.any(Function),
       expect.any(Function)
     );
+  });
+
+  test('reports the server status the web app shows', () => {
+    process.env.MCP_ENABLED = 'false';
+    process.env.MCP_PUBLIC_URL = 'https://api.example';
+    process.env.MYFIN_WEB_URL = 'https://web.example';
+    expect(getMcpServerStatus()).toBe('disabled');
+
+    resetMcpConfigCache();
+    Reflect.deleteProperty(process.env, 'MCP_ENABLED');
+    Reflect.deleteProperty(process.env, 'MYFIN_WEB_URL');
+    expect(getMcpServerStatus()).toBe('not_configured');
+
+    resetMcpConfigCache();
+    process.env.MYFIN_WEB_URL = 'https://web.example';
+    expect(getMcpServerStatus()).toBe('enabled');
   });
 });

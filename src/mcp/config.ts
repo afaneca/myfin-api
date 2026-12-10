@@ -77,6 +77,18 @@ export const getMcpConfig = (): McpConfig => {
   return cachedConfig;
 };
 
+export type McpServerStatus = 'enabled' | 'disabled' | 'not_configured';
+
+/**
+ * MCP availability on this server, for the web app: `disabled` when MCP_ENABLED=false,
+ * `not_configured` when MCP_PUBLIC_URL or MYFIN_WEB_URL is missing, otherwise `enabled`.
+ */
+export const getMcpServerStatus = (): McpServerStatus => {
+  const config = getMcpConfig();
+  if (config.enabled) return 'enabled';
+  return config.missing.length > 0 ? 'not_configured' : 'disabled';
+};
+
 /** Whether MCP is on server-wide: MCP_ENABLED is not false and both URLs are set. */
 export const isMcpEnabled = () => getMcpConfig().enabled;
 

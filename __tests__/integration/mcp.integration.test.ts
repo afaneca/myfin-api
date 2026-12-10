@@ -220,6 +220,15 @@ describe('MCP discovery', () => {
     });
   });
 
+  test('the MCP server status needs a session and reports enabled', async () => {
+    const { session } = await createUser('mcp-status');
+    const wrongSession = { authusername: 'mcp-status', sessionkey: 'not-a-session' };
+    expect((await sessionFetch(wrongSession, 'GET', '/user/mcp-status/')).status).toBe(401);
+    const res = await sessionFetch(session, 'GET', '/user/mcp-status/');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ status: 'enabled' });
+  });
+
   test('an unauthenticated /mcp call gets 401 pointing at the resource metadata', async () => {
     const res = await postMcp(undefined, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
     expect(res.status).toBe(401);

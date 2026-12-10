@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
 import joi from 'joi';
 import APIError from '../errorHandling/apiError.js';
+import { getMcpServerStatus as getMcpServerStatusFromConfig } from '../mcp/config.js';
 import McpAuthService, { MCP_ACCESS_MODES, OAuthFlowError } from '../services/mcpAuthService.js';
 import Logger from '../utils/Logger.js';
 import CommonsController from './commonsController.js';
@@ -12,6 +13,17 @@ import CommonsController from './commonsController.js';
 
 const toApiError = (err: unknown) =>
   err instanceof OAuthFlowError ? APIError.badRequest(err.message, err.error) : err;
+
+/** Always registered, so the web app can tell "turned off" from "not set up yet". */
+const getMcpServerStatus = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    await CommonsController.checkAuthSessionValidity(req);
+    res.json({ status: getMcpServerStatusFromConfig() });
+  } catch (err) {
+    Logger.addLog(err);
+    next(err || APIError.internalServerError());
+  }
+};
 
 const getMcpSettings = async (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -152,6 +164,7 @@ const denyAuthorization = async (req: Request, res: Response, next: NextFunction
 };
 
 export default {
+  getMcpServerStatus,
   getMcpSettings,
   setMcpEnabled,
   updateGrant,
