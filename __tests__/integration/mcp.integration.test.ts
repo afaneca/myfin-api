@@ -1349,7 +1349,7 @@ describe('MCP transaction import', () => {
       status: 'differs',
     });
     expect(dated.bank_check.summary).toContain('the bank shows 5 less than MyFin');
-    expect(dated.bank_check.notes.join(' ')).toContain('1 MyFin transaction(s) dated after');
+    expect(dated.bank_check.notes.join(' ')).toContain('1 transaction(s) dated after');
 
     // Stored at 23:00 UTC on Aug 10: still Aug 10 in UTC, already Aug 11 in Lisbon (UTC+1)
     const nextDay = (
@@ -1379,10 +1379,10 @@ describe('MCP transaction import', () => {
       status: 'matches',
       timezone: 'Europe/Lisbon',
     });
-    expect(lisbon.bank_check.notes.join(' ')).toContain('2 MyFin transaction(s) dated after');
+    expect(lisbon.bank_check.notes.join(' ')).toContain('2 transaction(s) dated after');
     const inUtc = await boundary('UTC');
     expect(inUtc.bank_check).toMatchObject({ myfin_balance: 973.1, discrepancy: 7 });
-    expect(inUtc.bank_check.notes.join(' ')).toContain('1 MyFin transaction(s) dated after');
+    expect(inUtc.bank_check.notes.join(' ')).toContain('1 transaction(s) dated after');
     await result(client, 'delete_transaction', { transaction_id: nextDay.transaction_id });
 
     const refused = await callTool(client, 'preview_transaction_import', {
@@ -1420,6 +1420,93 @@ describe('MCP transaction import', () => {
     }
     await client.close();
   });
+
+  test('the preview shows exactly the balances the import then produces', async () => {
+    const { user, client } = await connect('mcp-import-property', true, false);
+    // A small seeded generator, so a failure can be replayed
+    let seed = 20261210;
+    const random = () => {
+      seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+      return seed / 2_147_483_648;
+    };
+    const pick = <T>(items: T[]) => items[Math.floor(random() * items.length)];
+    const zones = [
+      'UTC',
+      'Europe/Lisbon',
+      'America/New_York',
+      'Pacific/Honolulu',
+      'Asia/Tokyo',
+      'Pacific/Auckland',
+      'Pacific/Kiritimati',
+      'America/Santiago',
+      'America/Havana',
+    ];
+    const day = 24 * 60 * 60;
+    const iso = (offsetDays: number) =>
+      new Date(Date.now() + offsetDays * day * 1000).toISOString().slice(0, 10);
+    const offsets = [-400, -40, -10, -2, -1, 0, 1, 2, 30, 400];
+
+    for (let round = 0; round < 16; round++) {
+      const created = await prisma.accounts.create({
+        data: {
+          name: `Prop ${round}`,
+          type: 'CHEAC',
+          description: '',
+          exclude_from_budgets: false,
+          status: 'Ativa',
+          users_user_id: user.user_id,
+          current_balance: 0,
+          created_timestamp: 1,
+          color_gradient: 'red-gradient',
+        },
+      });
+      const accountId = Number(created.account_id);
+      // Some transactions already there, also on the days the rows use
+      for (let i = 0; i < 3; i++) {
+        const type = pick(['expense', 'income']);
+        await result(client, 'create_transaction', {
+          type,
+          amount: Math.round(random() * 50_000) / 100 + 0.01,
+          date: iso(pick(offsets)),
+          description: `Existing ${i}`,
+          ...(type === 'expense' ? { account_from_id: accountId } : { account_to_id: accountId }),
+        });
+      }
+      const rows = Array.from({ length: 1 + Math.floor(random() * 6) }, (_, i) => ({
+        date: iso(pick(offsets)),
+        description: `Row ${round}-${i}`,
+        amount: Math.round(random() * 30_000) / 100 + 0.01,
+        type: pick(['expense', 'income']),
+      }));
+      if (random() < 0.3) rows.push({ ...rows[0] });
+      const args: Record<string, unknown> = {
+        account_id: accountId,
+        rows,
+        bank_balance: Math.round(random() * 100_000) / 100,
+        timezone: pick(zones),
+      };
+      if (random() < 0.7)
+        args.bank_balance_date = pick([...rows.map((r) => r.date), iso(0), iso(-1)]);
+
+      const preview = await result(client, 'preview_transaction_import', args);
+      const imported = await result(client, 'import_transactions', args);
+      const label = JSON.stringify(args);
+      expect(imported.imported, label).toBe(preview.to_import);
+      expect(
+        imported.balances.map((b: Json) => [b.account_id, b.balance]),
+        label
+      ).toEqual(preview.balances.map((b: Json) => [b.account_id, b.projected_balance]));
+      expect(imported.bank_check, label).toEqual(preview.bank_check);
+      // And both match the account as stored
+      const stored = await prisma.accounts.findUniqueOrThrow({
+        where: { account_id: created.account_id },
+      });
+      expect(Number(stored.current_balance) / 100, label).toBe(
+        preview.balances.find((b: Json) => b.account_id === accountId).projected_balance
+      );
+    }
+    await client.close();
+  }, 60_000);
 
   test('two imports of the same rows at once add them only once', async () => {
     const { user, tokens } = await connect('mcp-import-race', true, false);
