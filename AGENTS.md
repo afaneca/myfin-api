@@ -64,6 +64,12 @@ When adding or changing behavior, add or adjust tests close to the affected code
 
 ## Git And Commits
 
+The repo uses GitHub flow: `main` is the only long-lived branch and it deploys to the production server on every merge.
+
+- Create branches from `origin/main` without upstream tracking, e.g. `git fetch && git switch --no-track -c 123-short-slug origin/main`. Name them `<issue id>-slug` when there is an issue, otherwise `fix/...` or `feature/...`.
+- Open pull requests against `main`. Unit and integration tests must pass before merging.
+- Releases: bump the version in a dedicated PR (`npm version X.Y.Z --no-git-tag-version` plus `ARG VERSION` in the `Dockerfile`), merge it, then publish the Release Drafter draft. Publishing creates the `X.Y.Z` tag, which builds the Docker images. Do not bump the version in feature PRs.
+
 Do not revert or overwrite user changes. Check `git status --short` before editing when possible, and treat unexpected local changes as user-owned.
 
 When asked to commit, follow `.github/git-commit-instructions.md`: if the branch name starts with an integer issue id, prefix the commit message with that id, then use a type such as `Doc`, `Add`, `Fix`, or `Refactor`.
