@@ -41,69 +41,93 @@ describe('User tests', () => {
       expect(result.is_demo).toBe(false);
     });
 
+    const withTestServer = async (run: (baseUrl: string) => Promise<void>) => {
+      const app = (await import('../../src/app.js')).default;
+      const server = app.listen(0, '127.0.0.1');
+      try {
+        await once(server, 'listening');
+        const address = server.address();
+        if (!address || typeof address === 'string') throw new Error('Missing test server port');
+        await run(`http://127.0.0.1:${address.port}`);
+      } finally {
+        await new Promise<void>((resolve, reject) => {
+          server.close((error) => (error ? reject(error) : resolve()));
+        });
+      }
+    };
+
+    const getAccountsStatus = async (baseUrl: string, headers: Record<string, string>) => {
+      const response = await fetch(`${baseUrl}/accounts`, { headers });
+      await response.text();
+      return response.status;
+    };
+
     test.each([false, true])(
-      'Mobile login issues a usable token with an existing web session: %s',
+      'Mobile login only returns the mobile token, with an existing web session: %s',
       async (hasWebSession) => {
         const webSession = hasWebSession
           ? await UserService.attemptLogin(user.username, '123', false)
           : null;
-        const app = (await import('../../src/app.js')).default;
-        const server = app.listen(0, '127.0.0.1');
         const logEvent = vi.spyOn(Logger, 'addStringifiedLog');
         try {
-          await once(server, 'listening');
-          const address = server.address();
-          if (!address || typeof address === 'string') throw new Error('Missing test server port');
-          const baseUrl = `http://127.0.0.1:${address.port}`;
-          const credentials = JSON.stringify({ username: user.username, password: '123' });
+          await withTestServer(async (baseUrl) => {
+            const credentials = JSON.stringify({ username: user.username, password: '123' });
 
-          const login = await fetch(`${baseUrl}/auth`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', mobile: 'true' },
-            body: credentials,
-          });
-          expect(login.status).toBe(200);
-          const session = await login.json();
-          expect(session.sessionkey).toBe(webSession?.sessionkey ?? null);
-          expect(session.sessionkey_mobile).toEqual(expect.any(String));
-
-          const accounts = await fetch(`${baseUrl}/accounts`, {
-            headers: {
-              authusername: user.username,
-              sessionkey: session.sessionkey_mobile,
-              mobile: 'true',
-            },
-          });
-          expect(accounts.status, await accounts.text()).toBe(200);
-
-          if (webSession) {
-            const legacyAccounts = await fetch(`${baseUrl}/accounts`, {
-              headers: {
-                authusername: user.username,
-                sessionkey: session.sessionkey,
-                mobile: 'true',
-              },
+            const login = await fetch(`${baseUrl}/auth`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', mobile: 'true' },
+              body: credentials,
             });
-            expect(legacyAccounts.status, await legacyAccounts.text()).toBe(200);
-          }
+            expect(login.status).toBe(200);
+            const session = await login.json();
+            expect(session.sessionkey).toBeNull();
+            expect(session.sessionkey_mobile).toEqual(expect.any(String));
 
-          const webLogin = await fetch(`${baseUrl}/auth`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: credentials,
-          });
-          expect(webLogin.status).toBe(200);
-          const newWebSession = await webLogin.json();
-          expect(newWebSession.sessionkey).toEqual(expect.any(String));
-          expect(newWebSession.sessionkey_mobile).toBeNull();
+            expect(
+              await getAccountsStatus(baseUrl, {
+                authusername: user.username,
+                sessionkey: session.sessionkey_mobile,
+                mobile: 'true',
+              })
+            ).toBe(200);
 
-          const invalidLogin = await fetch(`${baseUrl}/auth`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ password: 'synthetic-password' }),
+            if (webSession) {
+              // The web session keeps working for web requests
+              expect(
+                await getAccountsStatus(baseUrl, {
+                  authusername: user.username,
+                  sessionkey: webSession.sessionkey as string,
+                })
+              ).toBe(200);
+            }
+
+            const webLogin = await fetch(`${baseUrl}/auth`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: credentials,
+            });
+            expect(webLogin.status).toBe(200);
+            const newWebSession = await webLogin.json();
+            expect(newWebSession.sessionkey).toEqual(expect.any(String));
+            expect(newWebSession.sessionkey_mobile).toBeNull();
+
+            // A web login doesn't invalidate the mobile session
+            expect(
+              await getAccountsStatus(baseUrl, {
+                authusername: user.username,
+                sessionkey: session.sessionkey_mobile,
+                mobile: 'true',
+              })
+            ).toBe(200);
+
+            const invalidLogin = await fetch(`${baseUrl}/auth`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ password: 'synthetic-password' }),
+            });
+            expect(invalidLogin.ok).toBe(false);
+            await invalidLogin.text();
           });
-          expect(invalidLogin.ok).toBe(false);
-          await invalidLogin.text();
           expect(logEvent.mock.calls).toEqual([
             [{ event: 'login_succeeded', sessionType: 'mobile' }],
             [{ event: 'login_succeeded', sessionType: 'web' }],
@@ -111,12 +135,76 @@ describe('User tests', () => {
           ]);
         } finally {
           logEvent.mockRestore();
-          await new Promise<void>((resolve, reject) => {
-            server.close((error) => (error ? reject(error) : resolve()));
-          });
         }
       }
     );
+
+    test('Session tokens are only accepted for their own session type', async () => {
+      const webSession = await UserService.attemptLogin(user.username, '123', false);
+      const mobileSession = await UserService.attemptLogin(user.username, '123', true);
+      const webToken = webSession.sessionkey as string;
+      const mobileToken = mobileSession.sessionkey_mobile as string;
+
+      await withTestServer(async (baseUrl) => {
+        // Web token sent as a mobile request (how Android 2.4.1 and older authenticate)
+        expect(
+          await getAccountsStatus(baseUrl, {
+            authusername: user.username,
+            sessionkey: webToken,
+            mobile: 'true',
+          })
+        ).toBe(401);
+        // Mobile token sent as a web request
+        expect(
+          await getAccountsStatus(baseUrl, { authusername: user.username, sessionkey: mobileToken })
+        ).toBe(401);
+        expect(
+          await getAccountsStatus(baseUrl, {
+            authusername: user.username,
+            sessionkey: mobileToken,
+            mobile: 'false',
+          })
+        ).toBe(401);
+        // Missing session key
+        expect(await getAccountsStatus(baseUrl, { authusername: user.username })).toBe(401);
+        expect(
+          await getAccountsStatus(baseUrl, { authusername: user.username, mobile: 'true' })
+        ).toBe(401);
+
+        expect(
+          await getAccountsStatus(baseUrl, { authusername: user.username, sessionkey: webToken })
+        ).toBe(200);
+        expect(
+          await getAccountsStatus(baseUrl, {
+            authusername: user.username,
+            sessionkey: mobileToken,
+            mobile: 'true',
+          })
+        ).toBe(200);
+      });
+    });
+
+    test('Mobile sessions are validated against the mobile trust limit', async () => {
+      const mobileSession = await UserService.attemptLogin(user.username, '123', true);
+      const mobileToken = mobileSession.sessionkey_mobile as string;
+      const mobileHeaders = {
+        authusername: user.username,
+        sessionkey: mobileToken,
+        mobile: 'true',
+      };
+
+      await withTestServer(async (baseUrl) => {
+        // An expired web trust limit doesn't affect the mobile session
+        await prisma.users.update({ where: { user_id: user.user_id }, data: { trustlimit: 0 } });
+        expect(await getAccountsStatus(baseUrl, mobileHeaders)).toBe(200);
+
+        await prisma.users.update({
+          where: { user_id: user.user_id },
+          data: { trustlimit: 2_000_000_000, trustlimit_mobile: 0 },
+        });
+        expect(await getAccountsStatus(baseUrl, mobileHeaders)).toBe(401);
+      });
+    });
 
     test('Login should be unsuccessful when given incorrect credentials', async () => {
       await expectThrowErrorCode(() => UserService.attemptLogin('demo', '1234', false), 401);
