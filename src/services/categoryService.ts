@@ -202,7 +202,8 @@ class CategoryService {
     month: number,
     year: number,
     includeTransfers = true,
-    dbClient = prisma
+    dbClient = prisma,
+    userId?: bigint
   ): Promise<CalculatedCategoryAmounts> {
     return performDatabaseRequest(async (prismaTx) => {
       const nextMonth = month < 12 ? month + 1 : 1;
@@ -217,7 +218,8 @@ class CategoryService {
         minDate,
         maxDate,
         includeTransfers,
-        prismaTx
+        prismaTx,
+        userId
       );
 
       return amounts[0];

@@ -1,6 +1,6 @@
 import { performDatabaseRequest, prisma } from '../config/prisma.js';
 import APIError from '../errorHandling/apiError.js';
-import type { Prisma } from '../generated/prisma/client.js';
+import type { Prisma, PrismaClient } from '../generated/prisma/client.js';
 import DateTimeUtils from '../utils/DateTimeUtils.js';
 import Logger from '../utils/Logger.js';
 import ConvertUtils from '../utils/convertUtils.js';
@@ -216,12 +216,51 @@ const getMonthlyPatrimonyProjections = async (userId: bigint, dbClient = undefin
   }, dbClient);
 };
 
+type EvolutionTarget = 'category' | 'entity' | 'tag';
+
+/**
+ * Makes sure the category, entity or tag requested for an evolution chart belongs to the user.
+ */
+const assertEvolutionTargetBelongsToUser = async (
+  userId: bigint,
+  target: EvolutionTarget,
+  targetId: bigint,
+  prismaTx: PrismaClient
+) => {
+  let match: unknown;
+  switch (target) {
+    case 'category':
+      match = await prismaTx.categories.findFirst({
+        where: { category_id: targetId, users_user_id: userId },
+        select: { category_id: true },
+      });
+      break;
+    case 'entity':
+      match = await prismaTx.entities.findFirst({
+        where: { entity_id: targetId, users_user_id: userId },
+        select: { entity_id: true },
+      });
+      break;
+    case 'tag':
+      match = await prismaTx.tags.findFirst({
+        where: { tag_id: targetId, users_user_id: userId },
+        select: { tag_id: true },
+      });
+      break;
+  }
+
+  if (!match) {
+    throw APIError.notAuthorized();
+  }
+};
+
 const getCategoryExpensesEvolution = async (
   userId: bigint,
   categoryId: bigint,
   dbClient = undefined
 ) =>
   performDatabaseRequest(async (prismaTx) => {
+    await assertEvolutionTargetBelongsToUser(userId, 'category', categoryId, prismaTx);
     const currentMonth = DateTimeUtils.getMonthNumberFromTimestamp();
     const currentYear = DateTimeUtils.getYearFromTimestamp();
     const budgetsList = await BudgetService.getBudgetsUntilCertainMonth(
@@ -235,7 +274,14 @@ const getCategoryExpensesEvolution = async (
     const calculatedAmountPromises = [];
     for (const budget of budgetsList) {
       calculatedAmountPromises.push(
-        CategoryService.getAmountForCategoryInMonth(categoryId, budget.month, budget.year)
+        CategoryService.getAmountForCategoryInMonth(
+          categoryId,
+          budget.month,
+          budget.year,
+          true,
+          prismaTx,
+          userId
+        )
       );
     }
     const calculatedAmounts: Array<CalculatedCategoryAmounts> =
@@ -251,6 +297,7 @@ const getCategoryExpensesEvolution = async (
 
 const getEntityExpensesEvolution = async (userId: bigint, entityId: bigint, dbClient = undefined) =>
   performDatabaseRequest(async (prismaTx) => {
+    await assertEvolutionTargetBelongsToUser(userId, 'entity', entityId, prismaTx);
     const currentMonth = DateTimeUtils.getMonthNumberFromTimestamp();
     const currentYear = DateTimeUtils.getYearFromTimestamp();
     const budgetsList = await BudgetService.getBudgetsUntilCertainMonth(
@@ -264,7 +311,14 @@ const getEntityExpensesEvolution = async (userId: bigint, entityId: bigint, dbCl
     const calculatedAmountPromises = [];
     for (const budget of budgetsList) {
       calculatedAmountPromises.push(
-        EntityService.getAmountForEntityInMonth(entityId, budget.month, budget.year, true, prismaTx)
+        EntityService.getAmountForEntityInMonth(
+          entityId,
+          budget.month,
+          budget.year,
+          true,
+          prismaTx,
+          userId
+        )
       );
     }
     const calculatedAmounts: Array<CalculatedEntityAmounts> =
@@ -280,6 +334,7 @@ const getEntityExpensesEvolution = async (userId: bigint, entityId: bigint, dbCl
 
 const getTagExpensesEvolution = async (userId: bigint, tagId: bigint, dbClient = undefined) =>
   performDatabaseRequest(async (prismaTx) => {
+    await assertEvolutionTargetBelongsToUser(userId, 'tag', tagId, prismaTx);
     const currentMonth = DateTimeUtils.getMonthNumberFromTimestamp();
     const currentYear = DateTimeUtils.getYearFromTimestamp();
     const budgetsList = await BudgetService.getBudgetsUntilCertainMonth(
@@ -293,7 +348,7 @@ const getTagExpensesEvolution = async (userId: bigint, tagId: bigint, dbClient =
     const calculatedAmountPromises = [];
     for (const budget of budgetsList) {
       calculatedAmountPromises.push(
-        TagService.getAmountForTagInMonth(tagId, budget.month, budget.year, true, prismaTx)
+        TagService.getAmountForTagInMonth(tagId, budget.month, budget.year, true, prismaTx, userId)
       );
     }
     const calculatedAmounts: Array<CalculatedTagAmounts> =
@@ -307,6 +362,7 @@ const getTagExpensesEvolution = async (userId: bigint, tagId: bigint, dbClient =
 
 const getTagIncomeEvolution = async (userId: bigint, tagId: bigint, dbClient = undefined) =>
   performDatabaseRequest(async (prismaTx) => {
+    await assertEvolutionTargetBelongsToUser(userId, 'tag', tagId, prismaTx);
     const currentMonth = DateTimeUtils.getMonthNumberFromTimestamp();
     const currentYear = DateTimeUtils.getYearFromTimestamp();
     const budgetsList = await BudgetService.getBudgetsUntilCertainMonth(
@@ -320,7 +376,7 @@ const getTagIncomeEvolution = async (userId: bigint, tagId: bigint, dbClient = u
     const calculatedAmountPromises = [];
     for (const budget of budgetsList) {
       calculatedAmountPromises.push(
-        TagService.getAmountForTagInMonth(tagId, budget.month, budget.year, true, prismaTx)
+        TagService.getAmountForTagInMonth(tagId, budget.month, budget.year, true, prismaTx, userId)
       );
     }
     const calculatedAmounts: Array<CalculatedTagAmounts> =
@@ -340,6 +396,7 @@ const getCategoryIncomeEvolution = async (
   dbClient = undefined
 ) =>
   performDatabaseRequest(async (prismaTx) => {
+    await assertEvolutionTargetBelongsToUser(userId, 'category', categoryId, prismaTx);
     const currentMonth = DateTimeUtils.getMonthNumberFromTimestamp();
     const currentYear = DateTimeUtils.getYearFromTimestamp();
     const budgetsList = await BudgetService.getBudgetsUntilCertainMonth(
@@ -353,7 +410,14 @@ const getCategoryIncomeEvolution = async (
     const calculatedAmountPromises = [];
     for (const budget of budgetsList) {
       calculatedAmountPromises.push(
-        CategoryService.getAmountForCategoryInMonth(categoryId, budget.month, budget.year)
+        CategoryService.getAmountForCategoryInMonth(
+          categoryId,
+          budget.month,
+          budget.year,
+          true,
+          prismaTx,
+          userId
+        )
       );
     }
     const calculatedAmounts: Array<CalculatedCategoryAmounts> =
@@ -369,6 +433,7 @@ const getCategoryIncomeEvolution = async (
 
 const getEntityIncomeEvolution = async (userId: bigint, entityId: bigint, dbClient = undefined) =>
   performDatabaseRequest(async (prismaTx) => {
+    await assertEvolutionTargetBelongsToUser(userId, 'entity', entityId, prismaTx);
     const currentMonth = DateTimeUtils.getMonthNumberFromTimestamp();
     const currentYear = DateTimeUtils.getYearFromTimestamp();
     const budgetsList = await BudgetService.getBudgetsUntilCertainMonth(
@@ -382,7 +447,14 @@ const getEntityIncomeEvolution = async (userId: bigint, entityId: bigint, dbClie
     const calculatedAmountPromises = [];
     for (const budget of budgetsList) {
       calculatedAmountPromises.push(
-        EntityService.getAmountForEntityInMonth(entityId, budget.month, budget.year, true, prismaTx)
+        EntityService.getAmountForEntityInMonth(
+          entityId,
+          budget.month,
+          budget.year,
+          true,
+          prismaTx,
+          userId
+        )
       );
     }
     const calculatedAmounts: Array<CalculatedEntityAmounts> =
@@ -528,7 +600,7 @@ const getYearByYearIncomeExpenseDistribution = async (
     const calculatedTagAmountPromises = [];
     for (const tag of tags) {
       calculatedTagAmountPromises.push(
-        TagService.getAmountForTagInYear(tag.tag_id as bigint, year, true, prismaTx)
+        TagService.getAmountForTagInYear(tag.tag_id as bigint, year, true, prismaTx, userId)
       );
     }
 

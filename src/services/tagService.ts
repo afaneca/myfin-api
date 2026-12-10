@@ -1,6 +1,8 @@
 import { performDatabaseRequest, prisma } from '../config/prisma.js';
 import APIError from '../errorHandling/apiError.js';
 import DateTimeUtils from '../utils/DateTimeUtils.js';
+import { buildExcludedAccountsSqlFilter } from '../utils/excludedAccountsSqlFilter.js';
+import { yearlyTransactionOwnershipFilter } from '../utils/yearlyTransactionOwnershipFilter.js';
 import type { CalculatedEntityAmounts } from './entityService.js';
 import TransactionService from './transactionService.js';
 
@@ -85,8 +87,17 @@ const createTag = async (tag: Tag, dbClient = prisma) =>
     },
   });
 
-const deleteTag = async (userId: bigint, tagId: bigint, dbClient = prisma) => {
+const deleteTag = async (userId: bigint, tagId: bigint, dbClient = undefined) => {
   return performDatabaseRequest(async (prismaTx) => {
+    // Check ownership before unlinking the tag from its transactions
+    const tag = await prismaTx.tags.findFirst({
+      where: { tag_id: tagId, users_user_id: userId },
+      select: { tag_id: true },
+    });
+    if (!tag) {
+      throw APIError.notAuthorized();
+    }
+
     await prismaTx.transaction_has_tags.deleteMany({
       where: {
         tags_tag_id: tagId,
@@ -144,14 +155,34 @@ const addTagToTransaction = async (
   dbClient = prisma
 ) => {
   return performDatabaseRequest(async (prismaTx) => {
-    return prismaTx.transaction_has_tags.create({
-      data: {
-        transactions_transaction_id: transactionId,
-        tags_tag_id: tagId,
-      },
+    const transactionBelongsToUser = await TransactionService.doesTransactionBelongToUser(
+      userId,
+      transactionId,
+      prismaTx
+    );
+    const tag = await prismaTx.tags.findFirst({
+      where: { tag_id: tagId, users_user_id: userId },
+      select: { tag_id: true },
     });
+    if (!transactionBelongsToUser || !tag) {
+      throw APIError.notAuthorized();
+    }
+
+    return linkTagToTransaction(transactionId, tagId, prismaTx);
   }, dbClient);
 };
+
+/**
+ * Links a tag to a transaction without any ownership checks. Callers must make sure both
+ * the transaction and the tag belong to the user.
+ */
+const linkTagToTransaction = async (transactionId: bigint, tagId: bigint, dbClient = prisma) =>
+  dbClient.transaction_has_tags.create({
+    data: {
+      transactions_transaction_id: transactionId,
+      tags_tag_id: tagId,
+    },
+  });
 
 /**
  * Associates the specified tag with the transaction.
@@ -169,6 +200,10 @@ const addTagToTransactionByName = async (
   dbClient = undefined
 ) => {
   return performDatabaseRequest(async (prismaTx) => {
+    if (!(await TransactionService.doesTransactionBelongToUser(userId, transactionId, prismaTx))) {
+      throw APIError.notAuthorized();
+    }
+
     // Check if tag already exists (and add if createIfNeeded=true & it does not exist)
     let tag = null;
     if (createIfNeeded) {
@@ -199,26 +234,9 @@ const addTagToTransactionByName = async (
       throw APIError.notFound('The specified tag could not be found!');
     }
 
-    // Associate it with the specified transaction
-    return addTagToTransaction(userId, transactionId, tag.tag_id, prismaTx);
+    // Associate it with the specified transaction (the tag above always belongs to the user)
+    return linkTagToTransaction(transactionId, tag.tag_id, prismaTx);
   }, dbClient);
-};
-
-const buildSqlForExcludedAccountsList = (excludedAccs) => {
-  if (!excludedAccs || excludedAccs.length === 0) {
-    return ' 1 == 1';
-  }
-  let sql = ' (';
-  for (let cnt = 0; cnt < excludedAccs.length; cnt++) {
-    const acc = excludedAccs[cnt].account_id;
-    sql += ` '${acc}' `;
-
-    if (cnt !== excludedAccs.length - 1) {
-      sql += ', ';
-    }
-  }
-  sql += ') ';
-  return sql;
 };
 
 export interface CalculatedTagAmounts {
@@ -231,31 +249,21 @@ const getAmountForTagInPeriod = async (
   fromDate: number,
   toDate: number,
   includeTransfers = true,
-  dbClient = prisma
+  dbClient = prisma,
+  userId?: bigint
 ): Promise<CalculatedTagAmounts> => {
-  let accsExclusionSqlExcerptAccountsTo = '';
-  let accsExclusionSqlExcerptAccountsFrom = '';
-  let accountsToExcludeListInSQL = '';
-
-  const listOfAccountsToExclude = await dbClient.accounts.findMany({
-    where: { exclude_from_budgets: true },
-  });
-  if (!listOfAccountsToExclude || listOfAccountsToExclude.length < 1) {
-    accsExclusionSqlExcerptAccountsTo = ' 1 = 1 ';
-    accsExclusionSqlExcerptAccountsFrom = ' 1 = 1 ';
-  } else {
-    accountsToExcludeListInSQL = buildSqlForExcludedAccountsList(listOfAccountsToExclude);
-    accsExclusionSqlExcerptAccountsTo = `accounts_account_to_id NOT IN ${accountsToExcludeListInSQL} `;
-    accsExclusionSqlExcerptAccountsFrom = `accounts_account_from_id NOT IN ${accountsToExcludeListInSQL} `;
-  }
+  const { accountToIsNotExcluded, accountFromIsNotExcluded } = await buildExcludedAccountsSqlFilter(
+    dbClient,
+    userId
+  );
 
   if (includeTransfers) {
     return dbClient.$queryRaw`SELECT sum(if(type = 'I' OR
-                                                (type = 'T' AND ${accsExclusionSqlExcerptAccountsTo}),
+                                                (type = 'T' AND ${accountToIsNotExcluded}),
                                                 amount,
                                                 0)) as 'tag_balance_credit',
                                          sum(if(type = 'E' OR
-                                                (type = 'T' AND ${accsExclusionSqlExcerptAccountsFrom}),
+                                                (type = 'T' AND ${accountFromIsNotExcluded}),
                                                 amount,
                                                 0)) as 'tag_balance_debit'
                                   FROM (SELECT amount, type, accounts_account_from_id, accounts_account_to_id
@@ -263,7 +271,8 @@ const getAmountForTagInPeriod = async (
                                                  INNER JOIN transaction_has_tags
                                                             ON transactions.transaction_id = transaction_has_tags.transactions_transaction_id
                                         WHERE transaction_has_tags.tags_tag_id = ${tagId}
-                                          AND date_timestamp between ${fromDate} AND ${toDate}) as transactions_tags`;
+                                          AND date_timestamp between ${fromDate} AND ${toDate}
+                                          ${yearlyTransactionOwnershipFilter(userId)}) as transactions_tags`;
   }
 
   return dbClient.$queryRaw`SELECT sum(if(type = 'I', amount, 0)) as 'tag_balance_credit',
@@ -273,7 +282,8 @@ const getAmountForTagInPeriod = async (
                                                  INNER JOIN transaction_has_tags
                                                             ON transactions.transaction_id = transaction_has_tags.transactions_transaction_id
                                         WHERE transaction_has_tags.tags_tag_id = ${tagId}
-                                          AND date_timestamp between ${fromDate} AND ${toDate}) as transactions_tags`;
+                                          AND date_timestamp between ${fromDate} AND ${toDate}
+                                          ${yearlyTransactionOwnershipFilter(userId)}) as transactions_tags`;
 };
 
 const getAmountForTagInMonth = async (
@@ -281,7 +291,8 @@ const getAmountForTagInMonth = async (
   month: number,
   year: number,
   includeTransfers = true,
-  dbClient = prisma
+  dbClient = prisma,
+  userId?: bigint
 ): Promise<CalculatedEntityAmounts> => {
   const nextMonth = month < 12 ? month + 1 : 1;
   const nextMonthsYear = month < 12 ? year : year + 1;
@@ -295,7 +306,8 @@ const getAmountForTagInMonth = async (
     minDate,
     maxDate,
     includeTransfers,
-    dbClient
+    dbClient,
+    userId
   );
   return amounts[0];
 };
@@ -304,7 +316,8 @@ const getAmountForTagInYear = async (
   tagId: bigint,
   year: number,
   includeTransfers = true,
-  dbClient = prisma
+  dbClient = prisma,
+  userId?: bigint
 ): Promise<CalculatedEntityAmounts> => {
   const maxDate = DateTimeUtils.getUnixTimestampFromDate(new Date(year, 11, 31, 23, 59, 59));
   const minDate = DateTimeUtils.getUnixTimestampFromDate(new Date(year, 0, 1));
@@ -315,7 +328,8 @@ const getAmountForTagInYear = async (
     minDate,
     maxDate,
     includeTransfers,
-    dbClient
+    dbClient,
+    userId
   );
   return amounts[0];
 };

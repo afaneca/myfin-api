@@ -55,13 +55,17 @@ const doesTransactionBelongToUser = async (
     },
   });
   if (!trx) return false;
+  // Same rule as deleting a transaction: either of its accounts must belong to the user.
+  const accountIds = [trx.accounts_account_from_id, trx.accounts_account_to_id].filter(
+    (accountId) => accountId != null
+  );
+  if (accountIds.length === 0) return false;
   const result = await dbClient.accounts.findFirst({
     where: {
-      OR: [
-        { account_id: trx.accounts_account_from_id || -1 },
-        { account_id: trx.accounts_account_to_id || -1 },
-      ],
+      account_id: { in: accountIds },
+      users_user_id: userId,
     },
+    select: { account_id: true },
   });
 
   return result !== null;
@@ -257,6 +261,50 @@ export type CreateTransactionType = {
   is_essential: boolean;
   tags?: Array<string>;
 };
+
+/**
+ * Throws if any of the given accounts (ignoring empty ones) does not belong to the user.
+ */
+const assertAccountsBelongToUser = async (
+  userId: bigint,
+  accountIds: Array<bigint | number | null | undefined>,
+  dbClient = prisma
+) => {
+  for (const accountId of accountIds) {
+    if (accountId == null) continue;
+    if (!(await AccountService.doesAccountBelongToUser(userId, BigInt(accountId), dbClient))) {
+      throw APIError.notAuthorized();
+    }
+  }
+};
+
+/**
+ * Throws if any of the given categories or entities (ignoring empty ones) does not belong to the user.
+ */
+const assertCategoriesAndEntitiesBelongToUser = async (
+  userId: bigint,
+  categoryIds: Array<bigint | number | null | undefined>,
+  entityIds: Array<bigint | number | null | undefined>,
+  dbClient = prisma
+) => {
+  for (const categoryId of categoryIds) {
+    if (categoryId == null) continue;
+    const category = await dbClient.categories.findFirst({
+      where: { category_id: BigInt(categoryId), users_user_id: userId },
+      select: { category_id: true },
+    });
+    if (!category) throw APIError.notAuthorized();
+  }
+  for (const entityId of entityIds) {
+    if (entityId == null) continue;
+    const entity = await dbClient.entities.findFirst({
+      where: { entity_id: BigInt(entityId), users_user_id: userId },
+      select: { entity_id: true },
+    });
+    if (!entity) throw APIError.notAuthorized();
+  }
+};
+
 const createTransaction = async (
   userId: bigint,
   trx: CreateTransactionType,
@@ -265,6 +313,15 @@ const createTransaction = async (
   //Logger.addStringifiedLog(trx);
   trx.amount = ConvertUtils.convertFloatToBigInteger(trx.amount);
   return performDatabaseRequest(async (prismaTx) => {
+    // Make sure account(s), category and entity belong to user
+    await assertAccountsBelongToUser(userId, [trx.account_from_id, trx.account_to_id], prismaTx);
+    await assertCategoriesAndEntitiesBelongToUser(
+      userId,
+      [trx.category_id],
+      [trx.entity_id],
+      prismaTx
+    );
+
     // Add transaction
     const addedTrx = await prismaTx.transactions.create({
       data: {
@@ -371,21 +428,7 @@ const createTransactionsInBulk = async (
         continue;
       }
 
-      // Both accounts (if defined) need to belong to the user making the request
-      if (
-        trx.account_from_id &&
-        !(await AccountService.doesAccountBelongToUser(userId, trx.account_from_id))
-      ) {
-        throw APIError.notAuthorized();
-      }
-
-      if (
-        trx.account_to_id &&
-        !(await AccountService.doesAccountBelongToUser(userId, trx.account_to_id))
-      ) {
-        throw APIError.notAuthorized();
-      }
-
+      // createTransaction rejects accounts, categories and entities that don't belong to the user
       await createTransaction(userId, trx, prismaTx);
       importedCnt++;
     }
@@ -521,6 +564,10 @@ const updateTransaction = async (
   };
   /* trx.amount = ConvertUtils.convertFloatToBigInteger(trx.amount); */
   await performDatabaseRequest(async (prismaTx) => {
+    // Same response for missing and foreign transactions, so ids can't be probed
+    if (!(await doesTransactionBelongToUser(userId, trx.transaction_id, prismaTx))) {
+      throw APIError.notAuthorized();
+    }
     const outdatedTrx = await prismaTx.transactions.findUniqueOrThrow({
       where: { transaction_id: trx.transaction_id },
     });
@@ -571,37 +618,23 @@ const updateTransaction = async (
       trx.new_date_timestamp
     );
 
-    // Make sure account(s) belong to user
-    if (trx.new_account_from_id) {
-      await AccountService.doesAccountBelongToUser(userId, trx.new_account_from_id, prismaTx).catch(
-        (err) => {
-          throw APIError.notAuthorized();
-        }
-      );
-    }
-
-    if (trx.new_account_to_id) {
-      await AccountService.doesAccountBelongToUser(userId, trx.new_account_to_id, prismaTx).catch(
-        (err) => {
-          throw APIError.notAuthorized();
-        }
-      );
-    }
-
-    if (trx.split_account_from) {
-      await AccountService.doesAccountBelongToUser(userId, trx.split_account_from, prismaTx).catch(
-        (err) => {
-          throw APIError.notAuthorized();
-        }
-      );
-    }
-    if (trx.split_account_to) {
-      await AccountService.doesAccountBelongToUser(userId, trx.split_account_to, prismaTx).catch(
-        (err) => {
-          throw APIError.notAuthorized();
-        }
-      );
-    }
+    // Make sure account(s), category and entity belong to user
+    await assertAccountsBelongToUser(
+      userId,
+      [
+        trx.new_account_from_id,
+        trx.new_account_to_id,
+        trx.split_account_from,
+        trx.split_account_to,
+      ],
+      prismaTx
+    );
+    await assertCategoriesAndEntitiesBelongToUser(
+      userId,
+      [trx.new_category_id, trx.split_category],
+      [trx.new_entity_id, trx.split_entity],
+      prismaTx
+    );
 
     Logger.addStringifiedLog(trx);
 
