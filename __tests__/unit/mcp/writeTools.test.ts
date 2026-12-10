@@ -1,17 +1,13 @@
 import { describe, expect, test, vi } from 'vitest';
-import { type InternalApiCaller, InternalApiError } from '../../../src/mcp/internalApi.js';
+import type { InternalApiCaller } from '../../../src/mcp/internalApi.js';
 import { type ToolContext, ToolInputError } from '../../../src/mcp/tools/types.js';
 import {
+  YEAR_PLANNER_OFF_MESSAGE,
   dateToTimestamp,
   hasAtMostTwoDecimals,
+  requireYearPlanner,
   writeTools,
 } from '../../../src/mcp/tools/writeTools.js';
-import {
-  YEAR_PLANNER_OFF_MESSAGE,
-  requireYearPlanner,
-  toYearPlanPayload,
-  updateYearPlan,
-} from '../../../src/mcp/tools/yearPlan.js';
 
 const tool = (name: string) => {
   const found = writeTools.find((t) => t.name === name);
@@ -150,27 +146,6 @@ describe('input schemas', () => {
 
 // Year planner read-modify-save
 
-const savedConfig = (version: number) => ({
-  year: 2026,
-  version,
-  inherited: false,
-  inherited_from_year: null,
-  plans: [
-    { category_id: '10', margin: 500, keep_surplus: true },
-    { category_id: '11', margin: 120.5, keep_surplus: false },
-  ],
-  routes: [{ source_category_id: '12', destination_category_id: '10', percent: 40 }],
-  moves: [
-    {
-      move_id: '7',
-      source_category_id: '10',
-      destination_category_id: null,
-      amount: 25,
-      moved_timestamp: 1765000000,
-    },
-  ],
-});
-
 const fakeContext = (handler: (route: string, request: unknown) => unknown) => {
   const call = vi.fn(async (route: string, request?: unknown) => handler(route, request));
   const api = { call, callWithLocals: vi.fn() } as unknown as InternalApiCaller;
@@ -178,103 +153,10 @@ const fakeContext = (handler: (route: string, request: unknown) => unknown) => {
   return { ctx, call };
 };
 
-describe('Year planner read-modify-save', () => {
-  test('the payload keeps every plan, route and move as saved', () => {
-    expect(toYearPlanPayload(savedConfig(3))).toEqual({
-      version: 3,
-      plans: [
-        { category_id: 10, margin: 500, keep_surplus: true },
-        { category_id: 11, margin: 120.5, keep_surplus: false },
-      ],
-      routes: [{ source_category_id: 12, destination_category_id: 10, percent: 40 }],
-      moves: [
-        {
-          source_category_id: 10,
-          destination_category_id: null,
-          amount: 25,
-          moved_timestamp: 1765000000,
-        },
-      ],
-    });
-  });
-
-  test('changes one item and saves with the version it read', async () => {
-    const puts: Array<{ body: Record<string, unknown> }> = [];
-    const { ctx } = fakeContext((route, request) => {
-      if (route === 'GET /budgets/annual/:year/config') return savedConfig(3);
-      puts.push(request as { body: Record<string, unknown> });
-      return savedConfig(4);
-    });
-    await updateYearPlan(ctx, 2026, (draft) => {
-      draft.plans[0].margin = 800;
-    });
-    expect(puts).toHaveLength(1);
-    const expected = toYearPlanPayload(savedConfig(3));
-    expected.plans[0].margin = 800;
-    expect(puts[0].body).toEqual(expected);
-  });
-
-  test('re-reads and retries once on a version conflict', async () => {
-    let version = 3;
-    const bodies: Array<Record<string, unknown>> = [];
-    const { ctx, call } = fakeContext((route, request) => {
-      if (route === 'GET /budgets/annual/:year/config') return savedConfig(version);
-      bodies.push((request as { body: Record<string, unknown> }).body);
-      if (bodies.length === 1) {
-        version = 4; // someone else saved in between
-        throw new InternalApiError(409, 'The annual plan was changed somewhere else.');
-      }
-      return savedConfig(5);
-    });
-    const change = vi.fn((draft) => {
-      draft.routes.push({ source_category_id: 11, destination_category_id: 10, percent: 20 });
-    });
-    await updateYearPlan(ctx, 2026, change);
-    expect(change).toHaveBeenCalledTimes(2);
-    expect(call).toHaveBeenCalledTimes(4);
-    expect(bodies.map((b) => b.version)).toEqual([3, 4]);
-    expect(bodies[1].routes).toHaveLength(2);
-    expect(bodies[1].moves).toHaveLength(1);
-  });
-
-  test('gives up with a clear error after a second conflict', async () => {
-    const { ctx, call } = fakeContext((route) => {
-      if (route === 'GET /budgets/annual/:year/config') return savedConfig(3);
-      throw new InternalApiError(409, 'conflict');
-    });
-    await expect(updateYearPlan(ctx, 2026, () => {})).rejects.toThrow(/Nothing was saved/);
-    expect(call).toHaveBeenCalledTimes(4);
-  });
-
-  test('other errors are not retried', async () => {
-    const { ctx, call } = fakeContext((route) => {
-      if (route === 'GET /budgets/annual/:year/config') return savedConfig(3);
-      throw new InternalApiError(400, 'A category cannot send more than 100% of its surplus.');
-    });
-    await expect(updateYearPlan(ctx, 2026, () => {})).rejects.toMatchObject({ status: 400 });
-    expect(call).toHaveBeenCalledTimes(2);
-  });
-
+describe('Year planner', () => {
   test('fails clearly when the Year planner is off', async () => {
     const { ctx } = fakeContext(() => ({ enabled: false, year: 2026 }));
     await expect(requireYearPlanner(ctx, 2026)).rejects.toBeInstanceOf(ToolInputError);
     await expect(requireYearPlanner(ctx, 2026)).rejects.toThrow(YEAR_PLANNER_OFF_MESSAGE);
-  });
-
-  test('set_year_plan_route removes only the route it names', async () => {
-    let body: Record<string, unknown> | undefined;
-    const { ctx } = fakeContext((route, request) => {
-      if (route === 'GET /budgets/annual/:year') return { enabled: true };
-      if (route === 'GET /budgets/annual/:year/config') return savedConfig(3);
-      body = (request as { body: Record<string, unknown> }).body;
-      return savedConfig(4);
-    });
-    await tool('set_year_plan_route').run(
-      { year: 2026, source_category_id: 12, destination_category_id: 10, percent: 0 },
-      ctx
-    );
-    expect(body?.routes).toEqual([]);
-    expect(body?.plans).toEqual(toYearPlanPayload(savedConfig(3)).plans);
-    expect(body?.moves).toEqual(toYearPlanPayload(savedConfig(3)).moves);
   });
 });

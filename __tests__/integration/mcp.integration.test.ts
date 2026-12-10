@@ -1931,7 +1931,7 @@ describe('Year planner moves at the same time', () => {
     expect(results.filter((r) => !r.isError)).toHaveLength(1);
     // Refused either after checking the balance again, or because the plan kept changing
     expect(JSON.stringify(results.find((r) => r.isError)?.content)).toMatch(
-      /only has [\d.]+ available|kept changing/
+      /only has [\d.]+ available|changed somewhere else/
     );
 
     const config = await sessionFetch(session, 'GET', `/budgets/annual/${year}/config`).then((r) =>
@@ -1990,7 +1990,7 @@ describe('Year planner moves at the same time', () => {
     const okResults = results.filter((r) => !r.isError);
     expect(okResults, JSON.stringify(results.map((r) => r.content))).toHaveLength(1);
     expect(JSON.stringify(results.find((r) => r.isError)?.content)).toMatch(
-      /only has [\d.]+ available|kept changing/
+      /only has [\d.]+ available|changed somewhere else/
     );
 
     const after = await sessionFetch(session, 'GET', `/budgets/annual/${year}/config`).then((r) =>
@@ -2003,6 +2003,92 @@ describe('Year planner moves at the same time', () => {
     expect(after.moves[0]).toMatchObject({ source_category_id: a, amount: share });
     await reader.close();
     await other.close();
+  });
+
+  test('a margin edit and a move at the same time both keep the other one', async () => {
+    const { user, session } = await createUser('mcp-margin-move', true);
+    const year = new Date().getUTCFullYear();
+    const [a, b, c] = (
+      await prisma.categories.findMany({
+        where: { users_user_id: user.user_id, status: 'Ativa', exclude_from_budgets: 0 },
+        orderBy: { category_id: 'asc' },
+      })
+    ).map((cat) => Number(cat.category_id));
+    await sessionFetch(session, 'PUT', '/users/annual-planning', { enabled: true });
+    await sessionFetch(session, 'PUT', `/budgets/annual/${year}/config`, {
+      version: 0,
+      plans: [
+        { category_id: a, margin: 100000, keep_surplus: true },
+        { category_id: b, margin: 100, keep_surplus: true },
+      ],
+      routes: [],
+      moves: [],
+    });
+
+    await Promise.all([
+      AnnualPlanService.setCategoryPlan(user.user_id, year, c, { margin: 50 }),
+      AnnualPlanService.addMove(user.user_id, year, {
+        source_category_id: a,
+        destination_category_id: b,
+        amount: 1,
+        moved_timestamp: Math.floor(Date.now() / 1000),
+      }),
+      AnnualPlanService.setSurplusRoute(user.user_id, year, b, a, 20),
+    ]);
+
+    const config = await AnnualPlanService.getConfig(user.user_id, year);
+    expect(config.plans.map((p) => [Number(p.category_id), p.margin])).toEqual([
+      [a, 100000],
+      [b, 100],
+      [c, 50],
+    ]);
+    expect(config.moves).toHaveLength(1);
+    expect(config.routes).toHaveLength(1);
+  });
+
+  test('a margin edit in a year that inherits its plan copies it first and says so', async () => {
+    const { user, session } = await createUser('mcp-margin-inherit', true);
+    await enableMcp(session);
+    const { tokens } = await connectApp(session, true);
+    const year = new Date().getUTCFullYear();
+    const [a, b] = (
+      await prisma.categories.findMany({
+        where: { users_user_id: user.user_id, status: 'Ativa', exclude_from_budgets: 0 },
+        orderBy: { category_id: 'asc' },
+      })
+    ).map((cat) => Number(cat.category_id));
+    await sessionFetch(session, 'PUT', '/users/annual-planning', { enabled: true });
+    await sessionFetch(session, 'PUT', `/budgets/annual/${year - 1}/config`, {
+      version: 0,
+      plans: [
+        { category_id: a, margin: 500, keep_surplus: true },
+        { category_id: b, margin: 100, keep_surplus: false },
+      ],
+      routes: [{ source_category_id: b, destination_category_id: a, percent: 25 }],
+      moves: [],
+    });
+
+    const client = await mcpClient(tokens.access_token);
+    const result = await callTool(client, 'set_year_plan_category', {
+      year,
+      category_id: a,
+      margin: 600,
+    });
+    expect(result.isError, JSON.stringify(result.content)).toBeFalsy();
+    const changed = result.structuredContent;
+    expect(changed).toMatchObject({
+      category: { margin: 600 },
+      previous: { margin: 500 },
+      note: expect.stringContaining(String(year - 1)),
+    });
+    const config = await AnnualPlanService.getConfig(user.user_id, year);
+    expect(config.inherited).toBe(false);
+    expect(config.plans.map((p) => [Number(p.category_id), p.margin, p.keep_surplus])).toEqual([
+      [a, 600, true],
+      [b, 100, false],
+    ]);
+    expect(config.routes).toHaveLength(1);
+    await client.close();
   });
 
   test('a move waits for a plan save in progress and checks the balance it leaves', async () => {

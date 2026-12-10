@@ -75,6 +75,18 @@ export class InternalApiError extends Error {
   }
 }
 
+/**
+ * For tools that call a service directly: its errors (APIError, with an HTTP status) are reported
+ * like a REST call's. Use as `.catch(rethrowServiceError)`.
+ */
+export const rethrowServiceError = (err: unknown): never => {
+  const apiError = err as { code?: unknown; message: string; rationale?: string };
+  if (typeof apiError?.code === 'number') {
+    throw new InternalApiError(apiError.code, apiError.message, apiError.rationale);
+  }
+  throw err;
+};
+
 type HandlerEntry = { handler: RequestHandler; template: string };
 
 let handlerIndex: Map<string, HandlerEntry> | undefined;

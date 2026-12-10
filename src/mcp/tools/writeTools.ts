@@ -7,11 +7,10 @@ import {
 } from '../../consts.js';
 import AnnualPlanService from '../../services/annualPlanService.js';
 import TransactionService, { accountProblem } from '../../services/transactionService.js';
-import { InternalApiError } from '../internalApi.js';
+import { rethrowServiceError } from '../internalApi.js';
 import { amount, isoDate, optionalId, trxTypeCode, yearMonth } from './format.js';
 import { findOwnedTransaction } from './transactionLookup.js';
 import { type McpToolDefinition, type ToolContext, ToolInputError, defineTool } from './types.js';
-import { requireYearPlanner, updateYearPlan } from './yearPlan.js';
 
 /**
  * Tools that change data. They are only listed to grants with full access, may only call routes in
@@ -192,13 +191,7 @@ const updateTransaction = defineTool({
       entity_id: toId(args.entity_id),
       is_essential: args.is_essential,
       tags: args.tag_ids === undefined ? undefined : await tagNamesFor(ctx, args.tag_ids),
-    }).catch((err) => {
-      // Service errors (such as a category of another user) read like the REST route's
-      if (typeof err?.code === 'number') {
-        throw new InternalApiError(err.code, err.message, err.rationale);
-      }
-      throw err;
-    });
+    }).catch(rethrowServiceError);
     ctx.setAuditRecord(`transaction ${transactionId}`);
     const updated = await findOwnedTransaction(ctx.userId, transactionId);
     return {
@@ -410,10 +403,20 @@ const setBudgetValues = defineTool({
 
 // YEAR PLANNER
 
-const inheritedNote = (before: Json, year: number) =>
-  before.inherited
-    ? `${year} had no plan of its own, so the plan of ${before.inherited_from_year} was copied into it.`
-    : undefined;
+export const YEAR_PLANNER_OFF_MESSAGE =
+  'The Year planner is turned off for this user, so yearly margins, surplus routes and moves cannot be changed. They can turn it on in MyFin under Profile > Year planner.';
+
+/** Fails with a clear message when the user has the Year planner off. Returns the year overview. */
+export const requireYearPlanner = async (ctx: ToolContext, year: number): Promise<Json> => {
+  const overview = await ctx.api.call<Json>('GET /budgets/annual/:year', { params: { year } });
+  if (!overview || overview.enabled === false) throw new ToolInputError(YEAR_PLANNER_OFF_MESSAGE);
+  return overview;
+};
+
+const inheritedNote = (year: number, inheritedFrom: number | null) =>
+  inheritedFrom === null
+    ? undefined
+    : `${year} had no plan of its own, so the plan of ${inheritedFrom} was copied into it.`;
 
 const setYearPlanCategory = defineTool({
   name: 'set_year_plan_category',
@@ -433,28 +436,16 @@ const setYearPlanCategory = defineTool({
   annotations: OVERWRITE,
   run: async ({ year, category_id: categoryId, margin, keep_surplus: keepSurplus }, ctx) => {
     await requireYearPlanner(ctx, year);
-    let previous: Json = null;
-    const { before, saved } = await updateYearPlan(ctx, year, (draft) => {
-      const plan = draft.plans.find((p) => p.category_id === categoryId);
-      previous = plan ? { ...plan } : null;
-      if (plan) {
-        if (margin !== undefined) plan.margin = margin;
-        if (keepSurplus !== undefined) plan.keep_surplus = keepSurplus;
-        return;
-      }
-      if (margin === undefined) {
-        throw new ToolInputError(
-          `Category ${categoryId} is not in the ${year} plan yet; pass margin to add it.`
-        );
-      }
-      draft.plans.push({
-        category_id: categoryId,
-        margin,
-        keep_surplus: keepSurplus ?? true,
-      });
-    });
+    const {
+      result: previous,
+      inheritedFrom,
+      config,
+    } = await AnnualPlanService.setCategoryPlan(ctx.userId, year, categoryId, {
+      margin,
+      keepSurplus,
+    }).catch(rethrowServiceError);
     ctx.setAuditRecord(`year plan ${year} category ${categoryId}`);
-    const plan = (saved.plans ?? []).find((p: Json) => Number(p.category_id) === categoryId);
+    const plan = config.plans.find((p) => Number(p.category_id) === categoryId);
     return {
       updated: true,
       currency: ctx.currency,
@@ -464,10 +455,11 @@ const setYearPlanCategory = defineTool({
         margin: amount(plan?.margin),
         keep_surplus: plan?.keep_surplus !== false,
       },
-      previous: previous
-        ? { margin: amount(previous.margin), keep_surplus: previous.keep_surplus }
-        : null,
-      note: inheritedNote(before, year),
+      previous: previous && {
+        margin: amount(previous.margin),
+        keep_surplus: previous.keep_surplus,
+      },
+      note: inheritedNote(year, inheritedFrom),
     };
   },
 });
@@ -491,30 +483,13 @@ const setYearPlanRoute = defineTool({
   run: async (args, ctx) => {
     const { year, source_category_id: source, destination_category_id: destination } = args;
     await requireYearPlanner(ctx, year);
-    let previousPercent: number | null = null;
-    const { before } = await updateYearPlan(ctx, year, (draft) => {
-      const index = draft.routes.findIndex(
-        (route) =>
-          route.source_category_id === source && route.destination_category_id === destination
-      );
-      previousPercent = index >= 0 ? draft.routes[index].percent : null;
-      if (args.percent === 0) {
-        if (index < 0) {
-          throw new ToolInputError(
-            `There is no route from category ${source} to category ${destination} in ${year}.`
-          );
-        }
-        draft.routes.splice(index, 1);
-      } else if (index >= 0) {
-        draft.routes[index].percent = args.percent;
-      } else {
-        draft.routes.push({
-          source_category_id: source,
-          destination_category_id: destination,
-          percent: args.percent,
-        });
-      }
-    });
+    const { result: previousPercent, inheritedFrom } = await AnnualPlanService.setSurplusRoute(
+      ctx.userId,
+      year,
+      source,
+      destination,
+      args.percent
+    ).catch(rethrowServiceError);
     ctx.setAuditRecord(`year plan ${year} route ${source}>${destination}`);
     return {
       updated: true,
@@ -526,7 +501,7 @@ const setYearPlanRoute = defineTool({
         removed: args.percent === 0 || undefined,
       },
       previous_percent: previousPercent,
-      note: inheritedNote(before, year),
+      note: inheritedNote(year, inheritedFrom),
     };
   },
 });
@@ -557,13 +532,7 @@ const moveYearPlanMoney = defineTool({
       destination_category_id: destination,
       amount: args.amount,
       moved_timestamp: Math.floor(Date.now() / 1000),
-    }).catch((err) => {
-      // Service errors (such as not enough money available) read like the REST route's
-      if (typeof err?.code === 'number') {
-        throw new InternalApiError(err.code, err.message, err.rationale);
-      }
-      throw err;
-    });
+    }).catch(rethrowServiceError);
     ctx.setAuditRecord(`year plan ${year} move ${move ? move.move_id : 'unknown'}`);
     return {
       moved: true,

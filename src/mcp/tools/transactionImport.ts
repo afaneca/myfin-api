@@ -4,7 +4,7 @@ import TransactionImportService, {
   type Duplicate,
   type ImportRow,
 } from '../../services/transactionImportService.js';
-import { InternalApiError } from '../internalApi.js';
+import { rethrowServiceError } from '../internalApi.js';
 import { isoDate, named, optionalId, trxTypeCode } from './format.js';
 import { type McpToolDefinition, type ToolContext, ToolInputError, defineTool } from './types.js';
 import {
@@ -319,12 +319,7 @@ const runImport = async (args: ImportInput, ctx: ToolContext, dryRun: boolean) =
     args.account_id,
     planned,
     { dryRun }
-  ).catch((err) => {
-    // Service errors (APIError) carry an HTTP status; report them like a REST call's
-    if (typeof err?.code === 'number')
-      throw new InternalApiError(err.code, err.message, err.rationale);
-    throw err;
-  });
+  ).catch(rethrowServiceError);
   const main = outcome.after.find((account) => account.accountId === args.account_id);
   const views = planned.map((row) => view(row, outcome.duplicates));
   return {
