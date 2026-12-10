@@ -277,6 +277,15 @@ describe('findDuplicates', () => {
     expect(matchedTrx(findDuplicates([transfer], [asExpense]), 1)).toBe(1);
     expect(matchedTrx(findDuplicates([transfer], [asIncome]), 1)).toBe(2);
     expect(findDuplicates([transfer], [elsewhere]).size).toBe(0);
+    // Two transfers: both accounts must be the same, in the same direction
+    const toB = existing(4, '2026-12-01', { accountToId: 20 });
+    const toC = existing(5, '2026-12-01', { accountToId: 30 });
+    const fromB = existing(6, '2026-12-01', { accountFromId: 20, accountToId: ACCOUNT });
+    expect(matchedTrx(findDuplicates([transfer], [toB]), 1)).toBe(4);
+    expect(findDuplicates([transfer], [toC]).size).toBe(0);
+    expect(findDuplicates([transfer], [fromB]).size).toBe(0);
+    // A plain expense row still matches a transfer MyFin recorded out of the account
+    expect(matchedTrx(findDuplicates([planned(0)], [toC]), 1)).toBe(5);
     expect(rowAccounts(ACCOUNT, [transfer, planned(1)])).toEqual([ACCOUNT, 20]);
   });
 });

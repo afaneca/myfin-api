@@ -183,17 +183,23 @@ export type Duplicate =
   | { kind: 'existing'; trx: ExistingTransaction }
   | { kind: 'row'; row: PlannedRow };
 
+const isTransfer = (trx: { accountFromId: number | null; accountToId: number | null }) =>
+  trx.accountFromId !== null && trx.accountToId !== null;
+
 /**
- * The two move money out of the same account, or into the same account. A transfer row is
- * compared on both sides, so it is found whether the existing transaction was recorded as a
- * transfer, as the expense in its source account or as the income in its destination.
+ * The two move money between the same accounts. Two transfers must have the same source and the
+ * same destination. Otherwise one side is enough, so a transfer row is found whether the existing
+ * transaction was recorded as the expense in its source account or as the income in its
+ * destination, and a plain row is found if MyFin has it as a transfer from or to that account.
  */
-const sameSide = (
+export const sameAccounts = (
   row: Pick<PlannedRow, 'accountFromId' | 'accountToId'>,
   trx: Pick<ExistingTransaction, 'accountFromId' | 'accountToId'>
 ) =>
-  (row.accountFromId !== null && trx.accountFromId === row.accountFromId) ||
-  (row.accountToId !== null && trx.accountToId === row.accountToId);
+  isTransfer(row) && isTransfer(trx)
+    ? trx.accountFromId === row.accountFromId && trx.accountToId === row.accountToId
+    : (row.accountFromId !== null && trx.accountFromId === row.accountFromId) ||
+      (row.accountToId !== null && trx.accountToId === row.accountToId);
 
 const sameText = (a: string, b: string) =>
   a.trim().replace(/\s+/g, ' ').toLowerCase() === b.trim().replace(/\s+/g, ' ').toLowerCase();
@@ -219,7 +225,7 @@ export const findDuplicates = (
         (trx) =>
           !used.has(trx.transactionId) &&
           Math.round(trx.amount * 100) === Math.round(row.amount * 100) &&
-          sameSide(row, trx) &&
+          sameAccounts(row, trx) &&
           Math.abs(trx.dateTimestamp - row.dateTimestamp) <= DUPLICATE_WINDOW_SECONDS
       )
       .sort(
