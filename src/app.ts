@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import cors from 'cors';
 import express from 'express';
 import helmet from 'helmet';
+import { buildInfo } from './config/buildInfo.js';
 import { buildOpenApiDocument, registerSwagger } from './docs/openApi.js';
 import { apiErrorHandler, headerInjector, i18n, rateLimiter } from './middlewares/index.js';
 import router from './routes/router.js';
@@ -41,7 +42,7 @@ app.use(
 );
 
 app.get('/', (request, response) => {
-  response.json({ info: 'MyFin API', version: version });
+  response.json({ info: 'MyFin API', ...buildInfo });
 });
 
 router(app);
