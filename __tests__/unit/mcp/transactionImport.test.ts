@@ -45,7 +45,7 @@ describe('import tool list', () => {
 describe('import input', () => {
   test('accepts rows with absolute dates, positive amounts and expense or income', () => {
     expect(parse({ account_id: ACCOUNT, rows: [row()] }).success).toBe(true);
-    expect(row().include_duplicate).toBe(false);
+    expect(row()).toMatchObject({ not_duplicate_of: [], keep_repeated_row: false });
     expect(row().tag_ids).toEqual([]);
   });
 

@@ -1192,23 +1192,32 @@ describe('MCP transaction import', () => {
     expect(audit.at(-1)).toContain(`record=account ${accountId} created 2 skipped 1`);
     expect(audit.at(-1)).not.toContain('Coffee');
 
-    // The same rows again: all look like duplicates now, unless a row asks to be included
+    // The same rows again: all look like duplicates now, unless the user confirmed a row is
+    // different from the transaction it was flagged against
+    const recheck = await result(client, 'preview_transaction_import', {
+      account_id: accountId,
+      rows,
+    });
+    expect(recheck.to_import).toBe(0);
+    const flaggedId = recheck.rows[1].possible_duplicate.transaction_id;
+    const confirmed = rows.map((r, i) => (i === 1 ? { ...r, not_duplicate_of: [flaggedId] } : r));
     const again = await result(client, 'import_transactions', {
       account_id: accountId,
-      rows: rows.map((r, i) => (i === 1 ? { ...r, include_duplicate: true } : r)),
+      rows: confirmed,
     });
     expect(again.imported).toBe(1);
     expect(again.created[0]).toMatchObject({ row: 2, description: 'SUPERMARKET 123' });
     expect(again.skipped_duplicates.map((r: Json) => r.row)).toEqual([1, 3]);
     expect(await prisma.transactions.count()).toBe(countBefore + 3);
 
-    // Before retrying a call that included a duplicate, a new preview flags what it saved
-    const recheck = await result(client, 'preview_transaction_import', {
+    // Retrying that exact call (say it timed out) saves nothing: row 2 now matches its own copy
+    const replay = await result(client, 'import_transactions', {
       account_id: accountId,
-      rows,
+      rows: confirmed,
     });
-    expect(recheck.to_import).toBe(0);
-    expect(recheck.rows[1].possible_duplicate.transaction_id).toBeGreaterThan(0);
+    expect(replay.imported).toBe(0);
+    expect(replay.skipped_duplicates.map((r: Json) => r.row)).toEqual([1, 2, 3]);
+    expect(await prisma.transactions.count()).toBe(countBefore + 3);
     log.mockRestore();
     await client.close();
   });
@@ -1273,10 +1282,19 @@ describe('MCP transaction import', () => {
       account_id: accountId,
       rows: [
         { ...rows[1], date: '2026-09-12' },
-        { ...rows[2], date: '2026-09-12', include_duplicate: true },
+        { ...rows[2], date: '2026-09-12', keep_repeated_row: true },
       ],
     });
     expect(kept.imported).toBe(2);
+    // Sent again, both lunches match the two just saved, so nothing is added twice
+    const keptAgain = await result(client, 'import_transactions', {
+      account_id: accountId,
+      rows: [
+        { ...rows[1], date: '2026-09-12' },
+        { ...rows[2], date: '2026-09-12', keep_repeated_row: true },
+      ],
+    });
+    expect(keptAgain.imported).toBe(0);
     await client.close();
   });
 

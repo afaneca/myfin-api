@@ -19,6 +19,10 @@ export type ImportCandidate = {
   description: string;
   accountFromId: number | null;
   accountToId: number | null;
+  /** Transactions the user checked and confirmed are different from this row. */
+  notDuplicateOf?: number[];
+  /** The user confirmed this row is a real repeat of an identical earlier row of the batch. */
+  keepRepeatedRow?: boolean;
 };
 
 export type ExistingTransaction = {
@@ -65,6 +69,10 @@ const sameText = (a: string, b: string) =>
  *   row at most, the closest in time first;
  * - otherwise, an earlier row of the batch with the same date, amount, accounts and description,
  *   as when two screenshots overlap.
+ *
+ * A row's notDuplicateOf and keepRepeatedRow only set aside the matches the user reviewed. If the
+ * same rows are imported again, they match the transactions the first import saved and are
+ * flagged, so a retried import never saves them twice.
  */
 export const matchDuplicates = (
   candidates: ImportCandidate[],
@@ -77,6 +85,7 @@ export const matchDuplicates = (
       .filter(
         (trx) =>
           !used.has(trx.transactionId) &&
+          !row.notDuplicateOf?.includes(trx.transactionId) &&
           cents(trx.amount) === cents(row.amount) &&
           sameAccounts(row, trx) &&
           Math.abs(trx.dateTimestamp - row.dateTimestamp) <= DUPLICATE_WINDOW_SECONDS
@@ -101,7 +110,9 @@ export const matchDuplicates = (
           other.accountToId === row.accountToId &&
           sameText(other.description, row.description)
       );
-    if (earlier) matches.set(row.row, { kind: 'earlier_row', row: earlier.row });
+    if (earlier && !row.keepRepeatedRow) {
+      matches.set(row.row, { kind: 'earlier_row', row: earlier.row });
+    }
   });
   return matches;
 };
@@ -187,8 +198,6 @@ export type ImportRow = ImportCandidate & {
   entityId: number | null;
   isEssential: boolean;
   tagNames: string[];
-  /** Import it even if it looks like a duplicate. */
-  includeDuplicate: boolean;
 };
 
 export type AccountBalance = { accountId: number; name: string; balanceCents: number };
@@ -228,7 +237,7 @@ const typeCode = (row: ImportCandidate) => {
 };
 
 /**
- * Adds the rows that aren't likely duplicates (or are included anyway) to the account, in one
+ * Adds the rows that aren't likely duplicates to the account, in one
  * database transaction, and returns the balances of every touched account before and after.
  *
  * The duplicate check and the inserts run while holding the row locks of every touched account,
@@ -249,7 +258,7 @@ export const importTransactions = async <Row extends ImportRow>(
   const work = async (tx: Prisma.TransactionClient) => {
     await tx.$queryRaw`SELECT account_id FROM accounts WHERE account_id IN (${Prisma.join(touched.map(BigInt))}) AND users_user_id = ${userId} ORDER BY account_id FOR UPDATE`;
     const duplicates = await findLikelyDuplicates(userId, accountId, rows, tx);
-    const toImport = rows.filter((row) => !duplicates.has(row.row) || row.includeDuplicate);
+    const toImport = rows.filter((row) => !duplicates.has(row.row));
     const before = await loadBalances(userId, touched, tx);
     const ids = toImport.length
       ? await TransactionService.createTransactionsInBulk(

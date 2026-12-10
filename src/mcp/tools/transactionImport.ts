@@ -49,10 +49,19 @@ const rowSchema = z.object({
     .boolean()
     .optional()
     .describe("Only for expenses; leave out to use the user's rules"),
-  include_duplicate: z
+  not_duplicate_of: z
+    .array(idSchema)
+    .max(20)
+    .default([])
+    .describe(
+      'Ids of flagged transactions (possible_duplicate.transaction_id) the user confirmed are different from this row, so it is imported anyway'
+    ),
+  keep_repeated_row: z
     .boolean()
     .default(false)
-    .describe('Import this row even if it looks like a transaction that already exists'),
+    .describe(
+      'Import this row even though it repeats an earlier row of the call (possible_duplicate.same_as_row), when the user confirms both are real'
+    ),
 });
 
 export type RowInput = z.infer<typeof rowSchema>;
@@ -144,7 +153,8 @@ export const planRow = (
     tagNames,
     isEssential: type === 'expense' && pick(row.is_essential, suggestion.isEssential === true),
     matchingRuleId: optionalId(suggestion.matching_rule),
-    includeDuplicate: row.include_duplicate,
+    notDuplicateOf: row.not_duplicate_of,
+    keepRepeatedRow: row.keep_repeated_row,
   };
 };
 
@@ -288,7 +298,7 @@ const buildPlan = async (args: ImportInput, ctx: ToolContext) => {
                 description: earlier.description,
               }
             : null,
-      will_import: !duplicate || row.includeDuplicate,
+      will_import: !duplicate,
     };
   };
 
@@ -337,7 +347,7 @@ const previewTransactionImport = defineTool({
   // It rehearses the real import (and rolls it back), so it needs the same access as the import
   access: 'write',
   title: 'Preview a transaction import',
-  description: `Shows what importing several transactions into one account would do, without changing anything. Needs full access, like import_transactions, because it rehearses the import and then undoes it. ${WORKFLOW} Category, entity and transfer account are suggested by the user's rules, like the import in the web app; rows can override them. Rows that look like a transaction already in MyFin (transaction_id), or that repeat an earlier row of the same call (same_as_row, as when two screenshots overlap), are flagged as possible_duplicate and won't be imported unless include_duplicate is set; ask the user about them. Also returns each touched account's balance now and after the import (balances), worked out by running the import and undoing it, so they are what import_transactions will produce. ${BALANCE_CHECK} Show the user the result as a numbered table (date, description, amount, type, category, entity, duplicate), and the balance check if there is one, before calling import_transactions. At most ${MAX_IMPORT_ROWS} rows per call.`,
+  description: `Shows what importing several transactions into one account would do, without changing anything. Needs full access, like import_transactions, because it rehearses the import and then undoes it. ${WORKFLOW} Category, entity and transfer account are suggested by the user's rules, like the import in the web app; rows can override them. Rows that look like a transaction already in MyFin (transaction_id), or that repeat an earlier row of the same call (same_as_row, as when two screenshots overlap), are flagged as possible_duplicate and won't be imported; ask the user about them. If the user says a flagged row is a different transaction, pass its transaction_id in the row's not_duplicate_of (or keep_repeated_row: true for same_as_row) and preview again. Also returns each touched account's balance now and after the import (balances), worked out by running the import and undoing it, so they are what import_transactions will produce. ${BALANCE_CHECK} Show the user the result as a numbered table (date, description, amount, type, category, entity, duplicate), and the balance check if there is one, before calling import_transactions. At most ${MAX_IMPORT_ROWS} rows per call.`,
   inputSchema: importInputSchema,
   annotations: READ_ONLY,
   run: async (args, ctx) => {
@@ -360,7 +370,7 @@ const importTransactions = defineTool({
   name: 'import_transactions',
   access: 'write',
   title: 'Import several transactions',
-  description: `Adds several transactions to one account in a single step: either all of them are created or none. ${WORKFLOW} Always call preview_transaction_import first with the same rows, show the user the preview table and wait for their explicit confirmation before calling this. Rows flagged as possible duplicates are skipped unless the row sets include_duplicate: true. Rows with include_duplicate skip the duplicate check entirely, so if a call fails or times out, call preview_transaction_import again before retrying: it flags the rows an earlier call already saved. Returns the id of every created transaction, so a mistake can be undone with delete_transaction, and the accounts' new balances. Pass the same bank_balance as in the preview to get the comparison again after the import. At most ${MAX_IMPORT_ROWS} rows per call.`,
+  description: `Adds several transactions to one account in a single step: either all of them are created or none. ${WORKFLOW} Always call preview_transaction_import first with the same rows, show the user the preview table and wait for their explicit confirmation before calling this. Rows flagged as possible duplicates are skipped, except where the user confirmed they are different (not_duplicate_of, keep_repeated_row). Those confirmations only cover the transactions they name, so retrying the same call after a failure or timeout never saves a row twice. Returns the id of every created transaction, so a mistake can be undone with delete_transaction, and the accounts' new balances. Pass the same bank_balance as in the preview to get the comparison again after the import. At most ${MAX_IMPORT_ROWS} rows per call.`,
   inputSchema: importInputSchema,
   annotations: {
     readOnlyHint: false,

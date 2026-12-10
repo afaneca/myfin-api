@@ -93,7 +93,6 @@ describe('Transaction import', () => {
       entityId: null,
       isEssential: false,
       tagNames: [],
-      includeDuplicate: false,
     });
     const rows = [row(1, 2.5), row(2, 10)];
 
@@ -131,7 +130,6 @@ describe('Transaction import', () => {
           entityId: null,
           isEssential: false,
           tagNames: [],
-          includeDuplicate: false,
         },
       ])
     ).rejects.toThrow();

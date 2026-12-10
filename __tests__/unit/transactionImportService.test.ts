@@ -130,4 +130,21 @@ describe('matchDuplicates', () => {
     expect(matchedTrx(matchDuplicates([row(1)], [toC]), 1)).toBe(5);
     expect(accountsTouched(ACCOUNT, [toSavings, row(2)])).toEqual([ACCOUNT, 20]);
   });
+
+  test('confirmed differences only set aside the matches they name', () => {
+    const coffee = existing(1, '2026-12-01');
+    const savedByFirstImport = existing(2, '2026-12-01');
+    // The user said row 1 isn't transaction 1: it is imported
+    expect(matchDuplicates([row(1, { notDuplicateOf: [1] })], [coffee]).size).toBe(0);
+    // Retrying the same import: it now matches the copy the first call saved
+    const retry = matchDuplicates([row(1, { notDuplicateOf: [1] })], [coffee, savedByFirstImport]);
+    expect(matchedTrx(retry, 1)).toBe(2);
+
+    // Two identical coffees the user confirmed are both real
+    const twice = [row(1), row(2, { keepRepeatedRow: true })];
+    expect(matchDuplicates(twice, []).size).toBe(0);
+    // Retried after both were saved: each matches one of the saved copies
+    const replay = matchDuplicates(twice, [coffee, savedByFirstImport]);
+    expect([matchedTrx(replay, 1), matchedTrx(replay, 2)].sort()).toEqual([1, 2]);
+  });
 });
