@@ -5,6 +5,7 @@ import helmet from 'helmet';
 import { buildInfo } from './config/buildInfo.js';
 import { buildOpenApiDocument, registerSwagger } from './docs/openApi.js';
 import { registerMcp } from './mcp/index.js';
+import { mcpOriginGuard } from './mcp/server.js';
 import { apiErrorHandler, headerInjector, i18n, rateLimiter } from './middlewares/index.js';
 import router from './routes/router.js';
 import Logger from './utils/Logger.js';
@@ -19,6 +20,7 @@ if (process.env.NODE_ENV == "development") {
 }
 
 app.use(rateLimiter(app));
+app.use('/mcp', mcpOriginGuard);
 app.use(cors());
 app.use(helmet());
 app.use(i18n.middleware());

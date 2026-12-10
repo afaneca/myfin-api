@@ -195,6 +195,25 @@ const writeScopeGuard: RequestHandler = (req: Request, res: Response, next: Next
   next();
 };
 
+/**
+ * Refuses browser requests to /mcp from origins that aren't allowed (DNS rebinding, other sites).
+ * Mounted before the app-wide CORS middleware, so preflights from those origins fail too. Requests
+ * without an Origin header come from native apps and pass.
+ */
+export const mcpOriginGuard: RequestHandler = (req, res, next) => {
+  const config = getMcpConfig();
+  const origin = req.headers.origin;
+  if (!config.enabled || origin === undefined || config.allowedOrigins.includes(origin)) {
+    next();
+    return;
+  }
+  res.status(403).json({
+    error: 'forbidden_origin',
+    error_description:
+      'This origin may not call the MCP endpoint. Add it to MCP_ALLOWED_ORIGINS to allow it.',
+  });
+};
+
 /** Browser-based clients (such as the MCP Inspector) need to read these response headers. */
 const exposeMcpHeaders: RequestHandler = (_req, res, next) => {
   res.setHeader(

@@ -95,6 +95,7 @@ The full guide (setup, connecting apps, every tool and troubleshooting) is in th
 | `MCP_ENABLED`    | `true`                      | Set to `false` to turn MCP off for every user: `/mcp`, `/oauth/*`, `/.well-known/*` and the Profile MCP section go away.     |
 | `MCP_PUBLIC_URL` | none, needed for MCP        | Public address of this API as apps see it, e.g. `https://api.example.com`. It is the token issuer, and `<MCP_PUBLIC_URL>/mcp` is the address apps connect to. |
 | `MYFIN_WEB_URL`  | none, needed for MCP        | Public address of the MyFin web app, e.g. `https://myfin.example.com`, where you approve apps.                              |
+| `MCP_ALLOWED_ORIGINS` | none                   | Extra browser origins allowed to call `/mcp`, comma-separated, e.g. `http://localhost:6274` for the MCP Inspector. Browser requests from any other origin than the web app and the API get `403`; apps that send no `Origin` header (desktop, mobile and command-line apps) aren't affected. |
 
 If either URL is unset, MCP stays off for every user and the API logs a warning at startup naming the missing
 variable, so existing installs keep working after an upgrade. Profile then shows a note that MCP isn't set up yet,

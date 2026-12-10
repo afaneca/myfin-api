@@ -11,6 +11,11 @@ export type McpConfig = {
   webUrl: string;
   /** The protected resource identifier: `<publicUrl>/mcp`. */
   resource: string;
+  /**
+   * Browser origins allowed to call /mcp: the web app, the API itself and MCP_ALLOWED_ORIGINS.
+   * Requests without an Origin header (native apps, CLIs) aren't affected.
+   */
+  allowedOrigins: string[];
 };
 
 export const MCP_SCOPES = ['read', 'write'] as const;
@@ -47,7 +52,16 @@ const DISABLED: Omit<McpConfig, 'missing'> = {
   publicUrl: '',
   webUrl: '',
   resource: '',
+  allowedOrigins: [],
 };
+
+/** Comma-separated origins, e.g. "https://inspector.example, http://localhost:6274". */
+const parseOrigins = (value: string | undefined): string[] =>
+  (value ?? '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => new URL(parseHttpUrl('MCP_ALLOWED_ORIGINS', entry) as string).origin);
 
 /**
  * Reads and validates the MCP settings from the environment. When MCP is enabled but
@@ -60,7 +74,21 @@ export const loadMcpConfig = (): McpConfig => {
   const webUrl = parseHttpUrl('MYFIN_WEB_URL', process.env.MYFIN_WEB_URL);
   const missing = [...(publicUrl ? [] : ['MCP_PUBLIC_URL']), ...(webUrl ? [] : ['MYFIN_WEB_URL'])];
   if (!publicUrl || !webUrl) return { ...DISABLED, missing };
-  return { enabled: true, missing, publicUrl, webUrl, resource: `${publicUrl}/mcp` };
+  const allowedOrigins = [
+    ...new Set([
+      new URL(webUrl).origin,
+      new URL(publicUrl).origin,
+      ...parseOrigins(process.env.MCP_ALLOWED_ORIGINS),
+    ]),
+  ];
+  return {
+    enabled: true,
+    missing,
+    publicUrl,
+    webUrl,
+    resource: `${publicUrl}/mcp`,
+    allowedOrigins,
+  };
 };
 
 /**

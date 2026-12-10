@@ -1431,3 +1431,54 @@ describe('turning MCP off is atomic with issuing credentials', () => {
     expect(call.status).toBe(401);
   });
 });
+
+describe('Origin checks on /mcp', () => {
+  test('browser origins must be allowed; native clients without Origin pass', async () => {
+    const { session } = await createUser('mcp-origin');
+    await enableMcp(session);
+    const { token } = await sessionFetch(session, 'POST', '/user/mcp/tokens', {
+      name: 'Origin test',
+    }).then((r) => r.json());
+    const list = (origin?: string) =>
+      fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          authorization: `Bearer ${token}`,
+          ...(origin ? { origin } : {}),
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      });
+
+    expect((await list()).status).toBe(200);
+    expect((await list(WEB_URL)).status).toBe(200);
+    expect((await list(PUBLIC_URL)).status).toBe(200);
+    for (const origin of ['https://evil.example', 'null', 'https://web.test.evil.example']) {
+      const res = await list(origin);
+      expect(res.status, origin).toBe(403);
+      expect((await res.json()).error).toBe('forbidden_origin');
+    }
+
+    // The app-wide CORS middleware doesn't answer preflights for other origins
+    const preflight = (origin: string) =>
+      fetch(`${baseUrl}/mcp`, {
+        method: 'OPTIONS',
+        headers: {
+          origin,
+          'access-control-request-method': 'POST',
+          'access-control-request-headers': 'authorization, content-type',
+        },
+      });
+    const evil = await preflight('https://evil.example');
+    expect(evil.status).toBe(403);
+    expect(evil.headers.get('access-control-allow-origin')).toBeNull();
+    const allowed = await preflight(WEB_URL);
+    expect(allowed.status).toBe(204);
+    expect(allowed.headers.get('access-control-allow-origin')).toBeTruthy();
+
+    // Other routes keep the app-wide CORS behaviour
+    const other = await fetch(`${baseUrl}/`, { headers: { origin: 'https://evil.example' } });
+    expect(other.status).toBe(200);
+  });
+});

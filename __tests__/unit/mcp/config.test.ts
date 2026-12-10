@@ -38,7 +38,22 @@ describe('MCP config', () => {
       publicUrl: 'https://api.example/myfin',
       webUrl: 'https://web.example',
       resource: 'https://api.example/myfin/mcp',
+      allowedOrigins: ['https://web.example', 'https://api.example'],
     });
+  });
+
+  test('MCP_ALLOWED_ORIGINS adds browser origins and rejects invalid ones', () => {
+    process.env.MCP_PUBLIC_URL = 'https://api.example';
+    process.env.MYFIN_WEB_URL = 'https://web.example/app/';
+    process.env.MCP_ALLOWED_ORIGINS = ' http://localhost:6274 , https://inspector.example/,,';
+    expect(loadMcpConfig().allowedOrigins).toEqual([
+      'https://web.example',
+      'https://api.example',
+      'http://localhost:6274',
+      'https://inspector.example',
+    ]);
+    process.env.MCP_ALLOWED_ORIGINS = 'inspector.example';
+    expect(() => loadMcpConfig()).toThrow(/MCP_ALLOWED_ORIGINS must be an absolute URL/);
   });
 
   test('rejects invalid URLs', () => {
