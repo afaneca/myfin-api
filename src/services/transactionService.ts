@@ -544,7 +544,8 @@ export type UpdatedTrxType = {
   new_date_timestamp: number;
   new_is_essential: boolean;
   transaction_id: bigint;
-  tags: Array<string>;
+  /** Replaces every tag. Undefined leaves the tags as they are. */
+  tags?: Array<string>;
   /* SPLIT TRX */
   is_split: boolean;
   split_amount?: number;
@@ -677,10 +678,11 @@ const updateTransaction = async (
     }
   }, dbClient);
 
-  // Remove all tags
-  await TagService.deleteAllTagsFromTransaction(userId, updatedTrx.transaction_id, dbClient);
-
-  // Add new tags
+  // Replace the tags. Left out (undefined), the transaction's tags stay as they are; the REST
+  // route always sends a list, so only internal callers can leave them out.
+  if (updatedTrx.tags !== undefined) {
+    await TagService.deleteAllTagsFromTransaction(userId, updatedTrx.transaction_id, dbClient);
+  }
   if (Array.isArray(updatedTrx.tags)) {
     const promises = [];
     updatedTrx.tags?.forEach((tagName) => {

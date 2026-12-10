@@ -234,7 +234,8 @@ const updateTransaction = defineTool({
               new_category_id: toId(pick(args.category_id, toNumber(locked.categoryId))),
               new_entity_id: toId(pick(args.entity_id, toNumber(locked.entityId))),
               new_is_essential: pick(args.is_essential, locked.isEssential),
-              tags: newTags ?? locked.tagNames,
+              // Left out, the tags aren't rewritten, so a tag change made elsewhere is kept
+              tags: newTags,
               is_split: false,
               split_tags: [],
             },

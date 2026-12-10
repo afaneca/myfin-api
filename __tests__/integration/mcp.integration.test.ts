@@ -1723,3 +1723,72 @@ describe('Year planner moves at the same time', () => {
     await reader.close();
   });
 });
+
+describe('update_transaction leaves tags alone unless given', () => {
+  test('a description-only update keeps a tag deleted at the same time deleted', async () => {
+    const { user, session } = await createUser('mcp-tag-race', true);
+    await enableMcp(session);
+    const { tokens } = await connectApp(session, true);
+    const client = await mcpClient(tokens.access_token);
+    const account = await prisma.accounts.findFirstOrThrow({
+      where: { users_user_id: user.user_id },
+      orderBy: { account_id: 'asc' },
+    });
+    const tag = await prisma.tags.create({ data: { name: 'trip', users_user_id: user.user_id } });
+    const created = (
+      await callTool(client, 'create_transaction', {
+        type: 'expense',
+        amount: 10,
+        date: '2026-11-03',
+        description: 'Before',
+        account_from_id: Number(account.account_id),
+        tag_ids: [Number(tag.tag_id)],
+      })
+    ).structuredContent.transaction;
+    const trxId = BigInt(created.transaction_id);
+
+    // Someone deletes the tag in the web app while the update runs
+    let lockedResolve: () => void = () => undefined;
+    const locked = new Promise<void>((resolve) => {
+      lockedResolve = resolve;
+    });
+    const removal = prisma.$transaction(
+      async (tx) => {
+        await tx.transaction_has_tags.deleteMany({ where: { tags_tag_id: tag.tag_id } });
+        await tx.tags.delete({ where: { tag_id: tag.tag_id } });
+        lockedResolve();
+        await new Promise((resolve) => setTimeout(resolve, 600));
+      },
+      { timeout: 30_000 }
+    );
+    await locked;
+    const update = callTool(client, 'update_transaction', {
+      transaction_id: created.transaction_id,
+      description: 'After',
+    });
+    await removal;
+    const result = await update;
+    expect(result.isError, JSON.stringify(result.content)).toBeFalsy();
+
+    const links = await prisma.transaction_has_tags.findMany({
+      where: { transactions_transaction_id: trxId },
+    });
+    expect(links).toEqual([]);
+    // The deleted tag wasn't recreated
+    expect(await prisma.tags.count({ where: { users_user_id: user.user_id, name: 'trip' } })).toBe(
+      0
+    );
+
+    // Given tag_ids still replace the tags
+    const other = await prisma.tags.create({ data: { name: 'food', users_user_id: user.user_id } });
+    await callTool(client, 'update_transaction', {
+      transaction_id: created.transaction_id,
+      tag_ids: [Number(other.tag_id)],
+    });
+    const replaced = await prisma.transaction_has_tags.findMany({
+      where: { transactions_transaction_id: trxId },
+    });
+    expect(replaced.map((l) => l.tags_tag_id)).toEqual([other.tag_id]);
+    await client.close();
+  });
+});
