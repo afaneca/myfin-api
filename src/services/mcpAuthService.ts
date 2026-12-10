@@ -1,4 +1,5 @@
 import { prisma } from '../config/prisma.js';
+import type { Prisma } from '../generated/prisma/client.js';
 import APIError from '../errorHandling/apiError.js';
 import {
   ACCESS_TOKEN_TTL_SECONDS,
@@ -74,13 +75,20 @@ const isExpectedResource = (value: unknown) =>
 
 const scopesFor = (mode: McpAccessMode) => (mode === 'full' ? ['read', 'write'] : ['read']);
 
-const isUserMcpEnabled = async (userId: bigint) => {
-  const user = await prisma.users.findUnique({
-    where: { user_id: userId },
-    select: { mcp_enabled: true },
+type Tx = Prisma.TransactionClient;
+
+/**
+ * Runs `body` in a transaction that holds the user's row lock. Turning MCP off and everything that
+ * issues credentials (authorization codes, grants, tokens) go through here, so they can't overlap:
+ * whatever an issuer creates either commits before the shutdown revokes it, or sees MCP off.
+ */
+const withUserMcpLock = <T>(userId: bigint, body: (tx: Tx, enabled: boolean) => Promise<T>) =>
+  prisma.$transaction(async (tx) => {
+    const rows = await tx.$queryRaw<Array<{ mcp_enabled: unknown }>>`
+      SELECT mcp_enabled FROM users WHERE user_id = ${userId} FOR UPDATE`;
+    const enabled = rows.length === 1 && Number(rows[0].mcp_enabled) === 1;
+    return body(tx, enabled);
   });
-  return user?.mcp_enabled === true;
-};
 
 // CLIENTS
 
@@ -233,22 +241,22 @@ const approveAuthorization = async (
 ) => {
   const { request, redirectError } = await validateAuthorizationRequest(params);
   if (redirectError) throw redirectError;
-  if (!(await isUserMcpEnabled(userId))) {
-    throw APIError.forbidden('MCP is turned off for this user.');
-  }
   const code = generateOpaqueToken('code');
-  await prisma.mcp_auth_codes.create({
-    data: {
-      code_hash: hashToken(code),
-      users_user_id: userId,
-      client_id: request.client.client_id,
-      client_name: request.client.client_name,
-      redirect_uri: request.redirect_uri,
-      code_challenge: request.code_challenge,
-      resource: request.resource,
-      access_mode: allowChanges ? 'full' : 'read_only',
-      expires_timestamp: now() + AUTH_CODE_TTL_SECONDS,
-    },
+  await withUserMcpLock(userId, async (tx, enabled) => {
+    if (!enabled) throw APIError.forbidden('MCP is turned off for this user.');
+    await tx.mcp_auth_codes.create({
+      data: {
+        code_hash: hashToken(code),
+        users_user_id: userId,
+        client_id: request.client.client_id,
+        client_name: request.client.client_name,
+        redirect_uri: request.redirect_uri,
+        code_challenge: request.code_challenge,
+        resource: request.resource,
+        access_mode: allowChanges ? 'full' : 'read_only',
+        expires_timestamp: now() + AUTH_CODE_TTL_SECONDS,
+      },
+    });
   });
   return { redirect_url: buildRedirect(request.redirect_uri, { code, state: request.state }) };
 };
@@ -268,11 +276,16 @@ const denyAuthorization = async (params: Record<string, unknown>) => {
 
 // TOKENS
 
-const issueTokenPair = async (grantId: bigint, accessMode: McpAccessMode, resource: string) => {
+const issueTokenPair = async (
+  tx: Tx,
+  grantId: bigint,
+  accessMode: McpAccessMode,
+  resource: string
+) => {
   const accessToken = generateOpaqueToken('access');
   const refreshToken = generateOpaqueToken('refresh');
   const issuedAt = now();
-  await prisma.mcp_tokens.createMany({
+  await tx.mcp_tokens.createMany({
     data: [
       {
         token_hash: hashToken(accessToken),
@@ -348,33 +361,34 @@ const exchangeAuthorizationCode = async (params: Record<string, unknown>) => {
   }
   checkTokenRequestResource(params.resource, record.resource);
 
-  const claimed = await prisma.mcp_auth_codes.updateMany({
-    where: { code_hash: codeHash, used_timestamp: null },
-    data: { used_timestamp: now() },
-  });
-  if (claimed.count !== 1) {
-    throw new OAuthFlowError('invalid_grant', 'Authorization code was already used.');
-  }
-  if (!(await isUserMcpEnabled(record.users_user_id))) {
-    throw new OAuthFlowError('invalid_grant', 'MCP is turned off for this user.');
-  }
+  return withUserMcpLock(record.users_user_id, async (tx, enabled) => {
+    // Claimed under the lock: a shutdown deletes pending codes, so a code it removed is gone here
+    const claimed = await tx.mcp_auth_codes.updateMany({
+      where: { code_hash: codeHash, used_timestamp: null },
+      data: { used_timestamp: now() },
+    });
+    if (claimed.count !== 1) {
+      throw new OAuthFlowError('invalid_grant', 'Authorization code was already used.');
+    }
+    if (!enabled) throw new OAuthFlowError('invalid_grant', 'MCP is turned off for this user.');
 
-  const accessMode = record.access_mode as McpAccessMode;
-  const grant = await prisma.mcp_grants.create({
-    data: {
-      users_user_id: record.users_user_id,
-      kind: 'oauth',
-      client_id: record.client_id,
-      name: record.client_name,
-      access_mode: accessMode,
-      created_timestamp: now(),
-    },
+    const accessMode = record.access_mode as McpAccessMode;
+    const grant = await tx.mcp_grants.create({
+      data: {
+        users_user_id: record.users_user_id,
+        kind: 'oauth',
+        client_id: record.client_id,
+        name: record.client_name,
+        access_mode: accessMode,
+        created_timestamp: now(),
+      },
+    });
+    await tx.mcp_auth_codes.update({
+      where: { code_hash: codeHash },
+      data: { grant_id: grant.grant_id },
+    });
+    return issueTokenPair(tx, grant.grant_id, accessMode, record.resource);
   });
-  await prisma.mcp_auth_codes.update({
-    where: { code_hash: codeHash },
-    data: { grant_id: grant.grant_id },
-  });
-  return issueTokenPair(grant.grant_id, accessMode, record.resource);
 };
 
 const refreshAccessToken = async (params: Record<string, unknown>) => {
@@ -402,19 +416,26 @@ const refreshAccessToken = async (params: Record<string, unknown>) => {
   checkTokenRequestResource(params.resource, token.resource);
   if (params.scope !== undefined) parseScope(params.scope);
 
-  const claimed = await prisma.mcp_tokens.updateMany({
-    where: { token_hash: tokenHash, consumed_timestamp: null },
-    data: { consumed_timestamp: now() },
+  const result = await withUserMcpLock(token.grant.users_user_id, async (tx, enabled) => {
+    const claimed = await tx.mcp_tokens.updateMany({
+      where: { token_hash: tokenHash, consumed_timestamp: null },
+      data: { consumed_timestamp: now() },
+    });
+    if (claimed.count !== 1) return { reused: true as const };
+    if (!enabled) throw new OAuthFlowError('invalid_grant', 'MCP is turned off for this user.');
+    // Re-read under the lock: the grant may have been revoked since the token was looked up
+    const grant = await tx.mcp_grants.findUnique({ where: { grant_id: token.grant_id } });
+    if (!grant || grant.revoked_timestamp !== null) {
+      throw new OAuthFlowError('invalid_grant', 'Invalid refresh token.');
+    }
+    const accessMode = grant.access_mode as McpAccessMode;
+    return { tokens: await issueTokenPair(tx, token.grant_id, accessMode, token.resource) };
   });
-  if (claimed.count !== 1) {
+  if ('reused' in result) {
     await revokeGrantById(token.grant_id);
     throw new OAuthFlowError('invalid_grant', 'Refresh token was already used; access revoked.');
   }
-  if (!(await isUserMcpEnabled(token.grant.users_user_id))) {
-    throw new OAuthFlowError('invalid_grant', 'MCP is turned off for this user.');
-  }
-  const accessMode = token.grant.access_mode as McpAccessMode;
-  return issueTokenPair(token.grant_id, accessMode, token.resource);
+  return result.tokens;
 };
 
 /** RFC 7009. Revoking a refresh token ends the whole grant; unknown tokens are ignored. */
@@ -515,21 +536,17 @@ const setMcpEnabled = async (userId: bigint, enabled: boolean) => {
     await prisma.users.update({ where: { user_id: userId }, data: { mcp_enabled: true } });
     return;
   }
-  // Turning MCP off disconnects every app and revokes every token.
-  const grants = await prisma.mcp_grants.findMany({
-    where: { users_user_id: userId, revoked_timestamp: null },
-    select: { grant_id: true },
-  });
-  const grantIds = grants.map((grant) => grant.grant_id);
-  await prisma.$transaction([
-    prisma.users.update({ where: { user_id: userId }, data: { mcp_enabled: false } }),
-    prisma.mcp_grants.updateMany({
-      where: { grant_id: { in: grantIds } },
+  // Turning MCP off disconnects every app and revokes every token and pending approval. Done by
+  // user id under the user's lock, so nothing issued concurrently can survive it.
+  await withUserMcpLock(userId, async (tx) => {
+    await tx.users.update({ where: { user_id: userId }, data: { mcp_enabled: false } });
+    await tx.mcp_grants.updateMany({
+      where: { users_user_id: userId, revoked_timestamp: null },
       data: { revoked_timestamp: now() },
-    }),
-    prisma.mcp_tokens.deleteMany({ where: { grant_id: { in: grantIds } } }),
-    prisma.mcp_auth_codes.deleteMany({ where: { users_user_id: userId } }),
-  ]);
+    });
+    await tx.mcp_tokens.deleteMany({ where: { grant: { users_user_id: userId } } });
+    await tx.mcp_auth_codes.deleteMany({ where: { users_user_id: userId } });
+  });
 };
 
 const findActiveGrantForUser = async (userId: bigint, grantId: bigint) => {
@@ -554,27 +571,27 @@ const revokeGrant = async (userId: bigint, grantId: bigint) => {
 };
 
 const createManualToken = async (userId: bigint, name: string, accessMode: McpAccessMode) => {
-  if (!(await isUserMcpEnabled(userId))) {
-    throw APIError.forbidden('MCP is turned off for this user.');
-  }
   const token = generateOpaqueToken('manual');
   const createdAt = now();
-  const grant = await prisma.mcp_grants.create({
-    data: {
-      users_user_id: userId,
-      kind: 'manual',
-      name,
-      access_mode: accessMode,
-      created_timestamp: createdAt,
-      mcp_tokens: {
-        create: {
-          token_hash: hashToken(token),
-          type: 'manual',
-          resource: getMcpConfig().resource,
-          created_timestamp: createdAt,
+  const grant = await withUserMcpLock(userId, async (tx, enabled) => {
+    if (!enabled) throw APIError.forbidden('MCP is turned off for this user.');
+    return tx.mcp_grants.create({
+      data: {
+        users_user_id: userId,
+        kind: 'manual',
+        name,
+        access_mode: accessMode,
+        created_timestamp: createdAt,
+        mcp_tokens: {
+          create: {
+            token_hash: hashToken(token),
+            type: 'manual',
+            resource: getMcpConfig().resource,
+            created_timestamp: createdAt,
+          },
         },
       },
-    },
+    });
   });
   return { grant_id: grant.grant_id, name, access_mode: accessMode, token };
 };

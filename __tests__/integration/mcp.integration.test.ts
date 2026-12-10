@@ -1282,3 +1282,130 @@ describe('MCP transaction import', () => {
     await client.close();
   }, 60_000);
 });
+
+describe('turning MCP off is atomic with issuing credentials', () => {
+  /** Holds the user's row lock in a separate connection until released, then runs `beforeCommit`. */
+  const holdUserLock = async (userId: bigint, beforeCommit: (tx: Json) => Promise<unknown>) => {
+    let release: () => void = () => undefined;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let lockedResolve: () => void = () => undefined;
+    const locked = new Promise<void>((resolve) => {
+      lockedResolve = resolve;
+    });
+    const done = prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT user_id FROM users WHERE user_id = ${userId} FOR UPDATE`;
+        lockedResolve();
+        await released;
+        await beforeCommit(tx);
+      },
+      { timeout: 30_000 }
+    );
+    await locked;
+    return {
+      release: async () => {
+        release();
+        await done;
+      },
+    };
+  };
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 400));
+
+  test('issuers waiting on a shutdown see MCP off and create nothing', async () => {
+    const { user, session } = await createUser('mcp-race-issuers');
+    await enableMcp(session);
+    const clientId = await registerClient();
+    const params = authorizeParams(clientId);
+    // A code approved before the shutdown, redeemed while it runs
+    const approved = await sessionFetch(session, 'POST', '/user/mcp/oauth/approve', {
+      ...params,
+      allow_changes: false,
+    }).then((r) => r.json());
+    const code = new URL(approved.redirect_url).searchParams.get('code');
+
+    const shutdown = await holdUserLock(user.user_id, async (tx) => {
+      await tx.users.update({ where: { user_id: user.user_id }, data: { mcp_enabled: false } });
+      await tx.mcp_auth_codes.deleteMany({ where: { users_user_id: user.user_id } });
+    });
+    const manual = sessionFetch(session, 'POST', '/user/mcp/tokens', { name: 'Racing' });
+    const approve = sessionFetch(session, 'POST', '/user/mcp/oauth/approve', {
+      ...params,
+      allow_changes: true,
+    });
+    const redeem = tokenRequest({
+      grant_type: 'authorization_code',
+      code,
+      code_verifier: VERIFIER,
+      client_id: clientId,
+      redirect_uri: REDIRECT_URI,
+      resource: RESOURCE,
+    });
+    await settle();
+    await shutdown.release();
+
+    expect((await manual).status).toBe(403);
+    expect((await approve).status).toBe(403);
+    const redeemed = await redeem;
+    expect(redeemed.status).toBe(400);
+    expect((await redeemed.json()).error).toBe('invalid_grant');
+
+    // Turning MCP back on doesn't bring anything back
+    await enableMcp(session);
+    expect(await prisma.mcp_grants.count({ where: { users_user_id: user.user_id } })).toBe(0);
+    expect(await prisma.mcp_auth_codes.count({ where: { users_user_id: user.user_id } })).toBe(0);
+  });
+
+  test('a shutdown waiting on an issuer revokes what the issuer created', async () => {
+    const { user, session } = await createUser('mcp-race-shutdown');
+    await enableMcp(session);
+    const rawToken = 'mft_race-token-0123456789';
+    let grantId: bigint | undefined;
+    const issuer = await holdUserLock(user.user_id, async (tx) => {
+      const grant = await tx.mcp_grants.create({
+        data: {
+          users_user_id: user.user_id,
+          kind: 'manual',
+          name: 'In flight',
+          access_mode: 'full',
+          created_timestamp: 1,
+          mcp_tokens: {
+            create: {
+              token_hash: hashToken(rawToken),
+              type: 'manual',
+              resource: RESOURCE,
+              created_timestamp: 1,
+            },
+          },
+        },
+      });
+      grantId = grant.grant_id;
+      await tx.mcp_auth_codes.create({
+        data: {
+          code_hash: hashToken('code_in-flight'),
+          users_user_id: user.user_id,
+          client_id: 'mcp-in-flight',
+          client_name: 'In flight',
+          redirect_uri: REDIRECT_URI,
+          code_challenge: computeS256Challenge(VERIFIER),
+          resource: RESOURCE,
+          access_mode: 'full',
+          expires_timestamp: 9_999_999_999,
+        },
+      });
+    });
+    const turnOff = sessionFetch(session, 'PUT', '/user/mcp/', { enabled: false });
+    await settle();
+    await issuer.release();
+    expect((await turnOff).status).toBe(200);
+
+    await enableMcp(session);
+    const grant = await prisma.mcp_grants.findUniqueOrThrow({ where: { grant_id: grantId } });
+    expect(grant.revoked_timestamp).not.toBeNull();
+    expect(await prisma.mcp_tokens.count({ where: { grant_id: grantId } })).toBe(0);
+    expect(await prisma.mcp_auth_codes.count({ where: { users_user_id: user.user_id } })).toBe(0);
+    const call = await postMcp(rawToken, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    expect(call.status).toBe(401);
+  });
+});
