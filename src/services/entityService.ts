@@ -134,7 +134,8 @@ const getAmountForEntityInMonth = async (
   month: number,
   year: number,
   includeTransfers = true,
-  dbClient = prisma
+  dbClient = prisma,
+  userId?: bigint
 ): Promise<CalculatedEntityAmounts> => {
   const nextMonth = month < 12 ? month + 1 : 1;
   const nextMonthsYear = month < 12 ? year : year + 1;
@@ -148,7 +149,8 @@ const getAmountForEntityInMonth = async (
     minDate,
     maxDate,
     includeTransfers,
-    dbClient
+    dbClient,
+    userId
   );
   return amounts[0];
 };

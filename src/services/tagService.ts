@@ -1,6 +1,7 @@
 import { performDatabaseRequest, prisma } from '../config/prisma.js';
 import APIError from '../errorHandling/apiError.js';
 import DateTimeUtils from '../utils/DateTimeUtils.js';
+import { yearlyTransactionOwnershipFilter } from '../utils/yearlyTransactionOwnershipFilter.js';
 import type { CalculatedEntityAmounts } from './entityService.js';
 import TransactionService from './transactionService.js';
 
@@ -231,7 +232,8 @@ const getAmountForTagInPeriod = async (
   fromDate: number,
   toDate: number,
   includeTransfers = true,
-  dbClient = prisma
+  dbClient = prisma,
+  userId?: bigint
 ): Promise<CalculatedTagAmounts> => {
   let accsExclusionSqlExcerptAccountsTo = '';
   let accsExclusionSqlExcerptAccountsFrom = '';
@@ -263,7 +265,8 @@ const getAmountForTagInPeriod = async (
                                                  INNER JOIN transaction_has_tags
                                                             ON transactions.transaction_id = transaction_has_tags.transactions_transaction_id
                                         WHERE transaction_has_tags.tags_tag_id = ${tagId}
-                                          AND date_timestamp between ${fromDate} AND ${toDate}) as transactions_tags`;
+                                          AND date_timestamp between ${fromDate} AND ${toDate}
+                                          ${yearlyTransactionOwnershipFilter(userId)}) as transactions_tags`;
   }
 
   return dbClient.$queryRaw`SELECT sum(if(type = 'I', amount, 0)) as 'tag_balance_credit',
@@ -273,7 +276,8 @@ const getAmountForTagInPeriod = async (
                                                  INNER JOIN transaction_has_tags
                                                             ON transactions.transaction_id = transaction_has_tags.transactions_transaction_id
                                         WHERE transaction_has_tags.tags_tag_id = ${tagId}
-                                          AND date_timestamp between ${fromDate} AND ${toDate}) as transactions_tags`;
+                                          AND date_timestamp between ${fromDate} AND ${toDate}
+                                          ${yearlyTransactionOwnershipFilter(userId)}) as transactions_tags`;
 };
 
 const getAmountForTagInMonth = async (
@@ -281,7 +285,8 @@ const getAmountForTagInMonth = async (
   month: number,
   year: number,
   includeTransfers = true,
-  dbClient = prisma
+  dbClient = prisma,
+  userId?: bigint
 ): Promise<CalculatedEntityAmounts> => {
   const nextMonth = month < 12 ? month + 1 : 1;
   const nextMonthsYear = month < 12 ? year : year + 1;
@@ -295,7 +300,8 @@ const getAmountForTagInMonth = async (
     minDate,
     maxDate,
     includeTransfers,
-    dbClient
+    dbClient,
+    userId
   );
   return amounts[0];
 };
@@ -304,7 +310,8 @@ const getAmountForTagInYear = async (
   tagId: bigint,
   year: number,
   includeTransfers = true,
-  dbClient = prisma
+  dbClient = prisma,
+  userId?: bigint
 ): Promise<CalculatedEntityAmounts> => {
   const maxDate = DateTimeUtils.getUnixTimestampFromDate(new Date(year, 11, 31, 23, 59, 59));
   const minDate = DateTimeUtils.getUnixTimestampFromDate(new Date(year, 0, 1));
@@ -315,7 +322,8 @@ const getAmountForTagInYear = async (
     minDate,
     maxDate,
     includeTransfers,
-    dbClient
+    dbClient,
+    userId
   );
   return amounts[0];
 };
