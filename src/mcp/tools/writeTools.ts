@@ -603,28 +603,39 @@ const moveYearPlanMoney = defineTool({
   annotations: WRITE,
   run: async (args, ctx) => {
     const { year, source_category_id: source, destination_category_id: destination } = args;
-    const overview = await requireYearPlanner(ctx, year);
-    const sourceCategory = (overview.categories ?? []).find(
-      (cat: Json) => Number(cat.category_id) === source
-    );
-    if (!sourceCategory) {
-      throw new ToolInputError(`Category ${source} has no yearly margin in ${year}.`);
-    }
-    const available = amount(sourceCategory.free_now);
-    if (args.amount > available + 0.0001) {
-      throw new ToolInputError(
-        `Category ${source} only has ${available} ${ctx.currency} available in ${year}; nothing was moved.`
+    let available = 0;
+    // Checked against the version being saved: a move saved meanwhile by someone else makes the
+    // save conflict, and the retry checks the balance again
+    const checkAvailable = async () => {
+      const overview = await requireYearPlanner(ctx, year);
+      const sourceCategory = (overview.categories ?? []).find(
+        (cat: Json) => Number(cat.category_id) === source
       );
-    }
+      if (!sourceCategory) {
+        throw new ToolInputError(`Category ${source} has no yearly margin in ${year}.`);
+      }
+      available = amount(sourceCategory.free_now);
+      if (args.amount > available + 0.0001) {
+        throw new ToolInputError(
+          `Category ${source} only has ${available} ${ctx.currency} available in ${year}; nothing was moved.`
+        );
+      }
+    };
+    await requireYearPlanner(ctx, year);
     const movedTimestamp = Math.floor(Date.now() / 1000);
-    const { saved } = await updateYearPlan(ctx, year, (draft) => {
-      draft.moves.push({
-        source_category_id: source,
-        destination_category_id: destination,
-        amount: args.amount,
-        moved_timestamp: movedTimestamp,
-      });
-    });
+    const { saved } = await updateYearPlan(
+      ctx,
+      year,
+      (draft) => {
+        draft.moves.push({
+          source_category_id: source,
+          destination_category_id: destination,
+          amount: args.amount,
+          moved_timestamp: movedTimestamp,
+        });
+      },
+      checkAvailable
+    );
     const move = (saved.moves ?? [])
       .filter(
         (m: Json) =>

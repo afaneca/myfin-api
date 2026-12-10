@@ -1604,3 +1604,58 @@ describe('update_transaction and concurrent edits', () => {
     await client.close();
   });
 });
+
+describe('Year planner moves at the same time', () => {
+  test('two moves that together exceed the balance cannot both be saved', async () => {
+    const { user, session } = await createUser('mcp-move-race', true);
+    await enableMcp(session);
+    const { tokens } = await connectApp(session, true);
+    const year = new Date().getUTCFullYear();
+    const [a, b] = (
+      await prisma.categories.findMany({
+        where: { users_user_id: user.user_id, status: 'Ativa', exclude_from_budgets: 0 },
+        orderBy: { category_id: 'asc' },
+      })
+    ).map((cat) => Number(cat.category_id));
+    await sessionFetch(session, 'PUT', '/users/annual-planning', { enabled: true });
+    await sessionFetch(session, 'PUT', `/budgets/annual/${year}/config`, {
+      version: 0,
+      plans: [
+        { category_id: a, margin: 100000, keep_surplus: true },
+        { category_id: b, margin: 100, keep_surplus: true },
+      ],
+      routes: [],
+      moves: [],
+    });
+    const reader = await mcpClient(tokens.access_token);
+    const planner = (await callTool(reader, 'get_year_planner', { year })).structuredContent;
+    const free = planner.overview.categories.find(
+      (c: Json) => Number(c.category_id) === a
+    ).free_now;
+    expect(free).toBeGreaterThan(1);
+    const share = Math.floor(free * 60) / 100;
+
+    // Separate connections, as two apps (or two parallel calls) would be
+    const [first, second] = await Promise.all([mcpClient(tokens.access_token), reader]);
+    const move = (client: Client) =>
+      callTool(client, 'move_year_plan_money', {
+        year,
+        source_category_id: a,
+        destination_category_id: b,
+        amount: share,
+      });
+    const results = await Promise.all([move(first), move(second)]);
+    expect(results.filter((r) => !r.isError)).toHaveLength(1);
+    // Refused either after checking the balance again, or because the plan kept changing
+    expect(JSON.stringify(results.find((r) => r.isError)?.content)).toMatch(
+      /only has [\d.]+ EUR available|kept changing/
+    );
+
+    const config = await sessionFetch(session, 'GET', `/budgets/annual/${year}/config`).then((r) =>
+      r.json()
+    );
+    expect(config.moves).toHaveLength(1);
+    await first.close();
+    await reader.close();
+  });
+});

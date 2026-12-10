@@ -248,6 +248,39 @@ describe('Year planner read-modify-save', () => {
     expect(bodies[1].moves).toHaveLength(1);
   });
 
+  test('a move checks the balance again after a conflict and refuses what no longer fits', async () => {
+    // Category 10 has 60 free; someone else moves 50 between our check and our save
+    let version = 3;
+    let free = 60;
+    const bodies: Array<Record<string, unknown>> = [];
+    const order: string[] = [];
+    const { ctx } = fakeContext((route, request) => {
+      order.push(route);
+      if (route === 'GET /budgets/annual/:year/config') return savedConfig(version);
+      if (route === 'GET /budgets/annual/:year') {
+        return { enabled: true, categories: [{ category_id: 10, free_now: free }] };
+      }
+      bodies.push((request as { body: Record<string, unknown> }).body);
+      version = 4;
+      free = 10;
+      throw new InternalApiError(409, 'The annual plan was changed somewhere else.');
+    });
+    const result = await tool('move_year_plan_money')
+      .run({ year: 2026, source_category_id: 10, destination_category_id: 11, amount: 40 }, ctx)
+      .catch((err) => err);
+    expect(result).toBeInstanceOf(ToolInputError);
+    expect(result.message).toMatch(/only has 10/);
+    expect(bodies).toHaveLength(1);
+    // The balance is read after the configuration it is checked against, on every attempt
+    expect(order.slice(1)).toEqual([
+      'GET /budgets/annual/:year/config',
+      'GET /budgets/annual/:year',
+      'PUT /budgets/annual/:year/config',
+      'GET /budgets/annual/:year/config',
+      'GET /budgets/annual/:year',
+    ]);
+  });
+
   test('gives up with a clear error after a second conflict', async () => {
     const { ctx, call } = fakeContext((route) => {
       if (route === 'GET /budgets/annual/:year/config') return savedConfig(3);
@@ -302,6 +335,8 @@ describe('Year planner read-modify-save', () => {
         ctx
       )
     ).rejects.toThrow(/only has 40 EUR available/);
-    expect(call).toHaveBeenCalledTimes(1);
+    expect(call.mock.calls.map(([route]) => route)).not.toContain(
+      'PUT /budgets/annual/:year/config'
+    );
   });
 });

@@ -242,7 +242,7 @@ export const computeAnnualPlan = (input: AnnualPlanComputationInput) => {
     month: number,
     id: string,
     routable: bigint,
-    incoming: Array<[string, string, bigint]>,
+    incoming: Array<[string, string, bigint]>
   ) => {
     let routedOut = 0n;
     if (routable <= 0n) return routedOut;
@@ -575,6 +575,12 @@ class AnnualPlanService {
     input: AnnualPlanConfigInput,
     dbClient = undefined
   ): Promise<AnnualPlanConfig> {
+    const versionConflict = () =>
+      new APIError(
+        409,
+        'The annual plan was changed somewhere else. Reload it and try again.',
+        'ANNUAL_PLAN_VERSION_CONFLICT'
+      );
     await performDatabaseRequest(async (db) => {
       await db.$executeRaw`
         INSERT IGNORE INTO annual_plan_years (users_user_id, year, version, updated_timestamp)
@@ -584,13 +590,7 @@ class AnnualPlanService {
         WHERE users_user_id = ${userId} AND year = ${year}
         FOR UPDATE`;
       const currentVersion = Number(locked[0]?.version ?? 0);
-      if (currentVersion !== input.version) {
-        throw new APIError(
-          409,
-          'The annual plan was changed somewhere else. Reload it and try again.',
-          'ANNUAL_PLAN_VERSION_CONFLICT'
-        );
-      }
+      if (currentVersion !== input.version) throw versionConflict();
 
       const savedPlans = await db.category_annual_plans.findMany({
         where: { users_user_id: userId, year },
@@ -765,7 +765,19 @@ class AnnualPlanService {
           updated_timestamp: BigInt(DateTimeUtils.getCurrentUnixTimestamp()),
         },
       });
-    }, dbClient);
+    }, dbClient).catch((err) => {
+      // Two saves of the same year at once: the database refuses the second one's locked read
+      // ("record has changed"), which means the same as a version conflict
+      const adapterError = err?.meta?.driverAdapterError;
+      if (
+        err?.code === 'P2034' ||
+        adapterError?.cause?.kind === 'TransactionWriteConflict' ||
+        String(adapterError?.message).includes('TransactionWriteConflict')
+      ) {
+        throw versionConflict();
+      }
+      throw err;
+    });
     return AnnualPlanService.getConfig(userId, year);
   }
 

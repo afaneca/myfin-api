@@ -65,16 +65,22 @@ export type YearPlanUpdate = {
 /**
  * Applies `change` to the current configuration of `year` and saves it. When someone else saved in
  * between (version conflict), reads again and retries once.
+ *
+ * `check` runs on every attempt after the configuration is read and before it is saved, so what it
+ * checks (such as the money a category has available) is based on that version or a newer one;
+ * the save is guarded by the version read, so a change in between makes it retry and check again.
  */
 export const updateYearPlan = async (
   ctx: ToolContext,
   year: number,
-  change: (draft: YearPlanPayload, current: Json) => void
+  change: (draft: YearPlanPayload, current: Json) => void,
+  check?: () => Promise<void>
 ): Promise<YearPlanUpdate> => {
   for (let attempt = 1; ; attempt++) {
     const before = await ctx.api.call<Json>('GET /budgets/annual/:year/config', {
       params: { year },
     });
+    if (check) await check();
     const draft = toYearPlanPayload(before);
     change(draft, before);
     try {
