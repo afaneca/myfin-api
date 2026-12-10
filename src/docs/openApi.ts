@@ -109,6 +109,14 @@ const ROOT_INFO_RESPONSE_SCHEMA = {
   properties: {
     info: { type: 'string' },
     version: { type: 'string' },
+    commit: {
+      type: 'string',
+      description: 'Short commit hash, present on deploys that write build-info.json.',
+    },
+    buildDate: {
+      type: 'string',
+      description: 'Deploy date (YYYY-MM-DD), present on deploys that write build-info.json.',
+    },
   },
   required: ['info', 'version'],
   type: 'object',

@@ -2,6 +2,7 @@ node_modules
 .vscode
 .env
 dist
+build-info.json
 coverage
 src/generated/prisma
 
