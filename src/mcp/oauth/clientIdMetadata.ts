@@ -1,4 +1,5 @@
 import { lookup as dnsLookup } from 'node:dns';
+import type { IncomingMessage } from 'node:http';
 import https from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import { isAllowedRedirectUri } from './redirectUris.js';
@@ -154,63 +155,97 @@ const safeLookup: typeof dnsLookup = ((hostname, options, callback) => {
   });
 }) as typeof dnsLookup;
 
-const httpsFetchJson: Fetcher = (clientId) =>
-  new Promise((resolve, reject) => {
-    const url = new URL(clientId);
-    const host = url.hostname.replace(/^\[|\]$/g, '');
-    if (isIP(host) && isNonPublicAddress(host)) {
-      reject(new ClientMetadataError('Refusing to fetch from a non-public address.'));
-      return;
-    }
-    const request = https.request(
-      url,
-      {
-        method: 'GET',
-        headers: { accept: 'application/json', 'user-agent': 'MyFin-API' },
-        lookup: safeLookup,
-        timeout: CIMD_TIMEOUT_MS,
-      },
-      (response) => {
-        if (response.statusCode !== 200) {
-          response.resume();
-          reject(new ClientMetadataError(`Client metadata fetch returned ${response.statusCode}.`));
-          return;
+type FetchOptions = {
+  /** https.request, or http.request in tests. */
+  request: typeof https.request;
+  /** Total time for connecting, the response and its whole body. */
+  deadlineMs: number;
+  /** Refuse non-public addresses. Only tests against a local server turn this off. */
+  publicOnly: boolean;
+};
+
+/**
+ * Fetches a JSON document with one absolute deadline (a slow server can't keep the request open by
+ * sending a byte now and then), at most CIMD_MAX_BYTES of body, and closes any response it doesn't
+ * use.
+ */
+export const createJsonFetcher =
+  (options: FetchOptions): Fetcher =>
+  (clientId) =>
+    new Promise((resolve, reject) => {
+      const url = new URL(clientId);
+      const host = url.hostname.replace(/^\[|\]$/g, '');
+      if (options.publicOnly && isIP(host) && isNonPublicAddress(host)) {
+        reject(new ClientMetadataError('Refusing to fetch from a non-public address.'));
+        return;
+      }
+      let finished = false;
+      let response: IncomingMessage | undefined;
+      const finish = (error: Error | null, value?: unknown) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(deadline);
+        if (error) {
+          response?.destroy();
+          request.destroy();
+          reject(error);
+        } else {
+          resolve(value);
         }
-        const declared = Number(response.headers['content-length']);
-        if (Number.isFinite(declared) && declared > CIMD_MAX_BYTES) {
-          response.destroy();
-          reject(new ClientMetadataError('Client metadata document is too large.'));
-          return;
-        }
-        const chunks: Buffer[] = [];
-        let size = 0;
-        response.on('data', (chunk: Buffer) => {
-          size += chunk.length;
-          if (size > CIMD_MAX_BYTES) {
-            response.destroy();
-            reject(new ClientMetadataError('Client metadata document is too large.'));
+      };
+      const deadline = setTimeout(
+        () => finish(new ClientMetadataError('Client metadata fetch timed out.')),
+        options.deadlineMs
+      );
+      const request = options.request(
+        url,
+        {
+          method: 'GET',
+          headers: { accept: 'application/json', 'user-agent': 'MyFin-API' },
+          ...(options.publicOnly ? { lookup: safeLookup } : {}),
+        },
+        (res) => {
+          response = res;
+          if (res.statusCode !== 200) {
+            finish(new ClientMetadataError(`Client metadata fetch returned ${res.statusCode}.`));
             return;
           }
-          chunks.push(chunk);
-        });
-        response.on('end', () => {
-          try {
-            resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-          } catch {
-            reject(new ClientMetadataError('Client metadata document is not valid JSON.'));
+          const declared = Number(res.headers['content-length']);
+          if (Number.isFinite(declared) && declared > CIMD_MAX_BYTES) {
+            finish(new ClientMetadataError('Client metadata document is too large.'));
+            return;
           }
-        });
-        response.on('error', reject);
-      }
-    );
-    request.on('timeout', () => {
-      request.destroy(new ClientMetadataError('Client metadata fetch timed out.'));
+          const chunks: Buffer[] = [];
+          let size = 0;
+          res.on('data', (chunk: Buffer) => {
+            size += chunk.length;
+            if (size > CIMD_MAX_BYTES) {
+              finish(new ClientMetadataError('Client metadata document is too large.'));
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on('end', () => {
+            try {
+              finish(null, JSON.parse(Buffer.concat(chunks).toString('utf8')));
+            } catch {
+              finish(new ClientMetadataError('Client metadata document is not valid JSON.'));
+            }
+          });
+          res.on('error', (err) => finish(new ClientMetadataError(err.message)));
+        }
+      );
+      request.on('error', (err) =>
+        finish(err instanceof ClientMetadataError ? err : new ClientMetadataError(err.message))
+      );
+      request.end();
     });
-    request.on('error', (err) =>
-      reject(err instanceof ClientMetadataError ? err : new ClientMetadataError(err.message))
-    );
-    request.end();
-  });
+
+const httpsFetchJson = createJsonFetcher({
+  request: https.request,
+  deadlineMs: CIMD_TIMEOUT_MS,
+  publicOnly: true,
+});
 
 let fetcher: Fetcher = httpsFetchJson;
 const cache = new Map<string, { value: ClientMetadata; expiresAt: number }>();

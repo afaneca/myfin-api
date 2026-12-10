@@ -1,5 +1,14 @@
+import http, {
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+  createServer,
+} from 'node:http';
+import type { AddressInfo, Socket } from 'node:net';
 import { afterEach, describe, expect, test } from 'vitest';
 import {
+  CIMD_MAX_BYTES,
+  createJsonFetcher,
   fetchClientMetadata,
   isClientIdMetadataUrl,
   isNonPublicAddress,
@@ -124,5 +133,103 @@ describe('fetching client metadata', () => {
     await expect(fetchClientMetadata('https://localhost/metadata.json')).rejects.toThrow(
       /non-public/
     );
+  });
+});
+
+describe('fetch deadline and response handling', () => {
+  type Handler = (req: IncomingMessage, res: ServerResponse) => void;
+  const servers: Server[] = [];
+  const sockets = new Set<Socket>();
+
+  const serve = async (handler: Handler) => {
+    const server = createServer(handler);
+    server.on('connection', (socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}/metadata.json`;
+  };
+
+  const fetchJson = createJsonFetcher({
+    request: http.request,
+    deadlineMs: 300,
+    publicOnly: false,
+  });
+
+  /** Waits until the server has seen every client connection close. */
+  const connectionsClosed = async () => {
+    for (let i = 0; i < 50 && sockets.size > 0; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return sockets.size === 0;
+  };
+
+  afterEach(async () => {
+    for (const socket of sockets) socket.destroy();
+    await Promise.all(servers.splice(0).map((s) => new Promise((resolve) => s.close(resolve))));
+  });
+
+  test('reads a normal document', async () => {
+    const url = await serve((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
+    });
+    await expect(fetchJson(url)).resolves.toEqual({ ok: true });
+  });
+
+  test('a body that keeps dripping is cut off at the total deadline', async () => {
+    let timer: NodeJS.Timeout | undefined;
+    const url = await serve((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.write('{"a":"');
+      // One byte every 50ms never trips an inactivity timeout, and would take 10s in all
+      let left = 200;
+      timer = setInterval(() => {
+        if (left-- <= 0) {
+          clearInterval(timer);
+          res.end('"}');
+        } else {
+          res.write('x');
+        }
+      }, 50);
+    });
+    const started = Date.now();
+    await expect(fetchJson(url)).rejects.toThrow('timed out');
+    expect(Date.now() - started).toBeLessThan(1500);
+    expect(await connectionsClosed()).toBe(true);
+    clearInterval(timer);
+  });
+
+  test('a server that never answers is cut off at the deadline', async () => {
+    const url = await serve(() => undefined);
+    await expect(fetchJson(url)).rejects.toThrow('timed out');
+    expect(await connectionsClosed()).toBe(true);
+  });
+
+  test('a non-200 response is closed without reading its body', async () => {
+    let written = 0;
+    const url = await serve((_req, res) => {
+      res.writeHead(404, { 'content-type': 'text/plain' });
+      const timer = setInterval(() => {
+        written += 1024;
+        if (!res.write(Buffer.alloc(1024))) clearInterval(timer);
+      }, 5);
+      res.on('close', () => clearInterval(timer));
+    });
+    await expect(fetchJson(url)).rejects.toThrow('returned 404');
+    expect(await connectionsClosed()).toBe(true);
+    expect(written).toBeLessThan(64 * 1024);
+  });
+
+  test('the size limit applies without a content-length header', async () => {
+    const url = await serve((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.write(`{"a":"${'x'.repeat(CIMD_MAX_BYTES)}`);
+      res.end('"}');
+    });
+    await expect(fetchJson(url)).rejects.toThrow('too large');
+    expect(await connectionsClosed()).toBe(true);
   });
 });
