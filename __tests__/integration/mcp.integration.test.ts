@@ -1482,3 +1482,63 @@ describe('Origin checks on /mcp', () => {
     expect(other.status).toBe(200);
   });
 });
+
+describe('refresh with a narrower scope', () => {
+  const refresh = (clientId: string, refreshToken: string, scope?: string) =>
+    tokenRequest({
+      grant_type: 'refresh_token',
+      refresh_token: refreshToken,
+      client_id: clientId,
+      ...(scope === undefined ? {} : { scope }),
+    });
+
+  test('a full connection refreshed for read gets a read-only token', async () => {
+    const { session } = await createUser('mcp-narrow');
+    await enableMcp(session);
+    const { clientId, tokens } = await connectApp(session, true);
+    expect(tokens.scope).toBe('read write');
+
+    // Asking for more than the grant has is refused, and the refresh token stays usable
+    const tooMuch = await refresh(clientId, tokens.refresh_token, 'read write admin');
+    expect(tooMuch.status).toBe(400);
+    expect((await tooMuch.json()).error).toBe('invalid_scope');
+
+    const narrowed = await refresh(clientId, tokens.refresh_token, 'read');
+    expect(narrowed.status).toBe(200);
+    const readTokens = await narrowed.json();
+    expect(readTokens.scope).toBe('read');
+    const client = await mcpClient(readTokens.access_token);
+    const names = (await client.listTools()).tools.map((t) => t.name);
+    for (const name of WRITE_TOOLS) expect(names).not.toContain(name);
+    await client.close();
+    const call = await postMcp(readTokens.access_token, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'create_tag', arguments: { name: 'nope' } },
+    });
+    expect(call.status).toBe(403);
+
+    // The refresh token keeps the grant's scopes: refreshing without a scope gives full access again
+    const full = await refresh(clientId, readTokens.refresh_token);
+    const fullTokens = await full.json();
+    expect(fullTokens.scope).toBe('read write');
+    const fullClient = await mcpClient(fullTokens.access_token);
+    expect((await fullClient.listTools()).tools.map((t) => t.name)).toEqual(
+      expect.arrayContaining(WRITE_TOOLS)
+    );
+    await fullClient.close();
+  });
+
+  test('a read-only connection asking for write is refused without losing its refresh token', async () => {
+    const { session } = await createUser('mcp-narrow-ro');
+    await enableMcp(session);
+    const { clientId, tokens } = await connectApp(session, false);
+    const refused = await refresh(clientId, tokens.refresh_token, 'read write');
+    expect(refused.status).toBe(400);
+    expect((await refused.json()).error).toBe('invalid_scope');
+    const ok = await refresh(clientId, tokens.refresh_token, 'read');
+    expect(ok.status).toBe(200);
+    expect((await ok.json()).scope).toBe('read');
+  });
+});

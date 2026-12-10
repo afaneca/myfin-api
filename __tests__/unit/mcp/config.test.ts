@@ -71,3 +71,14 @@ describe('MCP config', () => {
     expect(loadMcpConfig()).toMatchObject({ enabled: false, missing: [] });
   });
 });
+
+describe('effective access mode of a token', () => {
+  test('is the grant mode narrowed by the token scope', async () => {
+    const { effectiveAccessMode } = await import('../../../src/services/mcpAuthService.js');
+    expect(effectiveAccessMode('full', null)).toBe('full');
+    expect(effectiveAccessMode('full', 'read write')).toBe('full');
+    expect(effectiveAccessMode('full', 'read')).toBe('read_only');
+    expect(effectiveAccessMode('read_only', null)).toBe('read_only');
+    expect(effectiveAccessMode('read_only', 'read write')).toBe('read_only');
+  });
+});

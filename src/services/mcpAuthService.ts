@@ -1,6 +1,6 @@
 import { prisma } from '../config/prisma.js';
-import type { Prisma } from '../generated/prisma/client.js';
 import APIError from '../errorHandling/apiError.js';
+import type { Prisma } from '../generated/prisma/client.js';
 import {
   ACCESS_TOKEN_TTL_SECONDS,
   AUTH_CODE_TTL_SECONDS,
@@ -74,6 +74,19 @@ const isExpectedResource = (value: unknown) =>
   normalizeResource(value) === normalizeResource(getMcpConfig().resource);
 
 const scopesFor = (mode: McpAccessMode) => (mode === 'full' ? ['read', 'write'] : ['read']);
+
+/**
+ * What an access token may do: its grant's current access mode, narrowed by the scope the token
+ * was issued with (if any). Turning a grant to read only always wins.
+ */
+export const effectiveAccessMode = (
+  grantMode: McpAccessMode,
+  tokenScope: string | null
+): McpAccessMode => {
+  if (grantMode !== 'full') return 'read_only';
+  if (tokenScope === null) return 'full';
+  return tokenScope.split(' ').includes('write') ? 'full' : 'read_only';
+};
 
 type Tx = Prisma.TransactionClient;
 
@@ -168,6 +181,8 @@ const registerClient = async (metadata: Record<string, unknown>) => {
 };
 
 // AUTHORIZATION
+
+const MCP_SCOPE_ORDER = ['read', 'write'];
 
 const parseScope = (scope: unknown): string[] => {
   if (scope === undefined || scope === null || scope === '') return ['read'];
@@ -276,11 +291,16 @@ const denyAuthorization = async (params: Record<string, unknown>) => {
 
 // TOKENS
 
+/**
+ * Issues an access and a refresh token. `narrowedScope` limits the access token to fewer scopes
+ * than the grant has (refresh with a scope); the refresh token always keeps the grant's scopes.
+ */
 const issueTokenPair = async (
   tx: Tx,
   grantId: bigint,
   accessMode: McpAccessMode,
-  resource: string
+  resource: string,
+  narrowedScope?: string[]
 ) => {
   const accessToken = generateOpaqueToken('access');
   const refreshToken = generateOpaqueToken('refresh');
@@ -292,6 +312,7 @@ const issueTokenPair = async (
         grant_id: grantId,
         type: 'access',
         resource,
+        scope: narrowedScope ? narrowedScope.join(' ') : null,
         expires_timestamp: issuedAt + ACCESS_TOKEN_TTL_SECONDS,
         created_timestamp: issuedAt,
       },
@@ -310,7 +331,7 @@ const issueTokenPair = async (
     token_type: 'Bearer',
     expires_in: ACCESS_TOKEN_TTL_SECONDS,
     refresh_token: refreshToken,
-    scope: scopesFor(accessMode).join(' '),
+    scope: (narrowedScope ?? scopesFor(accessMode)).join(' '),
   };
 };
 
@@ -414,7 +435,20 @@ const refreshAccessToken = async (params: Record<string, unknown>) => {
     throw new OAuthFlowError('invalid_grant', 'Refresh token was issued to another client.');
   }
   checkTokenRequestResource(params.resource, token.resource);
-  if (params.scope !== undefined) parseScope(params.scope);
+  // RFC 6749 section 6: a refresh may ask for fewer scopes, never more. Checked before the refresh
+  // token is used up, so a refused request leaves it valid.
+  let narrowedScope: string[] | undefined;
+  if (params.scope !== undefined && params.scope !== '') {
+    const requested = parseScope(params.scope);
+    const granted = scopesFor(token.grant.access_mode as McpAccessMode);
+    if (!requested.every((scope) => granted.includes(scope))) {
+      throw new OAuthFlowError(
+        'invalid_scope',
+        `This connection only has these scopes: ${granted.join(' ')}.`
+      );
+    }
+    narrowedScope = MCP_SCOPE_ORDER.filter((scope) => requested.includes(scope));
+  }
 
   const result = await withUserMcpLock(token.grant.users_user_id, async (tx, enabled) => {
     const claimed = await tx.mcp_tokens.updateMany({
@@ -429,7 +463,12 @@ const refreshAccessToken = async (params: Record<string, unknown>) => {
       throw new OAuthFlowError('invalid_grant', 'Invalid refresh token.');
     }
     const accessMode = grant.access_mode as McpAccessMode;
-    return { tokens: await issueTokenPair(tx, token.grant_id, accessMode, token.resource) };
+    // The grant may have been narrowed since the checks above
+    const kept = narrowedScope?.filter((s) => scopesFor(accessMode).includes(s));
+    const scope = kept && kept.length === 0 ? ['read'] : kept;
+    return {
+      tokens: await issueTokenPair(tx, token.grant_id, accessMode, token.resource, scope),
+    };
   });
   if ('reused' in result) {
     await revokeGrantById(token.grant_id);
@@ -485,7 +524,7 @@ const verifyAccessToken = async (token: string): Promise<VerifiedMcpToken | null
     userId: grant.users_user_id,
     grantId: grant.grant_id,
     grantName: grant.name,
-    accessMode: grant.access_mode as McpAccessMode,
+    accessMode: effectiveAccessMode(grant.access_mode as McpAccessMode, record.scope),
     clientId: grant.client_id ?? `manual-token-${grant.grant_id}`,
     // Manual tokens never expire; report a near-future expiry so the bearer gate accepts them.
     expiresAt:

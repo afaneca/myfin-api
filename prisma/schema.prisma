@@ -462,6 +462,8 @@ model mcp_tokens {
   expires_timestamp  BigInt?
   created_timestamp  BigInt     @default(0)
   consumed_timestamp BigInt?
+  /// Scopes an access token was narrowed to at refresh, space-separated. Null means every scope of the grant.
+  scope              String?    @db.VarChar(32)
   grant              mcp_grants @relation(fields: [grant_id], references: [grant_id], onDelete: Cascade, onUpdate: NoAction, map: "mcp_tokens_grant_id_fk")
 
   @@index([grant_id], map: "mcp_tokens_grant_idx")
