@@ -318,8 +318,18 @@ const detectDuplicates = async (
 
 const toCents = (value: number) => Math.round(value * 100);
 
-/** Last second of a YYYY-MM-DD day in UTC, the timezone row dates are stored in. */
-const endOfDay = (date: string) => dateToTimestamp(date) + 12 * 60 * 60 - 1;
+/**
+ * The last moment that still belongs to a YYYY-MM-DD day, for both MyFin's transactions and the
+ * rows: noon UTC, inclusive. Rows are stored at noon UTC of their day. The web app stores a day at
+ * the user's local midnight, which is up to 12 hours either side of 00:00 UTC (from 12:00 UTC the
+ * day before to 12:00 UTC that day for UTC+12 to UTC-12), so it lands on or before noon of the same
+ * day and after noon of the day before. A UTC end of day would count the next day's transactions
+ * of anyone east of UTC, such as Lisbon in summer.
+ */
+export const dayCutoff = (date: string) => dateToTimestamp(date);
+
+/** Whether a stored timestamp belongs to that day or an earlier one. */
+export const onOrBefore = (timestamp: number, date: string) => timestamp <= dayCutoff(date);
 
 /** What a row does to an account's balance, in cents: money out of it counts down, into it up. */
 export const rowEffectCents = (
@@ -359,8 +369,9 @@ export const compareWithBank = (
   bankDate: string | undefined,
   later: LaterTransactions
 ) => {
-  const cutoff = bankDate ? endOfDay(bankDate) : Number.POSITIVE_INFINITY;
-  const counted = toImport.filter((row) => row.dateTimestamp <= cutoff);
+  const counted = bankDate
+    ? toImport.filter((row) => onOrBefore(row.dateTimestamp, bankDate))
+    : toImport;
   const myfinCents =
     account.currentCents -
     (bankDate ? later.effectCents : 0) +
@@ -419,7 +430,7 @@ const loadBalances = async (
   }));
 };
 
-/** The account's transactions dated after the end of that day, and what they add up to. */
+/** The account's transactions dated after that day, and what they add up to. */
 const loadLater = async (
   userId: bigint,
   accountId: number,
@@ -428,7 +439,8 @@ const loadLater = async (
 ): Promise<LaterTransactions> => {
   if (!date) return { effectCents: 0, count: 0 };
   const account = BigInt(accountId);
-  const after = { gt: endOfDay(date) };
+  // The opposite of onOrBefore, so every transaction is on exactly one side
+  const after = { gt: dayCutoff(date) };
   const owned = { users_user_id: userId };
   const [incoming, outgoing] = await Promise.all([
     dbClient.transactions.aggregate({

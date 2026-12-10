@@ -1349,6 +1349,30 @@ describe('MCP transaction import', () => {
     expect(dated.bank_check.summary).toContain('the bank shows 5 less than MyFin');
     expect(dated.bank_check.notes.join(' ')).toContain('1 MyFin transaction(s) dated after');
 
+    // Entered in the web app in Lisbon for Aug 11: stored at local midnight, 23:00 UTC on Aug 10
+    const nextDay = (
+      await result(client, 'create_transaction', {
+        type: 'expense',
+        amount: 7,
+        date: '2026-08-11',
+        description: 'Next day',
+        account_from_id: accountId,
+      })
+    ).transaction;
+    await prisma.transactions.update({
+      where: { transaction_id: BigInt(nextDay.transaction_id) },
+      data: { date_timestamp: Date.UTC(2026, 7, 10, 23) / 1000 },
+    });
+    const boundary = await result(client, 'preview_transaction_import', {
+      account_id: accountId,
+      rows,
+      bank_balance: 980.1,
+      bank_balance_date: '2026-08-10',
+    });
+    expect(boundary.bank_check).toMatchObject({ myfin_balance: 980.1, status: 'matches' });
+    expect(boundary.bank_check.notes.join(' ')).toContain('2 MyFin transaction(s) dated after');
+    await result(client, 'delete_transaction', { transaction_id: nextDay.transaction_id });
+
     const refused = await callTool(client, 'preview_transaction_import', {
       account_id: accountId,
       rows,

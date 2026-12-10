@@ -7,8 +7,10 @@ import {
   MAX_IMPORT_ROWS,
   type PlannedRow,
   compareWithBank,
+  dayCutoff,
   findDuplicates,
   importInputSchema,
+  onOrBefore,
   planRow,
   projectBalances,
   rowAccounts,
@@ -362,6 +364,35 @@ describe('balance check', () => {
     expect(check).toMatchObject({ as_of: '2026-12-01', myfin_balance: 965, status: 'matches' });
     expect(check.notes.join(' ')).toContain('3 MyFin transaction(s) dated after 2026-12-01');
     expect(check.notes.join(' ')).toContain('1 row(s) dated after 2026-12-01');
+  });
+
+  test('a day is cut off the same way for stored transactions and rows', () => {
+    const at = (day: number, hour: number) => Date.UTC(2026, 6, day, hour) / 1000;
+    const day = '2026-07-10';
+    expect(dayCutoff(day)).toBe(at(10, 12));
+    // Rows and MCP transactions are stored at noon UTC of their day
+    expect(onOrBefore(dateToTimestamp('2026-07-09'), day)).toBe(true);
+    expect(onOrBefore(dateToTimestamp(day), day)).toBe(true);
+    expect(onOrBefore(dateToTimestamp('2026-07-11'), day)).toBe(false);
+    // The web app stores the user's local midnight: Jul 10 in Lisbon (UTC+1) and New York (UTC-4)
+    expect(onOrBefore(at(9, 23), day)).toBe(true);
+    expect(onOrBefore(at(10, 4), day)).toBe(true);
+    // Jul 11 at local midnight is still Jul 10 in UTC for Lisbon, but it is the next day
+    expect(onOrBefore(at(10, 23), day)).toBe(false);
+    expect(onOrBefore(at(11, 4), day)).toBe(false);
+    // The far ends: UTC-12 and UTC+11
+    expect(onOrBefore(at(10, 12), day)).toBe(true);
+    expect(onOrBefore(at(10, 13), day)).toBe(false);
+  });
+
+  test('rows on the bank balance day count, rows the day after do not', () => {
+    const rows = [
+      planned(0, { date: '2026-07-10', amount: 1 }),
+      planned(1, { date: '2026-07-11', amount: 2 }),
+    ];
+    const check = compareWithBank(account, rows, 999, '2026-07-10', none);
+    expect(check).toMatchObject({ myfin_balance: 999, status: 'matches' });
+    expect(check.notes).toEqual([expect.stringContaining('1 row(s) dated after 2026-07-10')]);
   });
 
   test('without a date it says the comparison includes every transaction', () => {
