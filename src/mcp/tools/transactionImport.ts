@@ -60,6 +60,15 @@ const rowSchema = z.object({
 
 export type ImportRow = z.infer<typeof rowSchema>;
 
+export const isTimeZone = (zone: string) => {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: zone });
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 export const importInputSchema = z.object({
   account_id: idSchema.describe('The account the rows come from (see list_accounts)'),
   rows: z.array(rowSchema).min(1).max(MAX_IMPORT_ROWS),
@@ -76,6 +85,13 @@ export const importInputSchema = z.object({
     .optional()
     .describe(
       'The day that balance is for, if known (YYYY-MM-DD). Leave out when it is the current balance'
+    ),
+  timezone: z
+    .string()
+    .refine(isTimeZone, { message: 'Use an IANA timezone name, such as Europe/Lisbon' })
+    .optional()
+    .describe(
+      "The user's IANA timezone (e.g. Europe/Lisbon), when known: it decides which day a stored transaction falls on. Defaults to the server's"
     ),
 });
 
@@ -318,18 +334,37 @@ const detectDuplicates = async (
 
 const toCents = (value: number) => Math.round(value * 100);
 
-/**
- * The last moment that still belongs to a YYYY-MM-DD day, for both MyFin's transactions and the
- * rows: noon UTC, inclusive. Rows are stored at noon UTC of their day. The web app stores a day at
- * the user's local midnight, which is up to 12 hours either side of 00:00 UTC (from 12:00 UTC the
- * day before to 12:00 UTC that day for UTC+12 to UTC-12), so it lands on or before noon of the same
- * day and after noon of the day before. A UTC end of day would count the next day's transactions
- * of anyone east of UTC, such as Lisbon in summer.
+/*
+ * How MyFin keeps balances (AccountService.recalculateBalanceForAccountIncrementally):
+ * - An account has no opening balance: its balance is the sum of its transactions, starting at 0.
+ * - Expenses, and transfers out of the account, count negative; everything else positive.
+ * - accounts.current_balance is recalculated on every write from the transaction's date up to
+ *   "now + 1 second" at that moment, so it leaves out transactions dated in the future. It isn't
+ *   recalculated when time passes, so it can also miss future-dated ones that are now past.
+ * Days: the web app stores a picked date at 09:00 UTC (imports keep a time given in the file, read
+ * as UTC), MCP at 12:00 UTC, and the web app shows a stored time on the browser's local day; the
+ * API groups by month in the server's timezone. So the day a transaction falls on depends on a
+ * timezone, which the app can pass (the user's), defaulting to the server's TZ and then UTC.
+ *
+ * The bank check therefore never starts from current_balance: it adds up the account's stored
+ * transactions itself, with the same sign rules, up to a cutoff, then adds the rows that will be
+ * imported up to the same cutoff.
  */
-export const dayCutoff = (date: string) => dateToTimestamp(date);
 
-/** Whether a stored timestamp belongs to that day or an earlier one. */
-export const onOrBefore = (timestamp: number, date: string) => timestamp <= dayCutoff(date);
+/** A stored transaction as the balance needs it, amount in cents. */
+export type StoredTransaction = {
+  dateTimestamp: number;
+  amountCents: number;
+  type: string;
+  accountFromId: number | null;
+  accountToId: number | null;
+};
+
+/** The same rule as MyFin's balance recalculation. */
+export const storedEffectCents = (accountId: number, trx: StoredTransaction) =>
+  trx.type === 'E' || (trx.type === 'T' && trx.accountFromId === accountId)
+    ? -trx.amountCents
+    : trx.amountCents;
 
 /** What a row does to an account's balance, in cents: money out of it counts down, into it up. */
 export const rowEffectCents = (
@@ -339,79 +374,149 @@ export const rowEffectCents = (
   (row.accountToId === accountId ? toCents(row.amount) : 0) -
   (row.accountFromId === accountId ? toCents(row.amount) : 0);
 
+/** The server's timezone (TZ), else UTC. */
+export const defaultTimeZone = () =>
+  process.env.TZ && isTimeZone(process.env.TZ) ? process.env.TZ : 'UTC';
+
+/** Seconds the zone is ahead of UTC at that moment. */
+const zoneOffset = (unixSeconds: number, zone: string) => {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-US', {
+      timeZone: zone,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    })
+      .formatToParts(new Date(unixSeconds * 1000))
+      .map((part) => [part.type, part.value])
+  );
+  const asUtc =
+    Date.UTC(
+      Number(parts.year),
+      Number(parts.month) - 1,
+      Number(parts.day),
+      Number(parts.hour),
+      Number(parts.minute),
+      Number(parts.second)
+    ) / 1000;
+  return asUtc - unixSeconds;
+};
+
+/**
+ * The first moment of a YYYY-MM-DD day in a timezone, as unix seconds. Twice, because the offset
+ * at the guess can differ from the one at the answer around a daylight saving change.
+ */
+export const startOfDay = (date: string, zone: string) => {
+  const [year, month, day] = date.split('-').map(Number);
+  const wall = Date.UTC(year, month - 1, day) / 1000;
+  const first = wall - zoneOffset(wall, zone);
+  return wall - zoneOffset(first, zone);
+};
+
+const nextDate = (date: string) => isoDate(dateToTimestamp(date) + 24 * 60 * 60) as string;
+
+/** The last second that belongs to that day in that timezone. */
+export const endOfDay = (date: string, zone: string) => startOfDay(nextDate(date), zone) - 1;
+
+/**
+ * The account's balance from its stored transactions up to a moment (inclusive), in cents, and
+ * how many it left out because they come later.
+ */
+export const balanceUntil = (accountId: number, stored: StoredTransaction[], until: number) => {
+  let cents = 0;
+  let later = 0;
+  for (const trx of stored) {
+    if (trx.dateTimestamp <= until) cents += storedEffectCents(accountId, trx);
+    else later++;
+  }
+  return { cents, later };
+};
+
+/** Rows count from their own date; without one, from when MyFin would count them (up to now). */
+const rowCounts = (row: PlannedRow, bankDate: string | undefined, now: number) =>
+  bankDate ? row.date <= bankDate : row.dateTimestamp <= now + 1;
+
 export type AccountBalance = { accountId: number; name: string; currentCents: number };
 
-/** MyFin transactions of the imported account dated after the bank balance's day. */
-export type LaterTransactions = { effectCents: number; count: number };
-
-/** Each touched account's balance now, what the rows to import change, and the result. */
-export const projectBalances = (accounts: AccountBalance[], toImport: PlannedRow[]) =>
+/**
+ * Each touched account's balance as MyFin shows it, what the rows to import change and the result.
+ * Like MyFin's own balance, rows dated after now don't count yet.
+ */
+export const projectBalances = (accounts: AccountBalance[], toImport: PlannedRow[], now: number) =>
   accounts.map((account) => {
-    const change = toImport.reduce((sum, row) => sum + rowEffectCents(account.accountId, row), 0);
+    const counted = toImport.filter((row) => rowCounts(row, undefined, now));
+    const change = counted.reduce((sum, row) => sum + rowEffectCents(account.accountId, row), 0);
+    const future = toImport.length - counted.length;
     return {
       account_id: account.accountId,
       name: account.name,
       current_balance: account.currentCents / 100,
       change: change / 100,
       projected_balance: (account.currentCents + change) / 100,
+      ...(future
+        ? { note: `${future} row(s) dated in the future count once their date has passed.` }
+        : {}),
     };
   });
 
 /**
  * Compares the imported account's balance in MyFin, with the rows to import added, to the one the
- * bank shows. With a date, both sides stop at the end of that day: MyFin transactions and rows
- * dated later are left out, so the comparison is like for like. All maths is in cents.
+ * bank shows. With a date, everything up to the end of that day in the timezone counts; without
+ * one, everything up to now, as in MyFin's own balance. All maths is in cents.
  */
-export const compareWithBank = (
-  account: AccountBalance,
-  toImport: PlannedRow[],
-  bankBalance: number,
-  bankDate: string | undefined,
-  later: LaterTransactions
-) => {
-  const counted = bankDate
-    ? toImport.filter((row) => onOrBefore(row.dateTimestamp, bankDate))
-    : toImport;
+export const compareWithBank = (input: {
+  accountId: number;
+  name: string;
+  stored: StoredTransaction[];
+  toImport: PlannedRow[];
+  bankBalance: number;
+  bankDate?: string;
+  timeZone: string;
+  now: number;
+}) => {
+  const { accountId, name, stored, toImport, bankBalance, bankDate, timeZone, now } = input;
+  const until = bankDate ? endOfDay(bankDate, timeZone) : now + 1;
+  const myfin = balanceUntil(accountId, stored, until);
+  const counted = toImport.filter((row) => rowCounts(row, bankDate, now));
   const myfinCents =
-    account.currentCents -
-    (bankDate ? later.effectCents : 0) +
-    counted.reduce((sum, row) => sum + rowEffectCents(account.accountId, row), 0);
-  const discrepancyCents = toCents(bankBalance) - myfinCents;
+    myfin.cents + counted.reduce((sum, row) => sum + rowEffectCents(accountId, row), 0);
+  const bankCents = toCents(bankBalance);
+  const discrepancyCents = bankCents - myfinCents;
+  const after = bankDate ? `after ${bankDate}` : 'in the future';
   const notes: string[] = [];
-  if (bankDate && later.count) {
+  if (myfin.later) {
     notes.push(
-      `${later.count} MyFin transaction(s) dated after ${bankDate} are left out of this comparison.`
+      `${myfin.later} MyFin transaction(s) dated ${after} are left out of this comparison.`
     );
   }
   if (counted.length < toImport.length) {
     notes.push(
-      `${toImport.length - counted.length} row(s) dated after ${bankDate} are left out of this comparison.`
+      `${toImport.length - counted.length} row(s) dated ${after} are left out of this comparison.`
     );
   }
-  if (!bankDate) {
-    notes.push(
-      "No bank_balance_date was given, so this compares with MyFin's balance including every transaction, also future-dated ones."
-    );
-  }
-  const when = bankDate ? `at the end of ${bankDate}` : 'now';
-  const myfin = myfinCents / 100;
-  const difference = Math.abs(discrepancyCents) / 100;
+  const when = bankDate ? `at the end of ${bankDate} (${timeZone})` : 'now';
+  const shown = myfinCents / 100;
   return {
-    account_id: account.accountId,
+    account_id: accountId,
     as_of: bankDate ?? null,
-    bank_balance: toCents(bankBalance) / 100,
-    myfin_balance: myfin,
+    timezone: timeZone,
+    bank_balance: bankCents / 100,
+    myfin_balance: shown,
     discrepancy: discrepancyCents / 100,
     status: discrepancyCents === 0 ? 'matches' : 'differs',
     summary:
       discrepancyCents === 0
-        ? `${account.name} ${when}: MyFin's balance matches the bank (${myfin}).`
-        : `${account.name} ${when}: the bank shows ${difference} ${discrepancyCents > 0 ? 'more' : 'less'} than MyFin (${toCents(bankBalance) / 100} vs ${myfin}).`,
+        ? `${name} ${when}: MyFin's balance matches the bank (${shown}).`
+        : `${name} ${when}: the bank shows ${Math.abs(discrepancyCents) / 100} ${discrepancyCents > 0 ? 'more' : 'less'} than MyFin (${bankCents / 100} vs ${shown}).`,
     notes,
   };
 };
 
-/** Current balances of the accounts, as MyFin keeps them (accounts.current_balance). */
+/** Current balances of the accounts, as MyFin shows them (accounts.current_balance). */
 const loadBalances = async (
   userId: bigint,
   accountIds: number[],
@@ -430,42 +535,41 @@ const loadBalances = async (
   }));
 };
 
-/** The account's transactions dated after that day, and what they add up to. */
-const loadLater = async (
+/** Every transaction of one of the user's accounts, as the balance needs them. */
+export const loadStoredTransactions = async (
   userId: bigint,
   accountId: number,
-  date: string | undefined,
   dbClient: Prisma.TransactionClient = prisma
-): Promise<LaterTransactions> => {
-  if (!date) return { effectCents: 0, count: 0 };
+): Promise<StoredTransaction[]> => {
   const account = BigInt(accountId);
-  // The opposite of onOrBefore, so every transaction is on exactly one side
-  const after = { gt: dayCutoff(date) };
-  const owned = { users_user_id: userId };
-  const [incoming, outgoing] = await Promise.all([
-    dbClient.transactions.aggregate({
-      where: {
-        date_timestamp: after,
-        accounts_account_to_id: account,
-        accounts_transactions_accounts_account_to_idToaccounts: owned,
-      },
-      _sum: { amount: true },
-      _count: true,
-    }),
-    dbClient.transactions.aggregate({
-      where: {
-        date_timestamp: after,
-        accounts_account_from_id: account,
-        accounts_transactions_accounts_account_from_idToaccounts: owned,
-      },
-      _sum: { amount: true },
-      _count: true,
-    }),
-  ]);
-  return {
-    effectCents: Number(incoming._sum.amount ?? 0) - Number(outgoing._sum.amount ?? 0),
-    count: incoming._count + outgoing._count,
-  };
+  const found = await dbClient.transactions.findMany({
+    where: {
+      OR: [
+        {
+          accounts_account_from_id: account,
+          accounts_transactions_accounts_account_from_idToaccounts: { users_user_id: userId },
+        },
+        {
+          accounts_account_to_id: account,
+          accounts_transactions_accounts_account_to_idToaccounts: { users_user_id: userId },
+        },
+      ],
+    },
+    select: {
+      date_timestamp: true,
+      amount: true,
+      type: true,
+      accounts_account_from_id: true,
+      accounts_account_to_id: true,
+    },
+  });
+  return found.map((trx) => ({
+    dateTimestamp: Number(trx.date_timestamp),
+    amountCents: Number(trx.amount),
+    type: String(trx.type),
+    accountFromId: optionalId(trx.accounts_account_from_id),
+    accountToId: optionalId(trx.accounts_account_to_id),
+  }));
 };
 
 /** The bank comparison for the imported account, or null when no bank balance was given. */
@@ -478,8 +582,16 @@ const bankCheck = async (
   if (args.bank_balance === undefined) return null;
   const account = balances.find((b) => b.accountId === args.account_id);
   if (!account) return null;
-  const later = await loadLater(userId, args.account_id, args.bank_balance_date);
-  return compareWithBank(account, toImport, args.bank_balance, args.bank_balance_date, later);
+  return compareWithBank({
+    accountId: account.accountId,
+    name: account.name,
+    stored: await loadStoredTransactions(userId, account.accountId),
+    toImport,
+    bankBalance: args.bank_balance,
+    bankDate: args.bank_balance_date,
+    timeZone: args.timezone ?? defaultTimeZone(),
+    now: Math.floor(Date.now() / 1000),
+  });
 };
 
 const nameMap = (items: Json[] | undefined, idKey: string) =>
@@ -607,7 +719,7 @@ const WORKFLOW =
   "Use when the user shares a screenshot of a banking app, a statement or pasted text with several transactions: read every row yourself and pass them as structured rows. Dates must be absolute YYYY-MM-DD (turn 'today', 'yesterday' or a missing year into real dates, and ask if unsure). Amounts are always positive; type says whether money left the account (expense) or arrived (income). If it isn't clear which account the rows belong to, ask the user and use list_accounts.";
 
 const BALANCE_CHECK =
-  "If the screenshot or text shows the account's balance, or the user mentions it, pass it as bank_balance (and bank_balance_date when it is a past day's balance, such as on a statement); if none is visible you may ask the user for it, but it is optional. bank_check then compares it with MyFin's balance after the import. When it differs, tell the user the difference and the likely causes (transactions not in the screenshot, pending transactions, rows flagged as duplicates that may be new, transactions on other dates) and let them decide; never add or change transactions on your own to make the balances match.";
+  "If the screenshot or text shows the account's balance, or the user mentions it, pass it as bank_balance (and bank_balance_date when it is a past day's balance, such as on a statement, plus timezone with the user's IANA timezone when you know it); if none is visible you may ask the user for it, but it is optional. bank_check then compares it with MyFin's balance after the import. When it differs, tell the user the difference and the likely causes (transactions not in the screenshot, pending transactions, rows flagged as duplicates that may be new, transactions on other dates) and let them decide; never add or change transactions on your own to make the balances match.";
 
 const previewTransactionImport = defineTool({
   name: 'preview_transaction_import',
@@ -632,7 +744,7 @@ const previewTransactionImport = defineTool({
       to_import: toImport.length,
       possible_duplicates: rows.filter((row) => row.possible_duplicate).length,
       rows,
-      balances: projectBalances(balances, toImport),
+      balances: projectBalances(balances, toImport, Math.floor(Date.now() / 1000)),
       bank_check: await bankCheck(ctx.userId, args, balances, toImport),
     };
   },

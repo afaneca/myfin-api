@@ -4,6 +4,8 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 import { prisma } from '../../src/config/prisma.js';
 import { computeS256Challenge, hashToken } from '../../src/mcp/oauth/tokenCrypto.js';
+import { balanceUntil, loadStoredTransactions } from '../../src/mcp/tools/transactionImport.js';
+import AccountService from '../../src/services/accountService.js';
 import AnnualPlanService from '../../src/services/annualPlanService.js';
 import McpAuthService from '../../src/services/mcpAuthService.js';
 import UserService from '../../src/services/userService.js';
@@ -1349,7 +1351,7 @@ describe('MCP transaction import', () => {
     expect(dated.bank_check.summary).toContain('the bank shows 5 less than MyFin');
     expect(dated.bank_check.notes.join(' ')).toContain('1 MyFin transaction(s) dated after');
 
-    // Entered in the web app in Lisbon for Aug 11: stored at local midnight, 23:00 UTC on Aug 10
+    // Stored at 23:00 UTC on Aug 10: still Aug 10 in UTC, already Aug 11 in Lisbon (UTC+1)
     const nextDay = (
       await result(client, 'create_transaction', {
         type: 'expense',
@@ -1363,14 +1365,24 @@ describe('MCP transaction import', () => {
       where: { transaction_id: BigInt(nextDay.transaction_id) },
       data: { date_timestamp: Date.UTC(2026, 7, 10, 23) / 1000 },
     });
-    const boundary = await result(client, 'preview_transaction_import', {
-      account_id: accountId,
-      rows,
-      bank_balance: 980.1,
-      bank_balance_date: '2026-08-10',
+    const boundary = (timezone?: string) =>
+      result(client, 'preview_transaction_import', {
+        account_id: accountId,
+        rows,
+        bank_balance: 980.1,
+        bank_balance_date: '2026-08-10',
+        ...(timezone ? { timezone } : {}),
+      });
+    const lisbon = await boundary('Europe/Lisbon');
+    expect(lisbon.bank_check).toMatchObject({
+      myfin_balance: 980.1,
+      status: 'matches',
+      timezone: 'Europe/Lisbon',
     });
-    expect(boundary.bank_check).toMatchObject({ myfin_balance: 980.1, status: 'matches' });
-    expect(boundary.bank_check.notes.join(' ')).toContain('2 MyFin transaction(s) dated after');
+    expect(lisbon.bank_check.notes.join(' ')).toContain('2 MyFin transaction(s) dated after');
+    const inUtc = await boundary('UTC');
+    expect(inUtc.bank_check).toMatchObject({ myfin_balance: 973.1, discrepancy: 7 });
+    expect(inUtc.bank_check.notes.join(' ')).toContain('1 MyFin transaction(s) dated after');
     await result(client, 'delete_transaction', { transaction_id: nextDay.transaction_id });
 
     const refused = await callTool(client, 'preview_transaction_import', {
@@ -1388,6 +1400,24 @@ describe('MCP transaction import', () => {
     expect(imported.imported).toBe(2);
     expect(imported.balances).toEqual([{ account_id: accountId, name: 'Bank', balance: 939.85 }]);
     expect(imported.bank_check).toMatchObject({ status: 'matches', myfin_balance: 939.85 });
+    await client.close();
+  });
+
+  test("the bank check's balance up to now equals MyFin's own recalculation", async () => {
+    const { user, client } = await connect('mcp-import-recalc', true);
+    const accounts = await prisma.accounts.findMany({ where: { users_user_id: user.user_id } });
+    expect(accounts.length).toBeGreaterThan(0);
+    for (const account of accounts) {
+      await AccountService.recalculateAndSetAccountBalance(user.user_id, account.account_id);
+      const now = Math.floor(Date.now() / 1000);
+      const stored = await loadStoredTransactions(user.user_id, Number(account.account_id));
+      const { current_balance } = await prisma.accounts.findUniqueOrThrow({
+        where: { account_id: account.account_id },
+      });
+      expect(balanceUntil(Number(account.account_id), stored, now + 1).cents).toBe(
+        Number(current_balance)
+      );
+    }
     await client.close();
   });
 

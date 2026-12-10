@@ -149,7 +149,7 @@ in a single database transaction. It's meant for rows an app read from a screens
 web app, it applies the user's rules, and rows that look like a transaction already in MyFin (same amount and account,
 within a day and a half) or repeat an earlier row of the same import are skipped unless the app asks to include them.
 Both tools show each account's balance before and after; given the balance the banking app shows (`bank_balance`,
-optionally `bank_balance_date`), they also say whether MyFin's balance matches it and by how much it differs, so the
+optionally `bank_balance_date` and the user's `timezone`), they also say whether MyFin's balance matches it and by how much it differs, so the
 app can point out transactions that may be missing. Write tools can't delete accounts,
 categories, entities, tags, budgets or assets, restore backups, or touch users, logins, backups or setup. The Year planner tools need the Year planner turned on and
 keep every other margin, route and move as saved. Each write call is logged (`MCP write: tool=... user=...

@@ -6,15 +6,18 @@ import {
   type ExistingTransaction,
   MAX_IMPORT_ROWS,
   type PlannedRow,
+  type StoredTransaction,
+  balanceUntil,
   compareWithBank,
-  dayCutoff,
+  endOfDay,
   findDuplicates,
   importInputSchema,
-  onOrBefore,
   planRow,
   projectBalances,
   rowAccounts,
   rowEffectCents,
+  startOfDay,
+  storedEffectCents,
   transactionImportTools,
 } from '../../../src/mcp/tools/transactionImport.js';
 import { ToolInputError } from '../../../src/mcp/tools/types.js';
@@ -297,7 +300,9 @@ describe('balance check', () => {
     planRow(n, ACCOUNT, row(overrides), {}, []);
   const account: AccountBalance = { accountId: ACCOUNT, name: 'Checking', currentCents: 100_000 };
   const savings: AccountBalance = { accountId: 20, name: 'Savings', currentCents: 5_000 };
-  const none = { effectCents: 0, count: 0 };
+  const utc = (y: number, m: number, d: number, h = 0, min = 0) =>
+    Date.UTC(y, m - 1, d, h, min) / 1000;
+  const NOW = utc(2026, 12, 10, 15);
 
   test('rows move money out of or into each account, in cents', () => {
     expect(rowEffectCents(ACCOUNT, planned(0, { amount: 0.1 }))).toBe(-10);
@@ -308,6 +313,20 @@ describe('balance check', () => {
     expect(rowEffectCents(30, transfer)).toBe(0);
   });
 
+  test("stored transactions use MyFin's balance rule", () => {
+    const trx = (type: string, from: number | null, to: number | null): StoredTransaction => ({
+      dateTimestamp: 0,
+      amountCents: 500,
+      type,
+      accountFromId: from,
+      accountToId: to,
+    });
+    expect(storedEffectCents(ACCOUNT, trx('E', ACCOUNT, null))).toBe(-500);
+    expect(storedEffectCents(ACCOUNT, trx('I', null, ACCOUNT))).toBe(500);
+    expect(storedEffectCents(ACCOUNT, trx('T', ACCOUNT, 20))).toBe(-500);
+    expect(storedEffectCents(ACCOUNT, trx('T', 20, ACCOUNT))).toBe(500);
+  });
+
   test('projects each touched account without floating point drift', () => {
     // 0.1 + 0.2 in floats is 0.30000000000000004
     const rows = [
@@ -315,7 +334,7 @@ describe('balance check', () => {
       planned(1, { amount: 0.2 }),
       planned(2, { amount: 50, transfer_account_id: 20 }),
     ];
-    expect(projectBalances([account, savings], rows)).toEqual([
+    expect(projectBalances([account, savings], rows, NOW)).toEqual([
       {
         account_id: ACCOUNT,
         name: 'Checking',
@@ -327,77 +346,202 @@ describe('balance check', () => {
     ]);
   });
 
-  test('matches when the bank shows the balance after the rows', () => {
-    const rows = [planned(0, { amount: 20.5 }), planned(1, { amount: 100, type: 'income' })];
-    expect(compareWithBank(account, rows, 1079.5, undefined, none)).toMatchObject({
-      myfin_balance: 1079.5,
+  test("future-dated rows don't count yet, like MyFin's own balance", () => {
+    const rows = [planned(0, { amount: 1 }), planned(1, { date: '2026-12-11', amount: 2 })];
+    const [projected] = projectBalances([account], rows, NOW);
+    expect(projected).toMatchObject({ change: -1, projected_balance: 999 });
+    expect(projected.note).toContain('1 row(s) dated in the future');
+  });
+
+  // Hand-worked: the first and last second of a day in each zone, as UTC
+  const days: Array<[string, string, number, number]> = [
+    ['UTC', '2026-07-10', utc(2026, 7, 10), utc(2026, 7, 11) - 1],
+    ['Pacific/Honolulu', '2026-07-10', utc(2026, 7, 10, 10), utc(2026, 7, 11, 10) - 1],
+    ['Europe/Lisbon', '2026-07-10', utc(2026, 7, 9, 23), utc(2026, 7, 10, 23) - 1],
+    ['Europe/Lisbon', '2026-01-15', utc(2026, 1, 15), utc(2026, 1, 16) - 1],
+    // Clocks go forward at 01:00 UTC, so the day is 23 hours long
+    ['Europe/Lisbon', '2026-03-29', utc(2026, 3, 29), utc(2026, 3, 29, 23) - 1],
+    ['America/New_York', '2026-07-10', utc(2026, 7, 10, 4), utc(2026, 7, 11, 4) - 1],
+    ['America/New_York', '2026-01-15', utc(2026, 1, 15, 5), utc(2026, 1, 16, 5) - 1],
+    // Clocks go back at 06:00 UTC, so the day is 25 hours long
+    ['America/New_York', '2026-11-01', utc(2026, 11, 1, 4), utc(2026, 11, 2, 5) - 1],
+    ['Asia/Tokyo', '2026-07-10', utc(2026, 7, 9, 15), utc(2026, 7, 10, 15) - 1],
+    ['Pacific/Auckland', '2026-01-15', utc(2026, 1, 14, 11), utc(2026, 1, 15, 11) - 1],
+    ['Pacific/Auckland', '2026-07-10', utc(2026, 7, 9, 12), utc(2026, 7, 10, 12) - 1],
+    ['Pacific/Kiritimati', '2026-07-10', utc(2026, 7, 9, 10), utc(2026, 7, 10, 10) - 1],
+  ];
+  test.each(days)('a day in %s: %s', (zone, date, start, end) => {
+    expect(startOfDay(date, zone)).toBe(start);
+    expect(endOfDay(date, zone)).toBe(end);
+  });
+
+  // For each zone, the offset from UTC (hours) on the bank day D = 2026-07-10 and the day after
+  const zones: Array<[string, number, number]> = [
+    ['UTC', 0, 0],
+    ['Pacific/Honolulu', -10, -10],
+    ['Europe/Lisbon', 1, 1],
+    ['America/New_York', -4, -4],
+    ['Asia/Tokyo', 9, 9],
+    ['Pacific/Auckland', 12, 12],
+    ['Pacific/Kiritimati', 14, 14],
+  ];
+  test.each(zones)('a dated balance in %s counts what that day holds', (zone, offD, offNext) => {
+    // Local midnight of a day, written out by hand as UTC
+    const midnight = (day: number, offset: number) => utc(2026, 7, day) - offset * 3600;
+    const stored: StoredTransaction[] = [
+      // The day before, at local midnight: counts
+      {
+        dateTimestamp: midnight(9, offD),
+        amountCents: 100_000,
+        type: 'I',
+        accountFromId: null,
+        accountToId: ACCOUNT,
+      },
+      // The day itself, at local midnight: counts
+      {
+        dateTimestamp: midnight(10, offD),
+        amountCents: 2_000,
+        type: 'E',
+        accountFromId: ACCOUNT,
+        accountToId: null,
+      },
+      // A transfer out on the day, its last second: counts
+      {
+        dateTimestamp: midnight(11, offNext) - 1,
+        amountCents: 555,
+        type: 'T',
+        accountFromId: ACCOUNT,
+        accountToId: 20,
+      },
+      // A transfer in, earlier: counts
+      {
+        dateTimestamp: midnight(1, offD),
+        amountCents: 333,
+        type: 'T',
+        accountFromId: 20,
+        accountToId: ACCOUNT,
+      },
+      // The day after, at local midnight: left out
+      {
+        dateTimestamp: midnight(11, offNext),
+        amountCents: 700,
+        type: 'E',
+        accountFromId: ACCOUNT,
+        accountToId: null,
+      },
+      // Future-dated: left out
+      {
+        dateTimestamp: utc(2027, 1, 1, 12),
+        amountCents: 10_000,
+        type: 'I',
+        accountFromId: null,
+        accountToId: ACCOUNT,
+      },
+    ];
+    // 1000 - 20 - 5.55 + 3.33
+    expect(balanceUntil(ACCOUNT, stored, endOfDay('2026-07-10', zone))).toEqual({
+      cents: 97_778,
+      later: 2,
+    });
+
+    const rows = [
+      planned(0, { date: '2026-07-10', amount: 1.11 }),
+      planned(1, { date: '2026-07-11', amount: 50, type: 'income' }),
+      planned(2, { date: '2026-07-09', amount: 20 }),
+    ];
+    // Row 3 repeats the Jul 10 expense of 20 stored above, so it won't be imported
+    const existing: ExistingTransaction[] = [
+      {
+        transactionId: 1,
+        dateTimestamp: midnight(10, offD),
+        amount: 20,
+        description: 'Shop',
+        accountFromId: ACCOUNT,
+        accountToId: null,
+      },
+    ];
+    const duplicates = findDuplicates(rows, existing);
+    expect([...duplicates.keys()]).toEqual([3]);
+    const toImport = rows.filter((r) => !duplicates.has(r.row));
+    const check = (bankBalance: number) =>
+      compareWithBank({
+        accountId: ACCOUNT,
+        name: 'Checking',
+        stored,
+        toImport,
+        bankBalance,
+        bankDate: '2026-07-10',
+        timeZone: zone,
+        now: NOW,
+      });
+    // 977.78 - 1.11; the Jul 11 income is left out
+    expect(check(976.67)).toMatchObject({
+      myfin_balance: 976.67,
       discrepancy: 0,
       status: 'matches',
+      timezone: zone,
+      as_of: '2026-07-10',
     });
+    const off = check(980);
+    expect(off).toMatchObject({ discrepancy: 3.33, status: 'differs' });
+    expect(off.summary).toContain('the bank shows 3.33 more than MyFin');
+    expect(off.notes).toEqual([
+      '2 MyFin transaction(s) dated after 2026-07-10 are left out of this comparison.',
+      '1 row(s) dated after 2026-07-10 are left out of this comparison.',
+    ]);
   });
 
-  test('reports how much more or less the bank shows', () => {
-    const rows = [planned(0, { amount: 20.5 })];
-    const more = compareWithBank(account, rows, 1000.01, undefined, none);
-    expect(more).toMatchObject({ discrepancy: 20.51, status: 'differs' });
-    expect(more.summary).toContain('the bank shows 20.51 more than MyFin');
-    const less = compareWithBank(account, rows, 900, undefined, none);
-    expect(less).toMatchObject({ discrepancy: -79.5, status: 'differs' });
-    expect(less.summary).toContain('79.5 less');
-  });
-
-  test('only the rows given are counted, so skipped duplicates are left out', () => {
-    // The caller passes the rows that will be imported; a skipped one doesn't change the balance
-    const kept = [planned(0, { amount: 10 })];
-    expect(compareWithBank(account, kept, 990, undefined, none).status).toBe('matches');
-  });
-
-  test('a dated bank balance leaves out later transactions and rows', () => {
-    const rows = [
-      planned(0, { date: '2026-12-01', amount: 10 }),
-      planned(1, { date: '2026-12-02', amount: 5 }),
+  test('without a date it compares with the balance up to now, as MyFin keeps it', () => {
+    const stored: StoredTransaction[] = [
+      {
+        dateTimestamp: utc(2026, 12, 1),
+        amountCents: 50_000,
+        type: 'I',
+        accountFromId: null,
+        accountToId: ACCOUNT,
+      },
+      {
+        dateTimestamp: NOW + 1,
+        amountCents: 100,
+        type: 'E',
+        accountFromId: ACCOUNT,
+        accountToId: null,
+      },
+      {
+        dateTimestamp: NOW + 2,
+        amountCents: 999,
+        type: 'E',
+        accountFromId: ACCOUNT,
+        accountToId: null,
+      },
     ];
-    // MyFin has 30 of income and 2 expenses after Dec 1: their net effect is +25
-    const later = { effectCents: 2_500, count: 3 };
-    const check = compareWithBank(account, rows, 965, '2026-12-01', later);
-    // 1000 now, minus 25 added after Dec 1, minus the Dec 1 row of 10
-    expect(check).toMatchObject({ as_of: '2026-12-01', myfin_balance: 965, status: 'matches' });
-    expect(check.notes.join(' ')).toContain('3 MyFin transaction(s) dated after 2026-12-01');
-    expect(check.notes.join(' ')).toContain('1 row(s) dated after 2026-12-01');
-  });
-
-  test('a day is cut off the same way for stored transactions and rows', () => {
-    const at = (day: number, hour: number) => Date.UTC(2026, 6, day, hour) / 1000;
-    const day = '2026-07-10';
-    expect(dayCutoff(day)).toBe(at(10, 12));
-    // Rows and MCP transactions are stored at noon UTC of their day
-    expect(onOrBefore(dateToTimestamp('2026-07-09'), day)).toBe(true);
-    expect(onOrBefore(dateToTimestamp(day), day)).toBe(true);
-    expect(onOrBefore(dateToTimestamp('2026-07-11'), day)).toBe(false);
-    // The web app stores the user's local midnight: Jul 10 in Lisbon (UTC+1) and New York (UTC-4)
-    expect(onOrBefore(at(9, 23), day)).toBe(true);
-    expect(onOrBefore(at(10, 4), day)).toBe(true);
-    // Jul 11 at local midnight is still Jul 10 in UTC for Lisbon, but it is the next day
-    expect(onOrBefore(at(10, 23), day)).toBe(false);
-    expect(onOrBefore(at(11, 4), day)).toBe(false);
-    // The far ends: UTC-12 and UTC+11
-    expect(onOrBefore(at(10, 12), day)).toBe(true);
-    expect(onOrBefore(at(10, 13), day)).toBe(false);
-  });
-
-  test('rows on the bank balance day count, rows the day after do not', () => {
     const rows = [
-      planned(0, { date: '2026-07-10', amount: 1 }),
-      planned(1, { date: '2026-07-11', amount: 2 }),
+      planned(0, { date: '2026-12-10', amount: 0.5 }),
+      planned(1, { date: '2026-12-11', amount: 9 }),
     ];
-    const check = compareWithBank(account, rows, 999, '2026-07-10', none);
-    expect(check).toMatchObject({ myfin_balance: 999, status: 'matches' });
-    expect(check.notes).toEqual([expect.stringContaining('1 row(s) dated after 2026-07-10')]);
+    const check = compareWithBank({
+      accountId: ACCOUNT,
+      name: 'Checking',
+      stored,
+      toImport: rows,
+      bankBalance: 498.5,
+      timeZone: 'UTC',
+      now: NOW,
+    });
+    // 500 - 1 (at now + 1 second, like MyFin's recalculation) - 0.5 (today's row at noon UTC)
+    expect(check).toMatchObject({ as_of: null, myfin_balance: 498.5, status: 'matches' });
+    expect(check.notes).toEqual([
+      '1 MyFin transaction(s) dated in the future are left out of this comparison.',
+      '1 row(s) dated in the future are left out of this comparison.',
+    ]);
   });
 
-  test('without a date it says the comparison includes every transaction', () => {
-    const check = compareWithBank(account, [], 1000, undefined, { effectCents: 999, count: 9 });
-    expect(check).toMatchObject({ as_of: null, myfin_balance: 1000, status: 'matches' });
-    expect(check.notes).toEqual([expect.stringContaining('No bank_balance_date was given')]);
+  test('timezone names are checked', () => {
+    const base = {
+      account_id: 1,
+      rows: [{ date: '2026-07-10', description: 'x', amount: 1, type: 'expense' }],
+    };
+    expect(importInputSchema.safeParse({ ...base, timezone: 'Europe/Lisbon' }).success).toBe(true);
+    expect(importInputSchema.safeParse({ ...base, timezone: 'Mars/Base' }).success).toBe(false);
   });
 });
