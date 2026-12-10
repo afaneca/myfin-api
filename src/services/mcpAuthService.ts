@@ -184,14 +184,19 @@ const registerClient = async (metadata: Record<string, unknown>) => {
 
 const MCP_SCOPE_ORDER = ['read', 'write'];
 
-const parseScope = (scope: unknown): string[] => {
+/**
+ * Scopes form a hierarchy: `write` includes `read`, since every tool that changes data needs to
+ * read it too. A request for `write` alone is treated as `read write`, so the returned list is
+ * always `['read']` or `['read', 'write']`.
+ */
+export const parseScope = (scope: unknown): string[] => {
   if (scope === undefined || scope === null || scope === '') return ['read'];
   if (typeof scope !== 'string') throw new OAuthFlowError('invalid_scope', 'Invalid scope.');
   const scopes = [...new Set(scope.split(' ').filter(Boolean))];
   if (!scopes.every((s) => s === 'read' || s === 'write')) {
     throw new OAuthFlowError('invalid_scope', 'Supported scopes are read and write.');
   }
-  return scopes.length ? scopes : ['read'];
+  return scopes.includes('write') ? ['read', 'write'] : ['read'];
 };
 
 /**

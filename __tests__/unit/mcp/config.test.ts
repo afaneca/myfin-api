@@ -82,3 +82,14 @@ describe('effective access mode of a token', () => {
     expect(effectiveAccessMode('read_only', 'read write')).toBe('read_only');
   });
 });
+
+describe('scope hierarchy', () => {
+  test('write includes read, and the result is always read or read write', async () => {
+    const { parseScope } = await import('../../../src/services/mcpAuthService.js');
+    expect(parseScope(undefined)).toEqual(['read']);
+    expect(parseScope('read')).toEqual(['read']);
+    expect(parseScope('write')).toEqual(['read', 'write']);
+    expect(parseScope('write read write')).toEqual(['read', 'write']);
+    expect(() => parseScope('read admin')).toThrow('Supported scopes');
+  });
+});

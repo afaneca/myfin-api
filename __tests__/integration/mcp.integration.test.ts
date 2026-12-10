@@ -1581,7 +1581,29 @@ describe('refresh with a narrower scope', () => {
     expect((await refused.json()).error).toBe('invalid_scope');
     const ok = await refresh(clientId, tokens.refresh_token, 'read');
     expect(ok.status).toBe(200);
-    expect((await ok.json()).scope).toBe('read');
+    const readTokens = await ok.json();
+    expect(readTokens.scope).toBe('read');
+    // write alone includes read, so a read-only connection can't ask for it either
+    const writeOnly = await refresh(clientId, readTokens.refresh_token, 'write');
+    expect((await writeOnly.json()).error).toBe('invalid_scope');
+  });
+
+  test('write alone means read write, on a full connection', async () => {
+    const { session } = await createUser('mcp-write-only');
+    await enableMcp(session);
+    const { clientId, tokens } = await connectApp(session, true);
+    const res = await refresh(clientId, tokens.refresh_token, 'write');
+    expect(res.status).toBe(200);
+    const issued = await res.json();
+    expect(issued.scope).toBe('read write');
+    const stored = await prisma.mcp_tokens.findUniqueOrThrow({
+      where: { token_hash: hashToken(issued.access_token) },
+    });
+    expect(stored.scope).toBe('read write');
+    const client = await mcpClient(issued.access_token);
+    const names = (await client.listTools()).tools.map((t) => t.name);
+    expect(names).toEqual(expect.arrayContaining([...READ_TOOLS, ...WRITE_TOOLS]));
+    await client.close();
   });
 });
 
