@@ -65,7 +65,6 @@ export type YearPlanUpdate = {
 /**
  * Applies `change` to the current configuration of `year` and saves it. When someone else saved in
  * between (version conflict), reads again and retries once.
- *
  */
 export const updateYearPlan = async (
   ctx: ToolContext,

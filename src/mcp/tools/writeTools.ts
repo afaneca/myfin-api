@@ -146,7 +146,7 @@ const createTransaction = defineTool({
     const id = optionalId(locals.createdId);
     if (id !== null) ctx.setAuditRecord(`transaction ${id}`);
     const created = id === null ? null : await findOwnedTransaction(ctx.userId, id);
-    return { created: true, currency: ctx.currency, transaction: created?.view ?? null };
+    return { created: true, currency: ctx.currency, transaction: created };
   },
 });
 
@@ -204,8 +204,8 @@ const updateTransaction = defineTool({
     return {
       updated: true,
       currency: ctx.currency,
-      before: before.view,
-      after: updated?.view ?? null,
+      before,
+      after: updated,
     };
   },
 });
@@ -221,7 +221,7 @@ const deleteTransaction = defineTool({
     const current = await requireTransaction(ctx, transactionId);
     ctx.setAuditRecord(`transaction ${transactionId}`);
     await ctx.api.call('DELETE /trxs/', { body: { transaction_id: transactionId } });
-    return { deleted: true, currency: ctx.currency, transaction: current.view };
+    return { deleted: true, currency: ctx.currency, transaction: current };
   },
 });
 
