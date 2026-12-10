@@ -261,6 +261,23 @@ export type CreateTransactionType = {
   is_essential: boolean;
   tags?: Array<string>;
 };
+
+/**
+ * Throws if any of the given accounts (ignoring empty ones) does not belong to the user.
+ */
+const assertAccountsBelongToUser = async (
+  userId: bigint,
+  accountIds: Array<bigint | number | null | undefined>,
+  dbClient = prisma
+) => {
+  for (const accountId of accountIds) {
+    if (accountId == null) continue;
+    if (!(await AccountService.doesAccountBelongToUser(userId, BigInt(accountId), dbClient))) {
+      throw APIError.notAuthorized();
+    }
+  }
+};
+
 const createTransaction = async (
   userId: bigint,
   trx: CreateTransactionType,
@@ -269,6 +286,9 @@ const createTransaction = async (
   //Logger.addStringifiedLog(trx);
   trx.amount = ConvertUtils.convertFloatToBigInteger(trx.amount);
   return performDatabaseRequest(async (prismaTx) => {
+    // Make sure account(s) belong to user
+    await assertAccountsBelongToUser(userId, [trx.account_from_id, trx.account_to_id], prismaTx);
+
     // Add transaction
     const addedTrx = await prismaTx.transactions.create({
       data: {
@@ -579,36 +599,16 @@ const updateTransaction = async (
     );
 
     // Make sure account(s) belong to user
-    if (trx.new_account_from_id) {
-      await AccountService.doesAccountBelongToUser(userId, trx.new_account_from_id, prismaTx).catch(
-        (err) => {
-          throw APIError.notAuthorized();
-        }
-      );
-    }
-
-    if (trx.new_account_to_id) {
-      await AccountService.doesAccountBelongToUser(userId, trx.new_account_to_id, prismaTx).catch(
-        (err) => {
-          throw APIError.notAuthorized();
-        }
-      );
-    }
-
-    if (trx.split_account_from) {
-      await AccountService.doesAccountBelongToUser(userId, trx.split_account_from, prismaTx).catch(
-        (err) => {
-          throw APIError.notAuthorized();
-        }
-      );
-    }
-    if (trx.split_account_to) {
-      await AccountService.doesAccountBelongToUser(userId, trx.split_account_to, prismaTx).catch(
-        (err) => {
-          throw APIError.notAuthorized();
-        }
-      );
-    }
+    await assertAccountsBelongToUser(
+      userId,
+      [
+        trx.new_account_from_id,
+        trx.new_account_to_id,
+        trx.split_account_from,
+        trx.split_account_to,
+      ],
+      prismaTx
+    );
 
     Logger.addStringifiedLog(trx);
 

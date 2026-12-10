@@ -110,3 +110,86 @@ describe('tagService.addTagToTransaction', () => {
     });
   });
 });
+
+describe('transactionService account ownership', () => {
+  const baseTrx = {
+    amount: 10,
+    category_id: null,
+    date_timestamp: 1_750_000_000,
+    description: 'test',
+    entity_id: null,
+    is_essential: false,
+    tags: [],
+  };
+
+  test('createTransaction rejects accounts that do not belong to the user', async () => {
+    mockedPrisma.accounts.findUnique.mockResolvedValue(null);
+
+    await expect(
+      TransactionService.createTransaction(
+        USER_ID,
+        { ...baseTrx, type: 'E', account_from_id: 5n, account_to_id: null },
+        mockedPrisma
+      )
+    ).rejects.toMatchObject({ code: APIError.notAuthorized().code });
+    expect(mockedPrisma.accounts.findUnique).toHaveBeenCalledWith({
+      where: { users_user_id: USER_ID, account_id: 5n },
+    });
+    expect(mockedPrisma.transactions.create).not.toHaveBeenCalled();
+  });
+
+  test('createTransaction checks both accounts of a transfer', async () => {
+    mockedPrisma.accounts.findUnique.mockImplementation((async (args) =>
+      args.where.account_id === 5n ? { account_id: 5n } : null) as never);
+
+    await expect(
+      TransactionService.createTransaction(
+        USER_ID,
+        { ...baseTrx, type: 'T', account_from_id: 5n, account_to_id: 6n },
+        mockedPrisma
+      )
+    ).rejects.toMatchObject({ code: APIError.notAuthorized().code });
+    expect(mockedPrisma.accounts.findUnique).toHaveBeenCalledTimes(2);
+    expect(mockedPrisma.transactions.create).not.toHaveBeenCalled();
+  });
+
+  test('updateTransaction rejects new accounts that do not belong to the user', async () => {
+    mockedPrisma.transactions.findUniqueOrThrow.mockResolvedValue({
+      transaction_id: TRX_ID,
+      type: 'E',
+      date_timestamp: 1_750_000_000n,
+      accounts_account_from_id: 5n,
+      accounts_account_to_id: null,
+    } as never);
+    mockedPrisma.transactions.findFirst.mockResolvedValue({
+      transaction_id: TRX_ID,
+      accounts_account_from_id: 5n,
+      accounts_account_to_id: null,
+    } as never);
+    mockedPrisma.accounts.findFirst.mockResolvedValue({ account_id: 5n } as never);
+    mockedPrisma.accounts.findUnique.mockResolvedValue(null);
+
+    await expect(
+      TransactionService.updateTransaction(
+        USER_ID,
+        {
+          new_amount: 10,
+          new_type: 'E',
+          new_description: '',
+          new_entity_id: null,
+          new_account_from_id: 9n,
+          new_account_to_id: null,
+          new_category_id: null,
+          new_date_timestamp: 1_750_000_000,
+          new_is_essential: false,
+          transaction_id: TRX_ID,
+          tags: [],
+          is_split: false,
+          split_tags: [],
+        } as never,
+        mockedPrisma
+      )
+    ).rejects.toMatchObject({ code: APIError.notAuthorized().code });
+    expect(mockedPrisma.transactions.update).not.toHaveBeenCalled();
+  });
+});

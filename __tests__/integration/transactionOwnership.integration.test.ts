@@ -5,7 +5,7 @@ import TagService from '../../src/services/tagService.js';
 import TransactionService from '../../src/services/transactionService.js';
 import UserService from '../../src/services/userService.js';
 import DateTimeUtils from '../../src/utils/DateTimeUtils.js';
-import { expectThrowErrorCode } from './utils/testUtils.js';
+import { assertCurrentAccountBalance, expectThrowErrorCode } from './utils/testUtils.js';
 
 const createUserWithAccount = async (username: string) => {
   const user = await UserService.createUser({
@@ -137,5 +137,158 @@ describe('transaction ownership checks', () => {
     expect(await getTagNames(trxId)).toEqual(['Food', 'Snacks']);
     await TagService.deleteAllTagsFromTransaction(owner.user.user_id, trxId);
     expect(await getTagNames(trxId)).toEqual([]);
+  });
+
+  test("another user cannot create or move transactions into the owner's accounts", async () => {
+    const owner = await createUserWithAccount('acc-owner');
+    const intruder = await createUserWithAccount('acc-intruder');
+    const ownerSavings = await prisma.accounts.create({
+      data: {
+        name: 'Savings',
+        type: MYFIN.ACCOUNT_TYPES.SAVINGS,
+        description: '',
+        exclude_from_budgets: false,
+        status: MYFIN.ACCOUNT_STATUS.ACTIVE,
+        users_user_id: owner.user.user_id,
+        current_balance: 0n,
+      },
+    });
+    const now = DateTimeUtils.getCurrentUnixTimestamp();
+    const newTrx = (
+      fields: Partial<Parameters<typeof TransactionService.createTransaction>[1]>
+    ) => ({
+      account_from_id: null,
+      account_to_id: null,
+      amount: 100,
+      category_id: null,
+      date_timestamp: now,
+      description: 'test',
+      entity_id: null,
+      is_essential: false,
+      tags: [],
+      type: MYFIN.TRX_TYPES.INCOME,
+      ...fields,
+    });
+
+    // The owner can still add income and transfer between their own accounts
+    await TransactionService.createTransaction(
+      owner.user.user_id,
+      newTrx({ account_to_id: owner.account.account_id, amount: 500 })
+    );
+    await TransactionService.createTransaction(
+      owner.user.user_id,
+      newTrx({
+        type: MYFIN.TRX_TYPES.TRANSFER,
+        account_from_id: owner.account.account_id,
+        account_to_id: ownerSavings.account_id,
+        amount: 200,
+      })
+    );
+    await assertCurrentAccountBalance(owner.account.account_id, 300);
+    await assertCurrentAccountBalance(ownerSavings.account_id, 200);
+
+    // The intruder cannot add income, expenses or transfers on the owner's accounts
+    await expectThrowErrorCode(
+      () =>
+        TransactionService.createTransaction(
+          intruder.user.user_id,
+          newTrx({ account_to_id: owner.account.account_id })
+        ),
+      401
+    );
+    await expectThrowErrorCode(
+      () =>
+        TransactionService.createTransaction(
+          intruder.user.user_id,
+          newTrx({ type: MYFIN.TRX_TYPES.EXPENSE, account_from_id: owner.account.account_id })
+        ),
+      401
+    );
+    await expectThrowErrorCode(
+      () =>
+        TransactionService.createTransaction(
+          intruder.user.user_id,
+          newTrx({
+            type: MYFIN.TRX_TYPES.TRANSFER,
+            account_from_id: intruder.account.account_id,
+            account_to_id: owner.account.account_id,
+          })
+        ),
+      401
+    );
+
+    // ...even on the side of the transaction that does not move money for its type,
+    // which would otherwise show up in the owner's list and balance recalculations
+    await expectThrowErrorCode(
+      () =>
+        TransactionService.createTransaction(
+          intruder.user.user_id,
+          newTrx({
+            account_to_id: intruder.account.account_id,
+            account_from_id: owner.account.account_id,
+          })
+        ),
+      401
+    );
+
+    // Nor repoint one of their own transactions to the owner's account
+    const intruderTrx = await TransactionService.createTransaction(
+      intruder.user.user_id,
+      newTrx({ account_to_id: intruder.account.account_id, amount: 50 })
+    );
+    const updateIntruderTrx = (fields: Record<string, unknown>) =>
+      TransactionService.updateTransaction(intruder.user.user_id, {
+        new_amount: 50,
+        new_account_from_id: null,
+        new_account_to_id: intruder.account.account_id,
+        new_entity_id: null,
+        new_category_id: null,
+        new_type: MYFIN.TRX_TYPES.INCOME,
+        new_description: 'test',
+        new_date_timestamp: now,
+        new_is_essential: false,
+        tags: [],
+        is_split: false,
+        split_tags: null,
+        transaction_id: intruderTrx.transaction_id,
+        ...fields,
+      });
+    await expectThrowErrorCode(
+      () => updateIntruderTrx({ new_account_to_id: owner.account.account_id }),
+      401
+    );
+    // ...or split it into the owner's account
+    await expectThrowErrorCode(
+      () =>
+        updateIntruderTrx({
+          new_amount: 25,
+          is_split: true,
+          split_amount: 25,
+          split_type: MYFIN.TRX_TYPES.INCOME,
+          split_account_to: owner.account.account_id,
+          split_description: 'split',
+          split_tags: [],
+        }),
+      401
+    );
+
+    // Nothing changed for either user
+    await assertCurrentAccountBalance(owner.account.account_id, 300);
+    await assertCurrentAccountBalance(ownerSavings.account_id, 200);
+    await assertCurrentAccountBalance(intruder.account.account_id, 50);
+    expect(
+      await prisma.transactions.count({
+        where: {
+          OR: [
+            { accounts_account_from_id: owner.account.account_id },
+            { accounts_account_to_id: owner.account.account_id },
+          ],
+        },
+      })
+    ).toBe(2);
+
+    // The intruder can still edit their own transaction within their own accounts
+    await updateIntruderTrx({ new_amount: 70 });
+    await assertCurrentAccountBalance(intruder.account.account_id, 70);
   });
 });
