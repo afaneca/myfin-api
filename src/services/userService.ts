@@ -243,9 +243,15 @@ const userService = {
                                           WHERE users_user_id = ${userId}
                                           ORDER BY date_timestamp ASC
                                             LIMIT 1`;
-    if (Array.isArray(data)) {
-      return data[0];
-    } else return undefined;
+    if (!Array.isArray(data) || data.length === 0) return undefined;
+
+    // Depending on the MySQL version, MONTH()/YEAR() may come back as BigInt (e.g. 8.0) or number (e.g. 8.4)
+    const row = data[0];
+    return {
+      date_timestamp: Number(row.date_timestamp),
+      month: Number(row.month),
+      year: Number(row.year),
+    };
   },
   getUserCategoriesEntitiesTags: async (
     userId: bigint,
