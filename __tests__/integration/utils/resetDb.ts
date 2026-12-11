@@ -2,6 +2,10 @@ import { prisma } from '../../../src/config/prisma.js';
 
 export default async () => {
   await prisma.$transaction([
+    prisma.mcp_tokens.deleteMany(),
+    prisma.mcp_grants.deleteMany(),
+    prisma.mcp_auth_codes.deleteMany(),
+    prisma.mcp_oauth_clients.deleteMany(),
     prisma.annual_plan_moves.deleteMany(),
     prisma.category_surplus_routes.deleteMany(),
     prisma.category_annual_plans.deleteMany(),

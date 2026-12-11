@@ -2,6 +2,7 @@ import type { Request } from 'express';
 import APIError from '../errorHandling/apiError.js';
 import userService from '../services/userService.js';
 import Logger from '../utils/Logger.js';
+import { getInternalSession } from '../utils/internalSession.js';
 import SessionManager from '../utils/sessionManager.js';
 
 /**
@@ -12,6 +13,16 @@ import SessionManager from '../utils/sessionManager.js';
  */
 
 const checkAuthSessionValidity = async (req: Request, renewTrustLimit = true) => {
+  const internalSession = getInternalSession(req);
+  if (internalSession) {
+    return {
+      sessionkey: null as string,
+      username: internalSession.username,
+      mobile: false,
+      userId: internalSession.userId,
+    };
+  }
+
   const userCount = await userService.getUserCount();
   if (userCount == 0) throw APIError.notFound('No registered users were found.');
 

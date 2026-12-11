@@ -411,13 +411,19 @@ const createTransaction = async (
   }, dbClient);
 };
 
+/**
+ * Each row recalculates account balances, so a long import can take longer than Prisma's default
+ * 5 second limit for an interactive transaction.
+ */
+export const BULK_IMPORT_TRANSACTION_CONFIG = { maxWait: 10_000, timeout: 120_000 };
+
 const createTransactionsInBulk = async (
   userId: bigint,
   trxList: Array<CreateTransactionType>,
   dbClient = undefined
 ) =>
   performDatabaseRequest(async (prismaTx) => {
-    let importedCnt = 0;
+    const createdIds: Array<bigint> = [];
     for (const trx of trxList) {
       if (
         !trx.date_timestamp ||
@@ -429,12 +435,12 @@ const createTransactionsInBulk = async (
       }
 
       // createTransaction rejects accounts, categories and entities that don't belong to the user
-      await createTransaction(userId, trx, prismaTx);
-      importedCnt++;
+      const added = await createTransaction(userId, trx, prismaTx);
+      createdIds.push(added.transaction_id);
     }
 
-    return importedCnt;
-  }, dbClient);
+    return createdIds;
+  }, dbClient, BULK_IMPORT_TRANSACTION_CONFIG);
 
 const deleteTransaction = async (userId: bigint, transactionId: number, dbClient = undefined) => {
   await performDatabaseRequest(async (prismaTx) => {
@@ -538,7 +544,8 @@ export type UpdatedTrxType = {
   new_date_timestamp: number;
   new_is_essential: boolean;
   transaction_id: bigint;
-  tags: Array<string>;
+  /** Replaces every tag. Undefined leaves the tags as they are. */
+  tags?: Array<string>;
   /* SPLIT TRX */
   is_split: boolean;
   split_amount?: number;
@@ -671,10 +678,11 @@ const updateTransaction = async (
     }
   }, dbClient);
 
-  // Remove all tags
-  await TagService.deleteAllTagsFromTransaction(userId, updatedTrx.transaction_id, dbClient);
-
-  // Add new tags
+  // Replace the tags. Left out (undefined), the transaction's tags stay as they are; the REST
+  // route always sends a list, so only internal callers can leave them out.
+  if (updatedTrx.tags !== undefined) {
+    await TagService.deleteAllTagsFromTransaction(userId, updatedTrx.transaction_id, dbClient);
+  }
   if (Array.isArray(updatedTrx.tags)) {
     const promises = [];
     updatedTrx.tags?.forEach((tagName) => {
@@ -708,6 +716,106 @@ const updateTransaction = async (
     });
   }
 };
+
+/** Expenses leave an account, income arrives in one, transfers need two different accounts. */
+export const accountProblem = (
+  type: string,
+  accountFromId: number | bigint | null | undefined,
+  accountToId: number | bigint | null | undefined
+): string | null => {
+  if (type === MYFIN.TRX_TYPES.EXPENSE && !accountFromId)
+    return 'An expense needs account_from_id.';
+  if (type === MYFIN.TRX_TYPES.INCOME && !accountToId) return 'An income needs account_to_id.';
+  if (type === MYFIN.TRX_TYPES.TRANSFER) {
+    if (!accountFromId || !accountToId) {
+      return 'A transfer needs both account_from_id and account_to_id.';
+    }
+    if (BigInt(accountFromId) === BigInt(accountToId)) {
+      return 'A transfer needs two different accounts.';
+    }
+  }
+  return null;
+};
+
+/** The fields to change. Left out, a field keeps its value; null clears it. */
+export type TransactionPatch = {
+  type?: string;
+  amount?: number;
+  date_timestamp?: number;
+  description?: string;
+  account_from_id?: bigint | null;
+  account_to_id?: bigint | null;
+  category_id?: bigint | null;
+  entity_id?: bigint | null;
+  is_essential?: boolean;
+  /** Replaces every tag. */
+  tags?: Array<string>;
+};
+
+const keep = <T>(value: T | undefined, current: T) => (value === undefined ? current : value);
+
+/** Reads a transaction with the names of its category, entity, accounts and tags. */
+export const TRANSACTION_WITH_NAMES = {
+  categories: { select: { name: true } },
+  entities: { select: { name: true } },
+  accounts_transactions_accounts_account_from_idToaccounts: { select: { name: true } },
+  accounts_transactions_accounts_account_to_idToaccounts: { select: { name: true } },
+  transaction_has_tags: { include: { tags: { select: { tag_id: true, name: true } } } },
+} as const;
+
+/**
+ * Changes some fields of a transaction and keeps the rest. The row is locked while the fields are
+ * merged, so an edit saved elsewhere at the same time is never overwritten with stale values.
+ * Changing the type to expense clears the destination account, and to income the source account.
+ * Returns the transaction just before and just after this change, both read under the lock.
+ */
+const patchTransaction = async (userId: bigint, transactionId: bigint, patch: TransactionPatch) =>
+  prisma.$transaction(
+    async (tx) => {
+      await tx.$queryRaw`SELECT transaction_id FROM transactions WHERE transaction_id = ${transactionId} FOR UPDATE`;
+      if (!(await doesTransactionBelongToUser(userId, transactionId, tx as never))) {
+        throw APIError.notFound('Transaction could not be found.');
+      }
+      const current = await tx.transactions.findUniqueOrThrow({
+        where: { transaction_id: transactionId },
+        include: TRANSACTION_WITH_NAMES,
+      });
+      const type = keep(patch.type, current.type);
+      let accountFromId = keep(patch.account_from_id, current.accounts_account_from_id);
+      let accountToId = keep(patch.account_to_id, current.accounts_account_to_id);
+      if (type === MYFIN.TRX_TYPES.EXPENSE) accountToId = null;
+      if (type === MYFIN.TRX_TYPES.INCOME) accountFromId = null;
+      const problem = accountProblem(type, accountFromId, accountToId);
+      if (problem) throw APIError.badRequest(problem);
+
+      await updateTransaction(
+        userId,
+        {
+          transaction_id: transactionId,
+          new_type: type,
+          new_amount: keep(patch.amount, Number(current.amount) / 100),
+          new_date_timestamp: keep(patch.date_timestamp, Number(current.date_timestamp)),
+          new_description: keep(patch.description, current.description ?? ''),
+          new_account_from_id: accountFromId ?? undefined,
+          new_account_to_id: accountToId ?? undefined,
+          new_category_id: keep(patch.category_id, current.categories_category_id) ?? undefined,
+          new_entity_id: keep(patch.entity_id, current.entities_entity_id) ?? undefined,
+          new_is_essential: keep(patch.is_essential, current.is_essential),
+          // Left out, the tags aren't rewritten, so a tag change made elsewhere is kept
+          tags: patch.tags,
+          is_split: false,
+          split_tags: [],
+        },
+        tx as never
+      );
+      const after = await tx.transactions.findUniqueOrThrow({
+        where: { transaction_id: transactionId },
+        include: TRANSACTION_WITH_NAMES,
+      });
+      return { before: current, after };
+    },
+    { timeout: 30_000 }
+  );
 
 const getAllTransactionsForUserInCategoryAndInMonth = async (
   userId: bigint,
@@ -928,6 +1036,7 @@ export default {
   createTransaction,
   deleteTransaction,
   updateTransaction,
+  patchTransaction,
   getAllTransactionsForUserInCategoryAndInMonth,
   getCountOfUserTransactions,
   autoCategorizeTransaction,

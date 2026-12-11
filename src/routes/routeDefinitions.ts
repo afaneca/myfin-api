@@ -8,12 +8,14 @@ import GoalController from '../controllers/goalController.js';
 import InvestAssetsController from '../controllers/investAssetsController.js';
 import InvestReportsController from '../controllers/investReportsController.js';
 import InvestTransactionsController from '../controllers/investTransactionsController.js';
+import McpController from '../controllers/mcpController.js';
 import RuleController from '../controllers/ruleController.js';
 import SetupController from '../controllers/setupController.js';
 import StatsController from '../controllers/statsController.js';
 import TagController from '../controllers/tagController.js';
 import TransactionController from '../controllers/transactionController.js';
 import UserController from '../controllers/userController.js';
+import { isMcpEnabled } from '../mcp/config.js';
 
 export type RouteMethod = 'get' | 'post' | 'put' | 'delete' | 'patch';
 
@@ -31,6 +33,8 @@ export type RouteGroup = {
   controller: ControllerModule;
   controllerSourceBaseUrl: string;
   routes: RouteDefinition[];
+  /** When set, the group is only registered while this returns true. */
+  isEnabled?: () => boolean;
 };
 
 export const routeGroups: RouteGroup[] = [
@@ -295,6 +299,31 @@ export const routeGroups: RouteGroup[] = [
     ],
   },
   {
+    tag: 'MCP',
+    basePath: '/user/mcp-status',
+    controller: McpController as ControllerModule,
+    controllerSourceBaseUrl: new URL('../controllers/mcpController', import.meta.url).href,
+    // Always registered: tells the web app whether MCP is on, off or not set up yet
+    routes: [{ method: 'get', path: '/', handlerName: 'getMcpServerStatus' }],
+  },
+  {
+    tag: 'MCP',
+    basePath: '/user/mcp',
+    controller: McpController as ControllerModule,
+    controllerSourceBaseUrl: new URL('../controllers/mcpController', import.meta.url).href,
+    isEnabled: isMcpEnabled,
+    routes: [
+      { method: 'get', path: '/', handlerName: 'getMcpSettings' },
+      { method: 'put', path: '/', handlerName: 'setMcpEnabled' },
+      { method: 'put', path: '/grants/:id', handlerName: 'updateGrant' },
+      { method: 'delete', path: '/grants/:id', handlerName: 'revokeGrant' },
+      { method: 'post', path: '/tokens', handlerName: 'createToken' },
+      { method: 'post', path: '/oauth/describe', handlerName: 'describeAuthorization' },
+      { method: 'post', path: '/oauth/approve', handlerName: 'approveAuthorization' },
+      { method: 'post', path: '/oauth/deny', handlerName: 'denyAuthorization' },
+    ],
+  },
+  {
     tag: 'Setup',
     basePath: '/setup',
     controller: SetupController as ControllerModule,
@@ -305,6 +334,7 @@ export const routeGroups: RouteGroup[] = [
 
 export const registerRoutes = (app: Express) => {
   for (const group of routeGroups) {
+    if (group.isEnabled && !group.isEnabled()) continue;
     const router = express.Router();
 
     for (const route of group.routes) {

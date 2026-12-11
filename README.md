@@ -78,6 +78,102 @@ if you want to deploy this solution to your own server.
 [Here](https://github.com/afaneca/myfin-api/wiki/Getting-started) you can find the full documentation on the
 first steps to get started.
 
+# 🤖 MCP server
+
+MyFin includes an [MCP](https://modelcontextprotocol.io) server at `/mcp`, so AI apps such as Claude, ChatGPT or your own
+agents can read your MyFin data and, when you allow it, make changes. It uses the Streamable HTTP transport and the standard MCP sign-in (OAuth 2.1):
+the app opens the MyFin web app, you sign in and approve it, and it never sees your password.
+
+MCP is off for each user until they turn it on in **Profile > MCP**, where they can also see and revoke connected apps,
+switch an app between full and read-only access, and create manual tokens for scripts that can't do OAuth.
+
+The full guide (setup, connecting apps, every tool and troubleshooting) is in the
+[MyFin wiki](https://myfinbudget.com/goto/wiki-mcp).
+
+| Env var          | Default                     | Meaning                                                                                                                     |
+|------------------|-----------------------------|-----------------------------------------------------------------------------------------------------------------------------|
+| `MCP_ENABLED`    | `true`                      | Set to `false` to turn MCP off for every user: `/mcp`, `/oauth/*`, `/.well-known/*` and the Profile MCP section go away.     |
+| `MCP_PUBLIC_URL` | none, needed for MCP        | Public address of this API as apps see it, e.g. `https://api.example.com`. It is the token issuer, and `<MCP_PUBLIC_URL>/mcp` is the address apps connect to. |
+| `MYFIN_WEB_URL`  | none, needed for MCP        | Public address of the MyFin web app, e.g. `https://myfin.example.com`, where you approve apps.                              |
+| `MCP_ALLOWED_ORIGINS` | none                   | Extra browser origins allowed to call `/mcp`, comma-separated, e.g. `http://localhost:6274` for the MCP Inspector. Browser requests from any other origin than the web app and the API get `403`; apps that send no `Origin` header (desktop, mobile and command-line apps) aren't affected. |
+
+If either URL is unset, MCP stays off for every user and the API logs a warning at startup naming the missing
+variable, so existing installs keep working after an upgrade. Profile then shows a note that MCP isn't set up yet,
+with a link to the setup guide (with `MCP_ENABLED=false` the section is hidden instead). A URL that is set but
+invalid stops the API from starting.
+
+## Tools
+
+Every connection can use the read tools. The write tools are only offered to connections with full access (the
+**Allow changes** box when approving an app, or the Full / Read only switch in Profile); a read-only connection that
+calls one gets `403 insufficient_scope`. Tools run the same code as the REST API, so its validation and ownership
+checks apply, and amounts are decimals in the user's currency.
+
+| Read tools                        | Returns                                                                    |
+|-----------------------------------|----------------------------------------------------------------------------|
+| `get_overview`                    | Net worth, this month's income and expenses, the last 6 months, counts     |
+| `list_accounts`                   | Accounts with type, status and balance                                     |
+| `list_categories_entities_tags`   | Every category, entity and tag with its id                                 |
+| `search_transactions`             | Transactions matching a text, optionally in one month                      |
+| `get_category_month_transactions` | Transactions of one category in one month                                  |
+| `list_budgets`                    | Monthly budgets with planned and actual totals                             |
+| `get_budget`                      | One month's budget by category                                             |
+| `get_year_planner`                | Year planner: planned vs actual per category, margins, routes and moves    |
+| `get_month_breakdown`             | Income and expenses of one month by category                               |
+| `get_category_trend`              | Monthly totals of one category, entity or tag                              |
+| `get_yearly_totals`               | One year's income and expenses per category, entity and tag                |
+| `get_net_worth`                   | Month-end balances over time and projected balances                        |
+| `get_investments`                 | Assets, values and returns                                                 |
+| `list_goals`                      | Savings goals and their progress                                           |
+| `suggest_category`                | Category, entity and accounts the rules would assign to a transaction     |
+
+| Write tools              | Changes                                                                                      |
+|--------------------------|----------------------------------------------------------------------------------------------|
+| `create_transaction`     | Adds one expense, income or transfer                                                         |
+| `update_transaction`     | Changes fields of one transaction                                                            |
+| `delete_transaction`     | Deletes one transaction and returns what was deleted                                         |
+| `create_category`        | Adds one category                                                                            |
+| `create_entity`          | Adds one entity (payee or payer)                                                             |
+| `create_tag`             | Adds one tag                                                                                 |
+| `set_budget_values`      | Sets planned expenses or income of categories in one open monthly budget                     |
+| `set_year_plan_category` | Year planner: sets one category's yearly margin and whether it keeps its surplus             |
+| `set_year_plan_route`    | Year planner: adds, changes or removes one surplus route                                     |
+| `move_year_plan_money`   | Year planner: moves money from a category's yearly balance to another category or out of it  |
+| `update_asset_value`     | Records an investment asset's value for a month                                              |
+| `preview_transaction_import` | What importing several rows would create: rules, duplicates, balances. Runs the import and undoes it, so it needs full access |
+| `import_transactions`    | Adds up to 100 transactions to one account at once, all or none, skipping likely duplicates |
+
+Write tools change one record per call, except `import_transactions`, which adds up to 100 transactions to one account
+in a single database transaction. It's meant for rows an app read from a screenshot or pasted text: the app calls
+`preview_transaction_import` first, shows the user what will be added and asks before importing. Like the import in the
+web app, it applies the user's rules, and rows that look like a transaction already in MyFin (same amount and account,
+within a day and a half) or repeat an earlier row of the same import are skipped, unless the user confirms a row is
+different from the transaction it was flagged against. That only covers the flagged transaction, so retrying an import
+skips the rows it already saved. Duplicate matching is best effort: in rare cases a retry can still add a row again, and
+the result lists every created transaction by id so it can be deleted.
+Both tools show each account's balance before and after; given the current balance the banking app shows
+(`bank_balance`), they also say whether MyFin's balance after the import matches it and by how much it differs, so the
+app can point out transactions that may be missing. Write tools can't delete accounts,
+categories, entities, tags, budgets or assets, restore backups, or touch users, logins, backups or setup. The Year planner tools need the Year planner turned on and
+keep every other margin, route and move as saved. Each write call is logged (`MCP write: tool=... user=...
+connection=... record=...`, without amounts or descriptions) and updates the connection's last used time.
+
+## Connecting
+
+To connect an app, give it `<MCP_PUBLIC_URL>/mcp`:
+
+- **claude.ai and the Claude apps**: Settings > Connectors > Add custom connector. Their connectors call your server from
+  the internet, so the API must be reachable over HTTPS.
+- **Claude Code**: `claude mcp add --transport http myfin https://api.example.com/mcp`, then `/mcp` to sign in.
+- **Scripts and agents without OAuth**: create a manual token in Profile and send it as `Authorization: Bearer <token>`.
+- **Testing**: `npx @modelcontextprotocol/inspector`, then connect to `<MCP_PUBLIC_URL>/mcp`.
+
+## Reverse proxies
+
+Behind a reverse proxy, pass `/mcp`, `/oauth/*` and `/.well-known/*` through to the API, and turn off response
+buffering for `/mcp` (nginx: `proxy_buffering off;`). If the API is served under a path prefix, apps also look for
+`/.well-known/oauth-authorization-server/<prefix>` at the root of the domain.
+
 # 🙋‍♂️ Contributing
 
 This was never meant to be anything other than a little passion project of mine. However, if you're interested in taking
