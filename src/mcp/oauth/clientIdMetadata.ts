@@ -104,6 +104,22 @@ export const isClientIdMetadataUrl = (clientId: unknown): clientId is string => 
   return true;
 };
 
+/**
+ * Whether the client can call the token endpoint without authenticating (PKCE only), the one method
+ * this server offers. Clients that can use several methods list them in
+ * token_endpoint_auth_methods_supported and pick one the server advertises; their
+ * token_endpoint_auth_method is then only a preference (ChatGPT prefers private_key_jwt).
+ */
+const supportsPublicClientAuth = (doc: Record<string, unknown>) => {
+  const preferred = doc.token_endpoint_auth_method;
+  const supported = doc.token_endpoint_auth_methods_supported;
+  return (
+    preferred === undefined ||
+    preferred === 'none' ||
+    (Array.isArray(supported) && supported.includes('none'))
+  );
+};
+
 /** Validates a fetched metadata document against the URL it was fetched from. */
 export const parseClientMetadataDocument = (clientId: string, body: unknown): ClientMetadata => {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
@@ -121,7 +137,7 @@ export const parseClientMetadataDocument = (clientId: string, body: unknown): Cl
   ) {
     throw new ClientMetadataError('Client metadata document has invalid redirect_uris.');
   }
-  if (doc.token_endpoint_auth_method !== undefined && doc.token_endpoint_auth_method !== 'none') {
+  if (!supportsPublicClientAuth(doc)) {
     throw new ClientMetadataError(
       'Only public clients (token_endpoint_auth_method none) are supported.'
     );

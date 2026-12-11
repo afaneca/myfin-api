@@ -455,6 +455,56 @@ describe('MCP token lifecycle', () => {
     expect(user).toBeTruthy();
   });
 
+  test('a client that prefers private_key_jwt but supports none connects with PKCE only', async () => {
+    const { session } = await createUser('mcp-cimd');
+    await enableMcp(session);
+    const clientId = 'https://client.example/oauth/client.json';
+    const redirectUri = 'https://client.example/callback';
+    // The app was loaded after a module reset, so this must be the app's copy of the module
+    const { setClientMetadataFetcher } = await import('../../src/mcp/oauth/clientIdMetadata.js');
+    setClientMetadataFetcher(async () => ({
+      client_id: clientId,
+      client_name: 'Example App',
+      redirect_uris: [redirectUri],
+      token_endpoint_auth_method: 'private_key_jwt',
+      token_endpoint_auth_methods_supported: ['none', 'private_key_jwt'],
+      jwks_uri: 'https://client.example/oauth/jwks.json',
+    }));
+    try {
+      const params = authorizeParams(clientId, { redirect_uri: redirectUri });
+      const authorize = await fetch(`${baseUrl}/oauth/authorize?${new URLSearchParams(params)}`, {
+        redirect: 'manual',
+      });
+      expect(authorize.status).toBe(302);
+      const approve = await sessionFetch(session, 'POST', '/user/mcp/oauth/approve', params);
+      const code = new URL((await approve.json()).redirect_url).searchParams.get('code');
+      const exchanged = await tokenRequest({
+        grant_type: 'authorization_code',
+        code,
+        code_verifier: VERIFIER,
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        resource: RESOURCE,
+      });
+      expect(exchanged.status).toBe(200);
+      const tokens = await exchanged.json();
+      const list = await postMcp(tokens.access_token, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/list',
+      });
+      expect(list.status).toBe(200);
+      const refreshed = await tokenRequest({
+        grant_type: 'refresh_token',
+        refresh_token: tokens.refresh_token,
+        client_id: clientId,
+      });
+      expect(refreshed.status).toBe(200);
+    } finally {
+      setClientMetadataFetcher();
+    }
+  });
+
   test('issuing new tokens deletes the expired ones of the connection', async () => {
     const { session } = await createUser('mcp-cleanup');
     await enableMcp(session);

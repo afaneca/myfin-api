@@ -92,6 +92,28 @@ describe('client metadata document validation', () => {
     ).toThrow();
   });
 
+  test('accepts a client that prefers another auth method but also supports none', () => {
+    // What ChatGPT publishes
+    const doc = {
+      ...valid,
+      token_endpoint_auth_method: 'private_key_jwt',
+      token_endpoint_auth_methods_supported: ['none', 'private_key_jwt'],
+      jwks_uri: 'https://client.example/jwks.json',
+    };
+    expect(parseClientMetadataDocument(CLIENT_ID, doc)).toEqual(valid);
+  });
+
+  test('refuses clients that only support private_key_jwt', () => {
+    const doc = { ...valid, token_endpoint_auth_method: 'private_key_jwt' };
+    expect(() => parseClientMetadataDocument(CLIENT_ID, doc)).toThrow(/public clients/);
+    expect(() =>
+      parseClientMetadataDocument(CLIENT_ID, {
+        ...doc,
+        token_endpoint_auth_methods_supported: ['private_key_jwt'],
+      })
+    ).toThrow(/public clients/);
+  });
+
   test('refuses confidential clients', () => {
     expect(() =>
       parseClientMetadataDocument(CLIENT_ID, {
