@@ -74,7 +74,7 @@
     "joi": "^18.0.1",
     "joi-to-swagger": "^6.2.0",
     "mysql2": "^3.11.5",
-    "nodemailer": "10.6.1",
+    "nodemailer": "10.6.6",
     "prisma": "7.10.1",
     "swagger-ui-express": "^5.0.1",
     "ts-node": "^10.9.2"
@@ -87,7 +87,7 @@
       "effect": "3.22.5"
     },
     "nodemon": {
-      "minimatch": "11.0.9"
+      "minimatch": "11.0.12"
     }
   }
 }
