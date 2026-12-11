@@ -275,6 +275,8 @@ model users {
   mcp_enabled                Boolean                      @default(false)
   mcp_grants                 mcp_grants[]
   mcp_auth_codes             mcp_auth_codes[]
+  last_seen_announcement_id  Int?
+  show_announcements_on_login Boolean                     @default(true)
 }
 
 model tags {

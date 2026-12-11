@@ -35,6 +35,8 @@ type LoginUserRecord = {
   currency: string;
   is_demo: boolean;
   annual_planning_enabled: boolean;
+  last_seen_announcement_id: number | null;
+  show_announcements_on_login: boolean;
 };
 
 type PasswordUserRecord = {
@@ -69,7 +71,9 @@ const getLoginUserRecordByUsername = async (
         last_update_timestamp,
         currency,
         is_demo,
-        annual_planning_enabled
+        annual_planning_enabled,
+        last_seen_announcement_id,
+        show_announcements_on_login
       FROM users
       WHERE username = ${username}
       LIMIT 1
@@ -169,6 +173,8 @@ const userService = {
       currency: data.currency,
       is_demo: data.is_demo,
       annual_planning_enabled: normalizeDbBoolean(data.annual_planning_enabled),
+      last_seen_announcement_id: data.last_seen_announcement_id,
+      show_announcements_on_login: normalizeDbBoolean(data.show_announcements_on_login),
     };
   },
   getUserIdFromUsername: async (username: string): Promise<bigint> => {
@@ -431,6 +437,23 @@ const userService = {
         data: { annual_planning_enabled: enabled },
       });
     }, dbClient),
+  updateAnnouncementSettings: async (
+    userId: bigint,
+    settings: Pick<
+      Prisma.usersUncheckedUpdateInput,
+      'last_seen_announcement_id' | 'show_announcements_on_login'
+    >,
+    dbClient = undefined
+  ) =>
+    performDatabaseRequest(
+      async (prismaTx) =>
+        prismaTx.users.update({
+          where: { user_id: userId },
+          data: settings,
+          select: { last_seen_announcement_id: true, show_announcements_on_login: true },
+        }),
+      dbClient
+    ),
   backupUser: async (userId: bigint, dbClient = undefined) => {
     return performDatabaseRequest(
       async (prismaTx) => {

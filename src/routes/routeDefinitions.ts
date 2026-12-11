@@ -49,6 +49,7 @@ export const routeGroups: RouteGroup[] = [
       { method: 'post', path: '/demo/', handlerName: 'autoPopulateDemoData' },
       { method: 'put', path: '/changeCurrency', handlerName: 'changeCurrency' },
       { method: 'put', path: '/annual-planning', handlerName: 'setAnnualPlanning' },
+      { method: 'put', path: '/announcements', handlerName: 'updateAnnouncementSettings' },
     ],
   },
   {

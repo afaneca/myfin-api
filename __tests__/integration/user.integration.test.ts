@@ -217,6 +217,62 @@ describe('User tests', () => {
       expect(result.is_demo).toBe(true);
     });
 
+    test('Announcement settings are updated only for the authenticated user', async () => {
+      const otherUser = await UserService.createUser({
+        username: 'other',
+        password: '123',
+        email: 'other@afaneca.com',
+      });
+      const session = await UserService.attemptLogin(user.username, '123', false);
+      expect(session.last_seen_announcement_id).toBeNull();
+      expect(session.show_announcements_on_login).toBe(true);
+
+      await withTestServer(async (baseUrl) => {
+        const update = async (body: unknown, sessionkey = session.sessionkey as string) => {
+          const response = await fetch(`${baseUrl}/users/announcements`, {
+            method: 'PUT',
+            headers: {
+              authusername: user.username,
+              sessionkey,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(body),
+          });
+          const responseBody = await response.text();
+          return { status: response.status, body: response.ok ? JSON.parse(responseBody) : null };
+        };
+
+        expect(await update({ last_seen_announcement_id: 2 })).toEqual({
+          status: 200,
+          body: { last_seen_announcement_id: 2, show_announcements_on_login: true },
+        });
+        // Fields left out keep their value
+        expect(await update({ show_announcements_on_login: false })).toEqual({
+          status: 200,
+          body: { last_seen_announcement_id: 2, show_announcements_on_login: false },
+        });
+
+        for (const invalidBody of [
+          {},
+          { last_seen_announcement_id: -1 },
+          { last_seen_announcement_id: 1.5 },
+          { last_seen_announcement_id: null },
+          { show_announcements_on_login: 'maybe' },
+        ]) {
+          expect((await update(invalidBody)).body, JSON.stringify(invalidBody)).toBeNull();
+        }
+        expect((await update({ last_seen_announcement_id: 3 }, 'invalid')).status).toBe(401);
+      });
+
+      const newSession = await UserService.attemptLogin(user.username, '123', false);
+      expect(newSession.last_seen_announcement_id).toBe(2);
+      expect(newSession.show_announcements_on_login).toBe(false);
+
+      const otherSession = await UserService.attemptLogin(otherUser.username, '123', false);
+      expect(otherSession.last_seen_announcement_id).toBeNull();
+      expect(otherSession.show_announcements_on_login).toBe(true);
+    });
+
     test('Password change should be blocked for demo accounts', async () => {
       await setDemoFlag(user.user_id, true);
 
