@@ -13,6 +13,8 @@ import { Prisma } from '../generated/prisma/client.js';
 import DateTimeUtils from '../utils/DateTimeUtils.js';
 import ConvertUtils from '../utils/convertUtils.js';
 
+export const MAX_MATRIX_BUDGETS = 12;
+
 type BudgetMatrixBudget = {
   budget_id: bigint;
   month: number;
@@ -102,8 +104,12 @@ class BudgetMatrixService {
     requestedBudgetIds: Array<number | bigint>,
     dbClient = prisma
   ) {
-    if (!requestedBudgetIds || requestedBudgetIds.length === 0 || requestedBudgetIds.length > 5) {
-      throw APIError.badRequest('Select between one and five budgets.');
+    if (
+      !requestedBudgetIds ||
+      requestedBudgetIds.length === 0 ||
+      requestedBudgetIds.length > MAX_MATRIX_BUDGETS
+    ) {
+      throw APIError.badRequest(`Select between 1 and ${MAX_MATRIX_BUDGETS} budgets.`);
     }
 
     let budgetIds: bigint[];
@@ -121,8 +127,8 @@ class BudgetMatrixService {
       throw APIError.badRequest('Budget ids must be positive integers.');
     }
 
-    if (budgetIds.length > 5) {
-      throw APIError.badRequest('Select between one and five budgets.');
+    if (budgetIds.length > MAX_MATRIX_BUDGETS) {
+      throw APIError.badRequest(`Select between 1 and ${MAX_MATRIX_BUDGETS} budgets.`);
     }
 
     const budgets = await dbClient.budgets.findMany({

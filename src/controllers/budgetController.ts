@@ -3,7 +3,7 @@ import joi from 'joi';
 import { MYFIN } from '../consts.js';
 import APIError from '../errorHandling/apiError.js';
 import AnnualPlanService from '../services/annualPlanService.js';
-import BudgetMatrixService from '../services/budgetMatrixService.js';
+import BudgetMatrixService, { MAX_MATRIX_BUDGETS } from '../services/budgetMatrixService.js';
 import BudgetService from '../services/budgetService.js';
 import BudgetYearSummaryService from '../services/budgetYearSummaryService.js';
 import Logger from '../utils/Logger.js';
@@ -77,7 +77,7 @@ const getBudget = async (req, res, next) => {
 const getBudgetMatrixSchema = joi.object({
   budget_ids: joi
     .string()
-    .pattern(/^[1-9]\d*(,[1-9]\d*){0,4}$/)
+    .pattern(new RegExp(`^[1-9]\\d*(,[1-9]\\d*){0,${MAX_MATRIX_BUDGETS - 1}}$`))
     .required(),
 }).unknown(true);
 
