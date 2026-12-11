@@ -315,6 +315,26 @@ describe('Budget list tests', () => {
       openBudgetId,
     ]);
   });
+
+  test('accepts up to twelve budgets in the matrix and rejects more', async () => {
+    const budgets = [];
+    for (let month = 1; month <= 12; month++) {
+      budgets.push(
+        await prisma.budgets.create({
+          data: { month, year: 2030, observations: '', is_open: true, users_user_id: userId },
+        })
+      );
+    }
+    const ids = budgets.map((budget) => budget.budget_id);
+
+    const response = await BudgetMatrixService.getBudgetMatrix(userId, ids);
+    expect(response.budgets.map((budget) => budget.budget_id)).toEqual(ids);
+
+    await expect(
+      BudgetMatrixService.getBudgetMatrix(userId, [...ids, openBudgetId])
+    ).rejects.toMatchObject({ code: 400 });
+  });
+
   test('loads one to five budgets with shared categories and detail-consistent values', async () => {
     const fourthBudget = await prisma.budgets.create({
       data: {
@@ -552,17 +572,7 @@ describe('Budget list tests', () => {
     expect(total).toBe(86.4);
   });
 
-  test('rejects more than five budgets and budgets owned by another user', async () => {
-    await expect(
-      BudgetMatrixService.getBudgetMatrix(userId, [
-        closedBudgetId,
-        openBudgetId,
-        zeroCreditBudgetId,
-        4n,
-        5n,
-        6n,
-      ])
-    ).rejects.toMatchObject({ code: 400 });
+  test('rejects budgets owned by another user in the matrix', async () => {
     await expect(
       BudgetMatrixService.getBudgetMatrix(userId, [999999999999n])
     ).rejects.toMatchObject({ code: 404 });
