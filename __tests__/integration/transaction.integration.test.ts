@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { prisma } from '../../src/config/prisma.js';
 import { MYFIN } from '../../src/consts.js';
 import AccountService from '../../src/services/accountService.js';
 import TransactionService from '../../src/services/transactionService.js';
@@ -332,5 +333,56 @@ describe('Transaction tests', () => {
     await assertCurrentAccountBalance(account1.account_id, 500_00);
     await assertCurrentAccountBalance(account2.account_id, 0.0);
     await assertCurrentAccountBalance(account3.account_id, 500_00);
+  });
+
+  test('A partial update keeps the fields it leaves out and follows the type rules', async () => {
+    const trx = await TransactionService.createTransaction(user.user_id, {
+      account_from_id: account1.account_id,
+      account_to_id: account2.account_id,
+      amount: 40,
+      category_id: null,
+      date_timestamp: DateTimeUtils.getCurrentUnixTimestamp(),
+      description: 'rent share',
+      entity_id: null,
+      is_essential: false,
+      tags: ['home'],
+      type: MYFIN.TRX_TYPES.TRANSFER,
+    });
+    const id = trx.transaction_id;
+
+    // Turning a transfer into an expense clears its destination account
+    await TransactionService.patchTransaction(user.user_id, id, {
+      type: MYFIN.TRX_TYPES.EXPENSE,
+      amount: 12.5,
+    });
+    const updated = await prisma.transactions.findUniqueOrThrow({
+      where: { transaction_id: id },
+      include: { transaction_has_tags: { include: { tags: true } } },
+    });
+    expect(updated).toMatchObject({
+      type: MYFIN.TRX_TYPES.EXPENSE,
+      amount: 1250n,
+      description: 'rent share',
+      accounts_account_from_id: account1.account_id,
+      accounts_account_to_id: null,
+    });
+    expect(updated.transaction_has_tags.map((link) => link.tags.name)).toEqual(['home']);
+    await assertCurrentAccountBalance(account1.account_id, -12.5);
+    await assertCurrentAccountBalance(account2.account_id, 0);
+
+    // An income needs a destination account
+    await expect(
+      TransactionService.patchTransaction(user.user_id, id, { type: MYFIN.TRX_TYPES.INCOME })
+    ).rejects.toMatchObject({ code: 400 });
+
+    // Another user's transaction reads as missing
+    const other = await UserService.createUser({
+      username: 'other',
+      password: '123',
+      email: 'other@myfinbudget.com',
+    });
+    await expect(
+      TransactionService.patchTransaction(other.user_id, id, { description: 'mine now' })
+    ).rejects.toMatchObject({ code: 404 });
   });
 });

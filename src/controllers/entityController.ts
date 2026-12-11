@@ -28,10 +28,12 @@ const createEntity = async (req: Request, res: Response, next: NextFunction) => 
   try {
     const sessionData = await CommonsController.checkAuthSessionValidity(req);
     const input = await createEntitySchema.validateAsync(req.body);
-    await EntityService.createEntity({
+    const created = await EntityService.createEntity({
       users_user_id: sessionData.userId,
       name: input.name,
     });
+    // For in-process callers (MCP tools); not part of the HTTP response
+    res.locals.createdId = created.entity_id;
 
     return res.json('Entity successfully created!');
   } catch (err) {

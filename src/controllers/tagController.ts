@@ -43,11 +43,13 @@ const createTag = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const sessionData = await CommonsController.checkAuthSessionValidity(req);
     const input = await createTagSchema.validateAsync(req.body);
-    await TagService.createTag({
+    const created = await TagService.createTag({
       users_user_id: sessionData.userId,
       name: input.name,
       description: input.description,
     });
+    // For in-process callers (MCP tools); not part of the HTTP response
+    res.locals.createdId = created.tag_id;
     res.json('Tag successfully created!');
   } catch (err) {
     Logger.addLog(err);

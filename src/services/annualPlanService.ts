@@ -1,6 +1,7 @@
 import { performDatabaseRequest, prisma } from '../config/prisma.js';
 import { MYFIN } from '../consts.js';
 import APIError from '../errorHandling/apiError.js';
+import type { Prisma } from '../generated/prisma/client.js';
 import DateTimeUtils from '../utils/DateTimeUtils.js';
 import ConvertUtils from '../utils/convertUtils.js';
 import { moneyInCents } from './budgetAllocationService.js';
@@ -242,7 +243,7 @@ export const computeAnnualPlan = (input: AnnualPlanComputationInput) => {
     month: number,
     id: string,
     routable: bigint,
-    incoming: Array<[string, string, bigint]>,
+    incoming: Array<[string, string, bigint]>
   ) => {
     let routedOut = 0n;
     if (routable <= 0n) return routedOut;
@@ -500,6 +501,31 @@ export const getYearProgress = (year: number, now: Date) => {
 
 const toBigIntId = (value: number | bigint) => BigInt(value);
 
+/** Two transactions locked the same row at once and the database refused the second's read. */
+// biome-ignore lint/suspicious/noExplicitAny: Prisma and driver adapter errors are untyped
+const isWriteConflict = (err: any) =>
+  err?.code === 'P2034' ||
+  err?.meta?.driverAdapterError?.cause?.kind === 'TransactionWriteConflict' ||
+  String(err?.meta?.driverAdapterError?.message).includes('TransactionWriteConflict');
+
+const versionConflict = () =>
+  new APIError(
+    409,
+    'The annual plan was changed somewhere else. Reload it and try again.',
+    'ANNUAL_PLAN_VERSION_CONFLICT'
+  );
+
+/** How many times an edit of the plan is tried when other saves of the year keep landing first. */
+const EDIT_ATTEMPTS = 3;
+
+export type NewAnnualPlanMove = {
+  source_category_id: number;
+  /** Null takes the money out of the plan. */
+  destination_category_id: number | null;
+  amount: number;
+  moved_timestamp: number;
+};
+
 class AnnualPlanService {
   /** Configuration saved for `year`, or the one of the most recent earlier year when `year` has none. */
   static async getConfig(
@@ -584,13 +610,7 @@ class AnnualPlanService {
         WHERE users_user_id = ${userId} AND year = ${year}
         FOR UPDATE`;
       const currentVersion = Number(locked[0]?.version ?? 0);
-      if (currentVersion !== input.version) {
-        throw new APIError(
-          409,
-          'The annual plan was changed somewhere else. Reload it and try again.',
-          'ANNUAL_PLAN_VERSION_CONFLICT'
-        );
-      }
+      if (currentVersion !== input.version) throw versionConflict();
 
       const savedPlans = await db.category_annual_plans.findMany({
         where: { users_user_id: userId, year },
@@ -765,8 +785,189 @@ class AnnualPlanService {
           updated_timestamp: BigInt(DateTimeUtils.getCurrentUnixTimestamp()),
         },
       });
-    }, dbClient);
+    }, dbClient).catch((err) => {
+      // Two saves of the same year at once: the database refuses the second one's locked read
+      // ("record has changed"), which means the same as a version conflict
+      if (isWriteConflict(err)) throw versionConflict();
+      throw err;
+    });
     return AnnualPlanService.getConfig(userId, year);
+  }
+
+  /**
+   * Changes one item of the year's plan and saves everything else as it was. `edit` changes
+   * `current` in place and may refuse by throwing; its result is returned.
+   *
+   * The year's row is locked first, the same lock every save of the year takes, so no other save
+   * can land between reading the plan and saving it. A year without a plan of its own shows the
+   * latest earlier year's margins and routes. Taking the lock creates the year's row, which would
+   * hide them, so a new year (version 0) first saves the earlier year's margins and routes as its
+   * own, as the web app does on its first save.
+   */
+  private static async editYear<T>(
+    userId: bigint,
+    year: number,
+    edit: (current: AnnualPlanConfig, tx: Prisma.TransactionClient) => T | Promise<T>
+  ) {
+    const run = () =>
+      prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`
+          INSERT IGNORE INTO annual_plan_years (users_user_id, year, version, updated_timestamp)
+          VALUES (${userId}, ${year}, 0, 0)`;
+        const locked = await tx.$queryRaw<Array<{ version: number }>>`
+          SELECT version FROM annual_plan_years
+          WHERE users_user_id = ${userId} AND year = ${year}
+          FOR UPDATE`;
+        let inheritedFrom: number | null = null;
+        if (Number(locked[0]?.version ?? 0) === 0) {
+          const earlier = await tx.annual_plan_years.findFirst({
+            where: { users_user_id: userId, year: { lt: year } },
+            orderBy: { year: 'desc' },
+          });
+          if (earlier) {
+            const inherited = await AnnualPlanService.getConfig(userId, earlier.year, tx as never);
+            await AnnualPlanService.saveConfig(
+              userId,
+              year,
+              { version: 0, plans: inherited.plans, routes: inherited.routes, moves: [] },
+              tx as never
+            );
+            inheritedFrom = earlier.year;
+          }
+        }
+        const current = await AnnualPlanService.getConfig(userId, year, tx as never);
+        const result = await edit(current, tx);
+        await AnnualPlanService.saveConfig(userId, year, current, tx as never);
+        return { result, inheritedFrom };
+      });
+    // When someone saves the year at the same moment, the database refuses the later locked read.
+    // Trying again starts from their saved changes.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const outcome = await run();
+        return { ...outcome, config: await AnnualPlanService.getConfig(userId, year) };
+      } catch (err) {
+        if (!isWriteConflict(err)) throw err;
+        if (attempt >= EDIT_ATTEMPTS) throw versionConflict();
+      }
+    }
+  }
+
+  /**
+   * Sets one category's yearly margin and/or whether it keeps its surplus, adding it to the plan
+   * if needed (a margin is required then). Returns the category's previous values, if it had any.
+   */
+  static async setCategoryPlan(
+    userId: bigint,
+    year: number,
+    categoryId: number,
+    change: { margin?: number; keepSurplus?: boolean }
+  ) {
+    return AnnualPlanService.editYear(userId, year, (current) => {
+      const plan = current.plans.find((p) => Number(p.category_id) === categoryId);
+      const previous = plan ? { margin: plan.margin, keep_surplus: plan.keep_surplus } : null;
+      if (plan) {
+        plan.margin = change.margin ?? plan.margin;
+        plan.keep_surplus = change.keepSurplus ?? plan.keep_surplus;
+      } else if (change.margin === undefined) {
+        throw APIError.badRequest(
+          `Category ${categoryId} is not in the ${year} plan yet; give it a margin to add it.`
+        );
+      } else {
+        current.plans.push({
+          category_id: BigInt(categoryId),
+          margin: change.margin,
+          keep_surplus: change.keepSurplus ?? true,
+        });
+      }
+      return previous;
+    });
+  }
+
+  /**
+   * Adds, changes or (with percent 0) removes the surplus route from `source` to `destination`.
+   * Returns the route's previous percent, or null when it is new.
+   */
+  static async setSurplusRoute(
+    userId: bigint,
+    year: number,
+    source: number,
+    destination: number,
+    percent: number
+  ) {
+    return AnnualPlanService.editYear(userId, year, (current) => {
+      const index = current.routes.findIndex(
+        (route) =>
+          Number(route.source_category_id) === source &&
+          Number(route.destination_category_id) === destination
+      );
+      const previous = index >= 0 ? current.routes[index].percent : null;
+      if (index < 0 && percent === 0) {
+        throw APIError.badRequest(
+          `There is no route from category ${source} to category ${destination} in ${year}.`
+        );
+      }
+      if (percent === 0) current.routes.splice(index, 1);
+      else if (index >= 0) current.routes[index].percent = percent;
+      else {
+        current.routes.push({
+          source_category_id: BigInt(source),
+          destination_category_id: BigInt(destination),
+          percent,
+        });
+      }
+      return previous;
+    });
+  }
+
+  /**
+   * Adds one move, if the source category has that much money available (free_now). The check
+   * runs under the year's lock, so no other save of the plan lands between it and the save.
+   * Budgets and transactions aren't part of that lock: an expense added at the same moment
+   * changes the balance just as it would a second after the move.
+   */
+  static async addMove(userId: bigint, year: number, move: NewAnnualPlanMove) {
+    const { result: available, config } = await AnnualPlanService.editYear(
+      userId,
+      year,
+      async (current, tx) => {
+        const overview = await AnnualPlanService.getOverview(userId, year, new Date(), tx as never);
+        if (!overview.enabled) throw APIError.badRequest('The Year planner is turned off.');
+        const source = overview.categories.find(
+          (cat) => Number(cat.category_id) === move.source_category_id
+        );
+        if (!source) {
+          throw APIError.badRequest(
+            `Category ${move.source_category_id} has no yearly margin in ${year}.`
+          );
+        }
+        const free = Math.round(source.free_now * 100) / 100;
+        if (move.amount > free + 0.0001) {
+          throw APIError.badRequest(
+            `Category ${move.source_category_id} only has ${free} available in ${year}; nothing was moved.`
+          );
+        }
+        current.moves.push({
+          move_id: 0n, // saving gives it its id
+          source_category_id: BigInt(move.source_category_id),
+          destination_category_id:
+            move.destination_category_id === null ? null : BigInt(move.destination_category_id),
+          amount: move.amount,
+          moved_timestamp: move.moved_timestamp,
+        });
+        return free;
+      }
+    );
+    const saved = config.moves
+      .filter(
+        (m) =>
+          Number(m.source_category_id) === move.source_category_id &&
+          (m.destination_category_id === null ? null : Number(m.destination_category_id)) ===
+            move.destination_category_id &&
+          m.moved_timestamp === move.moved_timestamp
+      )
+      .sort((a, b) => Number(b.move_id - a.move_id))[0];
+    return { config, move: saved, available };
   }
 
   static async getOverview(

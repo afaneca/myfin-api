@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import APIError from '../../src/errorHandling/apiError.js';
 import TagService from '../../src/services/tagService.js';
-import TransactionService from '../../src/services/transactionService.js';
+import TransactionService, { accountProblem } from '../../src/services/transactionService.js';
 import { mockedPrisma } from './prisma.mock.js';
 
 const USER_ID = 1n;
@@ -256,5 +256,17 @@ describe('transactionService category and entity ownership', () => {
     ).rejects.toThrow('stop here');
     expect(mockedPrisma.categories.findFirst).not.toHaveBeenCalled();
     expect(mockedPrisma.entities.findFirst).not.toHaveBeenCalled();
+  });
+});
+
+describe('transactionService.accountProblem', () => {
+  test('accounts must match the transaction type', () => {
+    expect(accountProblem('E', 1, undefined)).toBeNull();
+    expect(accountProblem('E', undefined, 2)).toMatch(/account_from_id/);
+    expect(accountProblem('I', undefined, 2)).toBeNull();
+    expect(accountProblem('I', 1, null)).toMatch(/account_to_id/);
+    expect(accountProblem('T', 1, 2)).toBeNull();
+    expect(accountProblem('T', 1, null)).toMatch(/both/);
+    expect(accountProblem('T', 1, 1)).toMatch(/different/);
   });
 });

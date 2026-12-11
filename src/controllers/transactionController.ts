@@ -5,6 +5,7 @@ import APIError from '../errorHandling/apiError.js';
 import AccountService from '../services/accountService.js';
 import CategoryService from '../services/categoryService.js';
 import EntityService from '../services/entityService.js';
+import TransactionImportService from '../services/transactionImportService.js';
 import TransactionService from '../services/transactionService.js';
 import Logger from '../utils/Logger.js';
 import ConvertUtils from '../utils/convertUtils.js';
@@ -103,10 +104,12 @@ const createTransaction = async (req, res, next) => {
   try {
     const sessionData = await CommonsController.checkAuthSessionValidity(req);
     const trx = await createTransactionSchema.validateAsync(req.body);
-    await TransactionService.createTransaction(sessionData.userId, {
+    const added = await TransactionService.createTransaction(sessionData.userId, {
       ...trx,
       tags: JSON.parse(trx.tags),
     });
+    // For in-process callers (MCP tools); not part of the HTTP response
+    res.locals.createdId = added.transaction_id;
     res.json(`Transaction successfully created`);
   } catch (err) {
     Logger.addLog(err);
@@ -276,8 +279,38 @@ const importTransactionsStep1 = async (req: Request, res: Response, next: NextFu
       }),
     ]);
 
+    const duplicates = await TransactionImportService.findLikelyDuplicates(
+      sessionData.userId,
+      input.account_id,
+      fillData.map((fill, index) => ({
+        row: index,
+        dateTimestamp: Number(fill.date),
+        amount: Number(fill.amount),
+        description: fill.description ?? '',
+        accountFromId: fill.selectedAccountFromID ? Number(fill.selectedAccountFromID) : null,
+        accountToId: fill.selectedAccountToID ? Number(fill.selectedAccountToID) : null,
+      }))
+    );
+
     res.json({
-      fillData,
+      // possibleDuplicate: an existing transaction, or the index of an earlier row, it may repeat
+      fillData: fillData.map((fill, index) => {
+        const duplicate = duplicates.get(index);
+        return {
+          ...fill,
+          possibleDuplicate:
+            duplicate?.kind === 'existing'
+              ? {
+                  transaction_id: duplicate.trx.transactionId,
+                  date_timestamp: duplicate.trx.dateTimestamp,
+                  amount: duplicate.trx.amount,
+                  description: duplicate.trx.description,
+                }
+              : duplicate?.kind === 'earlier_row'
+                ? { same_as_index: duplicate.row }
+                : null,
+        };
+      }),
       categories,
       entities,
       accounts: accounts.map((acc) => ({
@@ -301,11 +334,11 @@ const importTransactionsStep2 = async (req: Request, res: Response, next: NextFu
     const sessionData = await CommonsController.checkAuthSessionValidity(req);
     const input = await importTrxStep2Schema.validateAsync(req.body);
 
-    const importedCnt = await TransactionService.createTransactionsInBulk(
+    const createdIds = await TransactionService.createTransactionsInBulk(
       sessionData.userId,
       JSON.parse(input.trx_list)
     );
-    res.json(`${importedCnt} transactions successfully imported!`);
+    res.json(`${createdIds.length} transactions successfully imported!`);
   } catch (err) {
     Logger.addLog(err);
     next(err || APIError.internalServerError());
