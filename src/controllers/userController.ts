@@ -170,6 +170,28 @@ const setAnnualPlanning = async (req: Request, res: Response, next: NextFunction
   }
 };
 
+const updateAnnouncementSettingsSchema = joi
+  .object({
+    // Stored as a signed 32-bit integer
+    last_seen_announcement_id: joi.number().integer().min(0).max(2147483647),
+    show_announcements_on_login: joi.boolean(),
+  })
+  .or('last_seen_announcement_id', 'show_announcements_on_login');
+const updateAnnouncementSettings = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const sessionData = await CommonsController.checkAuthSessionValidity(req);
+    const input = await updateAnnouncementSettingsSchema.validateAsync(req.body);
+    const settings = await UserService.updateAnnouncementSettings(sessionData.userId, input);
+    res.json({
+      last_seen_announcement_id: settings.last_seen_announcement_id,
+      show_announcements_on_login: settings.show_announcements_on_login,
+    });
+  } catch (err) {
+    Logger.addLog(err);
+    next(err || APIError.internalServerError());
+  }
+};
+
 const backupUser = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const sessionData = await CommonsController.checkAuthSessionValidity(req);
@@ -258,6 +280,7 @@ export default {
   setNewPassword,
   changeCurrency,
   setAnnualPlanning,
+  updateAnnouncementSettings,
   backupUser,
   restoreUser,
 };
