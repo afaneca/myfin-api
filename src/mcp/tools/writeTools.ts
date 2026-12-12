@@ -8,7 +8,7 @@ import {
 import AnnualPlanService from '../../services/annualPlanService.js';
 import TransactionService, { accountProblem } from '../../services/transactionService.js';
 import { rethrowServiceError } from '../internalApi.js';
-import { amount, isoDate, optionalId, trxTypeCode, yearMonth } from './format.js';
+import { amount, budgetItems, isoDate, optionalId, trxTypeCode, yearMonth } from './format.js';
 import { findOwnedTransaction, transactionView } from './transactionLookup.js';
 import { type McpToolDefinition, type ToolContext, ToolInputError, defineTool } from './types.js';
 
@@ -329,11 +329,24 @@ const createTag = defineTool({
 
 // BUDGETS
 
+const budgetItemsSchema = z
+  .array(z.object({ label: z.string().trim().min(1).max(255), amount: moneySchema }))
+  .max(50)
+  .optional();
+
+/** The category's plan in a budget read with GET /budgets/:id. */
+const plannedValues = (cat: Json) => ({
+  planned_expenses: amount(cat.planned_amount_debit),
+  planned_income: amount(cat.planned_amount_credit),
+  expense_items: budgetItems(cat.expense_items),
+  income_items: budgetItems(cat.income_items),
+});
+
 const setBudgetValues = defineTool({
   name: 'set_budget_values',
   access: 'write',
   title: 'Set planned budget amounts',
-  description: `Sets the planned expenses and/or income of one or more categories in one monthly budget (find it with list_budgets or get_budget). Values replace what was planned. Closed budgets can't be changed. A category whose plan is split into items can only be set to the items' total. ${CONFIRM}`,
+  description: `Sets the plan of one or more categories in one monthly budget (find it with list_budgets or get_budget). Values replace what was planned. Closed budgets can't be changed. Plan a category either as one amount (planned_expenses, planned_income) or as a list of items (expense_items, income_items), whose total becomes the planned amount. An item list replaces the category's current items, so send the full list: items left out are removed. An empty list removes the items and keeps their total as one amount, unless planned_expenses or planned_income gives a new one. While a category has items, change its plan through its items. ${CONFIRM}`,
   inputSchema: z.object({
     budget_id: idSchema,
     values: z
@@ -343,9 +356,19 @@ const setBudgetValues = defineTool({
             category_id: idSchema,
             planned_expenses: moneySchema.optional(),
             planned_income: moneySchema.optional(),
+            expense_items: budgetItemsSchema.describe(
+              'Full list of planned expense items, e.g. [{"label": "Rent", "amount": 900}]'
+            ),
+            income_items: budgetItemsSchema.describe('Full list of planned income items'),
           })
-          .refine((v) => v.planned_expenses !== undefined || v.planned_income !== undefined, {
-            message: 'Pass planned_expenses, planned_income or both',
+          .refine((v) => Object.keys(v).some((key) => key !== 'category_id'), {
+            message: 'Pass a planned amount or an item list',
+          })
+          .refine((v) => !(v.planned_expenses !== undefined && v.expense_items?.length), {
+            message: 'Pass planned_expenses or expense_items, not both',
+          })
+          .refine((v) => !(v.planned_income !== undefined && v.income_items?.length), {
+            message: 'Pass planned_income or income_items, not both',
           })
       )
       .min(1)
@@ -372,7 +395,7 @@ const setBudgetValues = defineTool({
       );
     }
     ctx.setAuditRecord(`budget ${budgetId}`);
-    const saved: Json[] = [];
+    const savedIds: number[] = [];
     for (const value of values) {
       try {
         await ctx.api.call('PUT /budgets/:id', {
@@ -381,32 +404,34 @@ const setBudgetValues = defineTool({
             category_id: value.category_id,
             planned_expense: value.planned_expenses,
             planned_income: value.planned_income,
+            expense_items: value.expense_items,
+            income_items: value.income_items,
           },
         });
       } catch (err) {
-        if (!saved.length) throw err;
+        if (!savedIds.length) throw err;
         throw new ToolInputError(
-          `Saved categories ${saved.map((s) => s.category_id).join(', ')}, then category ${value.category_id} failed: ${(err as Error).message}. The remaining categories were not changed.`
+          `Saved categories ${savedIds.join(', ')}, then category ${value.category_id} failed: ${(err as Error).message}. The remaining categories were not changed.`
         );
       }
-      const cat = categories.get(value.category_id);
-      saved.push({
-        category_id: value.category_id,
-        name: cat.name,
-        planned_expenses: value.planned_expenses ?? amount(cat.planned_amount_debit),
-        planned_income: value.planned_income ?? amount(cat.planned_amount_credit),
-        previous: {
-          planned_expenses: amount(cat.planned_amount_debit),
-          planned_income: amount(cat.planned_amount_credit),
-        },
-      });
+      savedIds.push(value.category_id);
     }
+    // Read back what was saved: with items, the planned amount is their total
+    const saved = await ctx.api.call<Json>('GET /budgets/:id', { params: { id: budgetId } });
+    const savedCategories = new Map<number, Json>(
+      (saved.categories ?? []).map((cat: Json) => [Number(cat.category_id), cat])
+    );
     return {
       updated: true,
       currency: ctx.currency,
       budget_id: budgetId,
       month: yearMonth(Number(budget.year), Number(budget.month)),
-      categories: saved,
+      categories: savedIds.map((categoryId) => ({
+        category_id: categoryId,
+        name: categories.get(categoryId).name,
+        ...plannedValues(savedCategories.get(categoryId) ?? {}),
+        previous: plannedValues(categories.get(categoryId)),
+      })),
     };
   },
 });

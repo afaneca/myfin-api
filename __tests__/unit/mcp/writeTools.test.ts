@@ -112,6 +112,19 @@ describe('input schemas', () => {
       false
     );
     expect(accepts('set_budget_values', { budget_id: 1, values: [value, value] })).toBe(false);
+
+    const items = [{ label: 'Rent', amount: 900 }];
+    const withItems = (v: object) => accepts('set_budget_values', { budget_id: 1, values: [v] });
+    expect(withItems({ category_id: 2, expense_items: items, income_items: [] })).toBe(true);
+    // An empty list with a new amount turns the items back into one amount
+    expect(withItems({ category_id: 2, expense_items: [], planned_expenses: 50 })).toBe(true);
+    expect(withItems({ category_id: 2, expense_items: items, planned_expenses: 900 })).toBe(false);
+    expect(withItems({ category_id: 2, income_items: items, planned_income: 900 })).toBe(false);
+    expect(withItems({ category_id: 2, expense_items: [{ label: ' ', amount: 1 }] })).toBe(false);
+    expect(withItems({ category_id: 2, expense_items: [{ label: 'A', amount: 1.005 }] })).toBe(
+      false
+    );
+    expect(withItems({ category_id: 2, expense_items: [{ label: 'A', amount: -1 }] })).toBe(false);
   });
 
   test('Year planner tools', () => {

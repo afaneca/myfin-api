@@ -117,7 +117,7 @@ checks apply, and amounts are decimals in the user's currency.
 | `search_transactions`             | Transactions matching a text, optionally in one month                      |
 | `get_category_month_transactions` | Transactions of one category in one month                                  |
 | `list_budgets`                    | Monthly budgets with planned and actual totals                             |
-| `get_budget`                      | One month's budget by category                                             |
+| `get_budget`                      | One month's budget by category, with each category's breakdown items       |
 | `get_year_planner`                | Year planner: planned vs actual per category, margins, routes and moves    |
 | `get_month_breakdown`             | Income and expenses of one month by category                               |
 | `get_category_trend`              | Monthly totals of one category, entity or tag                              |
@@ -135,7 +135,7 @@ checks apply, and amounts are decimals in the user's currency.
 | `create_category`        | Adds one category                                                                            |
 | `create_entity`          | Adds one entity (payee or payer)                                                             |
 | `create_tag`             | Adds one tag                                                                                 |
-| `set_budget_values`      | Sets planned expenses or income of categories in one open monthly budget                     |
+| `set_budget_values`      | Sets planned expenses or income of categories in one open budget, as amounts or breakdowns   |
 | `set_year_plan_category` | Year planner: sets one category's yearly margin and whether it keeps its surplus             |
 | `set_year_plan_route`    | Year planner: adds, changes or removes one surplus route                                     |
 | `move_year_plan_money`   | Year planner: moves money from a category's yearly balance to another category or out of it  |
