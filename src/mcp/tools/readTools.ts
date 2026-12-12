@@ -3,8 +3,10 @@ import {
   UNTRUSTED_TEXT_NOTE,
   accountTypeLabel,
   amount,
+  budgetItems,
   isoDate,
   named,
+  nonEmpty,
   optionalId,
   statusLabel,
   trxTypeCode,
@@ -273,7 +275,7 @@ const getBudget = defineTool({
   access: 'read',
   title: 'Get one monthly budget',
   description:
-    "Returns one month's budget by category: planned and actual income and expenses, plus 12-month averages. Pass budget_id, or month and year. Categories with nothing planned or spent are left out unless include_empty is true.",
+    "Returns one month's budget by category: planned and actual income and expenses, the planned items a category's plan is split into (expense_items, income_items), plus 12-month averages. Pass budget_id, or month and year. Categories with nothing planned or spent are left out unless include_empty is true.",
   inputSchema: z
     .object({
       budget_id: z.number().int().positive().optional(),
@@ -304,6 +306,9 @@ const getBudget = defineTool({
         avg_12_months_expenses: amount(cat.avg_12_months_debit),
         avg_12_months_income: amount(cat.avg_12_months_credit),
         excluded_from_budgets: Boolean(cat.exclude_from_budgets) || undefined,
+        // The planned items a category's plan is split into, when it has any
+        expense_items: nonEmpty(budgetItems(cat.expense_items)),
+        income_items: nonEmpty(budgetItems(cat.income_items)),
       }))
       .filter(
         (cat: Json) =>

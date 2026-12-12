@@ -919,6 +919,81 @@ describe('MCP write tools', () => {
       planned_expenses: 432.1,
     });
 
+    // Breakdowns: items replace the category's items and their total is the planned amount
+    const budgetId = Number(openBudget.budget_id);
+    const planOf = async () =>
+      (
+        await callTool(client, 'get_budget', { budget_id: budgetId, include_empty: true })
+      ).structuredContent.categories.find((c: Json) => c.category_id === categoryId);
+    const split = await ok(client, 'set_budget_values', {
+      budget_id: budgetId,
+      values: [
+        {
+          category_id: categoryId,
+          expense_items: [
+            { label: 'Rent', amount: 900 },
+            { label: 'Water', amount: 30.5 },
+          ],
+          income_items: [{ label: 'Refund', amount: 12 }],
+        },
+      ],
+    });
+    expect(split.categories[0]).toMatchObject({
+      planned_expenses: 930.5,
+      planned_income: 12,
+      expense_items: [
+        { label: 'Rent', amount: 900 },
+        { label: 'Water', amount: 30.5 },
+      ],
+      previous: { planned_expenses: 432.1, expense_items: [] },
+    });
+    expect(await planOf()).toMatchObject({
+      planned_expenses: 930.5,
+      expense_items: [
+        { label: 'Rent', amount: 900 },
+        { label: 'Water', amount: 30.5 },
+      ],
+      income_items: [{ label: 'Refund', amount: 12 }],
+    });
+
+    // Items left out are removed; the income items are kept when not sent
+    const edited = await ok(client, 'set_budget_values', {
+      budget_id: budgetId,
+      values: [{ category_id: categoryId, expense_items: [{ label: 'Rent', amount: 950 }] }],
+    });
+    expect(edited.categories[0]).toMatchObject({
+      planned_expenses: 950,
+      expense_items: [{ label: 'Rent', amount: 950 }],
+      planned_income: 12,
+      income_items: [{ label: 'Refund', amount: 12 }],
+    });
+
+    // While a category has items, a single amount that differs from their total is refused
+    expect(
+      await refused(client, 'set_budget_values', {
+        budget_id: budgetId,
+        values: [{ category_id: categoryId, planned_expenses: 100 }],
+      })
+    ).toContain('conflicts with its breakdown');
+    expect((await planOf()).planned_expenses).toBe(950);
+
+    // An empty list with a new amount goes back to a single amount
+    await ok(client, 'set_budget_values', {
+      budget_id: budgetId,
+      values: [
+        { category_id: categoryId, expense_items: [], planned_expenses: 200, income_items: [] },
+      ],
+    });
+    const single = await planOf();
+    expect(single).toMatchObject({ planned_expenses: 200, planned_income: 12 });
+    expect(single.expense_items).toBeUndefined();
+    expect(single.income_items).toBeUndefined();
+    expect(
+      await prisma.budget_category_items.count({
+        where: { budgets_budget_id: openBudget.budget_id },
+      })
+    ).toBe(0);
+
     expect(
       await refused(client, 'set_budget_values', {
         budget_id: Number(closedBudget.budget_id),
@@ -1127,6 +1202,20 @@ describe('MCP write tools', () => {
       budget_id: Number(victimBudget.budget_id),
       values: [{ category_id: Number(victimCategory.category_id), planned_expenses: 1 }],
     });
+    await refused(client, 'set_budget_values', {
+      budget_id: Number(victimBudget.budget_id),
+      values: [
+        {
+          category_id: Number(victimCategory.category_id),
+          expense_items: [{ label: 'Mine now', amount: 1 }],
+        },
+      ],
+    });
+    expect(
+      await prisma.budget_category_items.count({
+        where: { budgets_budget_id: victimBudget.budget_id },
+      })
+    ).toBe(0);
     await refused(client, 'update_asset_value', {
       asset_id: Number(victimAsset.asset_id),
       value: 1,
