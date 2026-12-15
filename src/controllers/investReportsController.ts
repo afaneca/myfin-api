@@ -11,11 +11,14 @@ const getAnnualReportParamsSchema = () =>
     year: joi.number().integer().min(1900).max(DateTimeUtils.getCurrentYear()).required(),
   });
 
-// Repeat the param for several assets (?assets=1&assets=2).
+// Repeat the param for several assets (?assets=1&assets=2). Other params, such as the
+// clients' cache-buster t, are ignored.
 const getAnnualReportQuerySchema = () =>
-  joi.object({
-    assets: joi.array().single().items(joi.number().integer().positive()).max(500),
-  });
+  joi
+    .object({
+      assets: joi.array().single().items(joi.number().integer().positive()).max(500),
+    })
+    .unknown(true);
 
 const getAnnualReport = async (req: Request, res: Response, next: NextFunction) => {
   try {

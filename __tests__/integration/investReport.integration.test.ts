@@ -273,12 +273,13 @@ describe('Invest annual report endpoint', () => {
     const assetNames = (body: { assets: { name: string }[] }) =>
       body.assets.map((asset) => asset.name).sort();
 
-    const all = await getReport();
+    // The web and Android clients add a cache-buster param to every request.
+    const all = await getReport('?t=1797334277182');
     expect(assetNames(all)).toEqual(['AAA', 'BBB', 'CCC']);
     expect(all.summary.realized_gain_loss).toBe(270);
     expect(all.summary.beginning_value).toBe(300);
 
-    const onlyA = await getReport(`?assets=${brokerA.asset_id}`);
+    const onlyA = await getReport(`?assets=${brokerA.asset_id}&t=1797334277182`);
     expect(assetNames(onlyA)).toEqual(['AAA']);
     expect(onlyA.summary.realized_gain_loss).toBe(50);
     expect(onlyA.summary.total_withdrawn).toBe(150);
