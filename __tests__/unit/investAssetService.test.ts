@@ -26,6 +26,57 @@ describe('investAssetService', () => {
     );
   });
   describe('getAssetStatsForUser - Simple ROI Calculations', () => {
+    test.each([false, true])(
+      'distinguishes open and closed positions with stale December snapshot = %s',
+      async (carried) => {
+        const year = DateTimeUtils.getYearFromTimestamp() - 1;
+        const buy = {
+          asset_id: 1n,
+          date_timestamp: new Date(year - 1, 0, 1).getTime() / 1000,
+          trx_type: 'B',
+          units: 1,
+          total_price: 10000,
+          fees_taxes_amount: 0,
+        };
+        const next = { ...buy, date_timestamp: new Date(year, 11, 15).getTime() / 1000 };
+        const snapshots = [
+          {
+            asset_id: 1n,
+            year,
+            month: 12,
+            current_value: 110,
+            units: 1,
+            valuation_source: 'observed',
+          },
+        ];
+        const result = async (closed: boolean) => {
+          const flows = closed ? [buy, { ...buy, trx_type: 'S' }, next] : [buy, next];
+          const stats = await InvestAssetService.getCombinedROIByYear(
+            1n,
+            year,
+            mockedPrisma,
+            flows,
+            (carried
+              ? [
+                  {
+                    ...snapshots[0],
+                    year: year - 1,
+                    current_value: 0,
+                    valuation_source: 'carried',
+                  },
+                  ...snapshots,
+                ]
+              : snapshots) as never
+          );
+          return stats[year].return_metrics.portfolio_return;
+        };
+        expect((await result(false)).data_issues).toContainEqual(
+          expect.objectContaining({ code: 'missing_opening_valuation' })
+        );
+        expect((await result(true)).cumulative_percentage).toBeCloseTo(10);
+      }
+    );
+
     test('Should return correct stats with no assets', async () => {
       const userId = 1n;
       mockedPrisma.invest_assets.findMany.mockResolvedValue([]);
@@ -82,8 +133,7 @@ describe('investAssetService', () => {
         asset_id: asset.asset_id,
         date_timestamp: DateTimeUtils.getUnixTimestampFromDate(new Date(currentYear, 0, 1)),
         trx_type: 'B',
-        total_price:
-          asset.asset_id === 1n ? 10_000n : asset.asset_id === 2n ? 90_000n : 50_000n,
+        total_price: asset.asset_id === 1n ? 10_000n : asset.asset_id === 2n ? 90_000n : 50_000n,
         units: 1,
         fees_taxes_amount: 0n,
         fees_taxes_units: 0,
@@ -96,26 +146,6 @@ describe('investAssetService', () => {
       vi.mocked(InvestTransactionsService.getAllTransactionsForUserBetweenDates).mockResolvedValue(
         transactions
       );
-      vi.spyOn(InvestAssetService, 'getLatestSnapshotForAsset').mockImplementation(
-        async (assetId) => {
-          const snapshot = snapshots.filter((item) => item.asset_id === assetId).at(-1);
-          return {
-            ...snapshot,
-            current_value: BigInt((snapshot?.current_value ?? 0) * 100),
-            invested_amount: BigInt((snapshot?.invested_amount ?? 0) * 100),
-            withdrawn_amount: 0n,
-            income_amount: 0n,
-            cost_amount: 0n,
-            invest_assets_asset_id: assetId,
-            created_at: 0n,
-            updated_at: 0n,
-          } as never;
-        }
-      );
-      vi.spyOn(InvestAssetService, 'getTotalFeesAndTaxesForAsset').mockResolvedValue('0');
-      vi.spyOn(InvestAssetService, 'getExternalFeesOnIncomeForAsset').mockResolvedValue(0);
-      vi.spyOn(InvestAssetService, 'getAverageBuyingPriceForAsset').mockResolvedValue(0);
-
       const result = await InvestAssetService.getAssetStatsForUser(userId, mockedPrisma);
       const stockClass = result.returns_by_asset_class.find((item) => item.type === 'stock');
       const cryptoClass = result.returns_by_asset_class.find((item) => item.type === 'crypto');
@@ -128,10 +158,9 @@ describe('investAssetService', () => {
       });
       expect(stockClass?.allocation_percentage).toBeCloseTo(68.75, 2);
       expect(stockClass?.return_metrics.current_year.absolute_return_value).toBe(100);
-      expect(stockClass?.return_metrics.current_year.portfolio_return.cumulative_percentage).toBeCloseTo(
-        10,
-        2
-      );
+      expect(
+        stockClass?.return_metrics.current_year.portfolio_return.cumulative_percentage
+      ).toBeCloseTo(10, 2);
       expect(cryptoClass).toMatchObject({
         asset_count: 1,
         invested_value: 500,
@@ -160,23 +189,16 @@ describe('investAssetService', () => {
         },
       ];
       mockedPrisma.invest_assets.findMany.mockResolvedValue(rawAssets as never);
-      vi.spyOn(InvestAssetService, 'getLatestSnapshotForAsset').mockResolvedValue({
-        month: 12,
-        year: 2024,
-        units: Decimal(100),
-        invested_amount: 100000n,
-        current_value: 120000n,
-        invest_assets_asset_id: 1n,
-        created_at: 1234567890n,
-        updated_at: 1234567890n,
-        withdrawn_amount: 0n,
-        income_amount: 0n,
-        cost_amount: 0n,
-      });
-      vi.spyOn(InvestAssetService, 'getTotalFeesAndTaxesForAsset').mockResolvedValue('10');
-      vi.spyOn(InvestAssetService, 'getExternalFeesOnIncomeForAsset').mockResolvedValue(0);
-      vi.spyOn(InvestAssetService, 'getAverageBuyingPriceForAsset').mockResolvedValue(10);
-      vi.spyOn(InvestAssetService, 'getAllAssetSnapshotsForUser').mockResolvedValue([]);
+      vi.spyOn(InvestAssetService, 'getAllAssetSnapshotsForUser').mockResolvedValue([
+        {
+          month: 12,
+          year: 2024,
+          asset_id: 1n,
+          invested_amount: 1000,
+          current_value: 1200,
+          withdrawn_amount: 0,
+        },
+      ] as never);
       vi.spyOn(InvestAssetService, 'getCombinedROIByYear').mockResolvedValue({
         2024: {
           roi_percentage: 18.81,
@@ -296,23 +318,16 @@ describe('investAssetService', () => {
         },
       ];
       mockedPrisma.invest_assets.findMany.mockResolvedValue(rawAssets as never);
-      vi.spyOn(InvestAssetService, 'getLatestSnapshotForAsset').mockResolvedValue({
-        month: 12,
-        year: 2024,
-        units: Decimal(50),
-        invested_amount: 200000n,
-        current_value: 110000n,
-        invest_assets_asset_id: 1n,
-        created_at: 1234567890n,
-        updated_at: 1234567890n,
-        withdrawn_amount: 100000n,
-        income_amount: 0n,
-        cost_amount: 0n,
-      });
-      vi.spyOn(InvestAssetService, 'getTotalFeesAndTaxesForAsset').mockResolvedValue('10');
-      vi.spyOn(InvestAssetService, 'getExternalFeesOnIncomeForAsset').mockResolvedValue(0);
-      vi.spyOn(InvestAssetService, 'getAverageBuyingPriceForAsset').mockResolvedValue(20);
-      vi.spyOn(InvestAssetService, 'getAllAssetSnapshotsForUser').mockResolvedValue([]);
+      vi.spyOn(InvestAssetService, 'getAllAssetSnapshotsForUser').mockResolvedValue([
+        {
+          month: 12,
+          year: 2024,
+          asset_id: 1n,
+          invested_amount: 2000,
+          current_value: 1100,
+          withdrawn_amount: 1000,
+        },
+      ] as never);
       vi.spyOn(InvestAssetService, 'getCombinedROIByYear').mockResolvedValue({});
       const result = await InvestAssetService.getAssetStatsForUser(userId, mockedPrisma);
       expect(result.total_currently_invested_value).toBe(1000);

@@ -16,6 +16,19 @@ if (requestedUsername && users.length === 0) {
 let issueCount = 0;
 
 for (const user of users) {
+  const mixed = await prisma.invest_transactions.findMany({
+    where: {
+      invest_assets: { users_user_id: user.user_id },
+      type: { in: ['C', 'I'] },
+      units: { gt: 0 },
+      total_price: { gt: 0 },
+    },
+    select: { transaction_id: true, invest_assets_asset_id: true, type: true },
+  });
+  for (const row of mixed) {
+    console.warn('Mixed amount and units', row);
+    issueCount++;
+  }
   const stats = await InvestAssetService.getAssetStatsForUser(user.user_id);
   const snapshots = stats.monthly_snapshots;
   const issues = snapshots

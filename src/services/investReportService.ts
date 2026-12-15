@@ -1,7 +1,26 @@
+import {
+  type AnnualReportTransaction,
+  type FifoLot,
+  UNIT_EPSILON,
+  compareTransactions,
+  createLot,
+  getAssetId,
+  getFeesAmount,
+  getFeesUnits,
+  getTimestamp,
+  getTotalPrice,
+  getTransactionId,
+  getUnits,
+  getUnitsRemovedWithoutSale,
+  hasFeesInUnits,
+  matchSale,
+  removeUnitsFromLots,
+} from '../utils/investmentFifo.js';
+export type { AnnualReportTransaction } from '../utils/investmentFifo.js';
 import { performDatabaseRequest, prisma } from '../config/prisma.js';
 import { MYFIN } from '../consts.js';
 import DateTimeUtils from '../utils/DateTimeUtils.js';
-import type { TransactionFlowData } from '../utils/ROICalculator.js';
+import { type TransactionFlowData, cashAmount } from '../utils/ROICalculator.js';
 import {
   type PeriodReturnMetrics,
   createEmptyReturnMetrics,
@@ -13,18 +32,10 @@ const INTERNAL_UNIT_FEES_WARNING = 'INTERNAL_UNIT_FEES';
 const COST_UNITS_REMOVED_WARNING = 'COST_UNITS_REMOVED';
 const ZERO_COST_INCOME_LOT_WARNING = 'ZERO_COST_INCOME_LOT';
 const UNMATCHED_SELL_UNITS_WARNING = 'UNMATCHED_SELL_UNITS';
-const UNIT_EPSILON = 0.000001;
+
 const SECONDS_PER_DAY = 86400;
 // Portuguese IRS treats gains on securities held for less than 365 days differently (englobamento).
 const SHORT_TERM_HOLDING_DAYS = 365;
-
-// Same-day transactions are processed in this order, so a sell entered before its same-day buy still matches it.
-const TRX_TYPE_ORDER: Record<string, number> = {
-  [MYFIN.INVEST.TRX_TYPE.BUY]: 0,
-  [MYFIN.INVEST.TRX_TYPE.INCOME]: 1,
-  [MYFIN.INVEST.TRX_TYPE.SELL]: 2,
-  [MYFIN.INVEST.TRX_TYPE.COST]: 3,
-};
 
 export type AnnualReportWarning = {
   amount?: number;
@@ -33,22 +44,6 @@ export type AnnualReportWarning = {
   message: string;
   transaction_id?: number;
   units?: number;
-};
-
-export type AnnualReportTransaction = {
-  asset_broker?: string | null;
-  asset_id: bigint | number;
-  asset_name: string;
-  asset_ticker?: string | null;
-  asset_type: string;
-  date_timestamp: bigint | number;
-  fees_taxes_amount?: bigint | number | null;
-  fees_taxes_units?: bigint | number | null;
-  note?: string | null;
-  total_price: bigint | number;
-  transaction_id: bigint | number;
-  trx_type: string;
-  units: bigint | number;
 };
 
 export type AnnualReportBaseTransaction = {
@@ -131,18 +126,6 @@ type AnnualReportRoi = {
   return_metrics?: PeriodReturnMetrics;
 };
 
-/**
- * A FIFO lot. `units` and `cost`/`fees` are fixed when the lot is created, so the cost per unit never
- * changes. `remaining_units` goes down as sells match the lot or units leave without a sale.
- */
-type FifoLot = {
-  cost: number;
-  fees: number;
-  remaining_units: number;
-  transaction: AnnualReportTransaction;
-  units: number;
-};
-
 const roundMoney = (value: number) => Number(value.toFixed(2));
 const roundUnits = (value: number) => Number(value.toFixed(6));
 const toNumber = (value: bigint | number | string | null | undefined) => Number(value ?? 0);
@@ -158,30 +141,6 @@ const isInYear = (transaction: AnnualReportTransaction, year: number) => {
   return timestamp >= getYearStartTimestamp(year) && timestamp <= getYearEndTimestamp(year);
 };
 
-const getTransactionId = (transaction: AnnualReportTransaction) =>
-  toNumber(transaction.transaction_id);
-
-const getAssetId = (transaction: AnnualReportTransaction) => toNumber(transaction.asset_id);
-
-const getTimestamp = (transaction: AnnualReportTransaction) => toNumber(transaction.date_timestamp);
-
-const getTotalPrice = (transaction: AnnualReportTransaction) => toNumber(transaction.total_price);
-
-const getUnits = (transaction: AnnualReportTransaction) => toNumber(transaction.units);
-
-const getFeesAmount = (transaction: AnnualReportTransaction) =>
-  toNumber(transaction.fees_taxes_amount);
-
-const getFeesUnits = (transaction: AnnualReportTransaction) =>
-  toNumber(transaction.fees_taxes_units);
-
-const hasFeesInUnits = (transaction: AnnualReportTransaction) =>
-  getFeesUnits(transaction) > UNIT_EPSILON;
-
-// When fees are deducted in units, fees_taxes_amount is only the value of those units, not extra cash paid.
-const getExternalFees = (transaction: AnnualReportTransaction) =>
-  hasFeesInUnits(transaction) ? 0 : getFeesAmount(transaction);
-
 const getHoldingDays = (buy: AnnualReportTransaction, sell: AnnualReportTransaction) =>
   Math.max(0, Math.round((getTimestamp(sell) - getTimestamp(buy)) / SECONDS_PER_DAY));
 
@@ -195,60 +154,6 @@ const toBaseTransaction = (transaction: AnnualReportTransaction): AnnualReportBa
   trx_type: transaction.trx_type,
   units: roundUnits(getUnits(transaction)),
 });
-
-const compareTransactions = (a: AnnualReportTransaction, b: AnnualReportTransaction) => {
-  const assetDiff = getAssetId(a) - getAssetId(b);
-  if (assetDiff !== 0) return assetDiff;
-
-  const timestampDiff = getTimestamp(a) - getTimestamp(b);
-  if (timestampDiff !== 0) return timestampDiff;
-
-  const typeDiff = (TRX_TYPE_ORDER[a.trx_type] ?? 99) - (TRX_TYPE_ORDER[b.trx_type] ?? 99);
-  if (typeDiff !== 0) return typeDiff;
-
-  return getTransactionId(a) - getTransactionId(b);
-};
-
-/**
- * Builds the lot a transaction adds, mirroring how holdings are calculated: units net of any fee units.
- * BUY lots cost the full purchase amount (fees paid in units end up in the cost per unit).
- * INCOME lots (units received for free) have zero acquisition cost.
- */
-const createLot = (transaction: AnnualReportTransaction): FifoLot | undefined => {
-  const isBuy = transaction.trx_type === MYFIN.INVEST.TRX_TYPE.BUY;
-  const isIncome = transaction.trx_type === MYFIN.INVEST.TRX_TYPE.INCOME;
-  if (!isBuy && !isIncome) return undefined;
-
-  const units = getUnits(transaction) - getFeesUnits(transaction);
-  if (units <= UNIT_EPSILON) return undefined;
-
-  return {
-    cost: isBuy ? getTotalPrice(transaction) : 0,
-    fees: isBuy ? getExternalFees(transaction) : 0,
-    remaining_units: units,
-    transaction,
-    units,
-  };
-};
-
-/** Units that leave the holding without being sold: COST units and fee units deducted on a SELL. */
-const getUnitsRemovedWithoutSale = (transaction: AnnualReportTransaction) => {
-  if (transaction.trx_type === MYFIN.INVEST.TRX_TYPE.COST) return getUnits(transaction);
-  if (transaction.trx_type === MYFIN.INVEST.TRX_TYPE.SELL) return getFeesUnits(transaction);
-  return 0;
-};
-
-/** Takes units from the oldest lots without realizing a gain or loss. Their cost leaves with them. */
-const removeUnitsFromLots = (lots: FifoLot[], units: number) => {
-  let remaining = units;
-  while (remaining > UNIT_EPSILON && lots.length > 0) {
-    const lot = lots[0];
-    const removed = Math.min(remaining, lot.remaining_units);
-    lot.remaining_units -= removed;
-    remaining -= removed;
-    if (lot.remaining_units <= UNIT_EPSILON) lots.shift();
-  }
-};
 
 const createEmptySummary = (): AnnualReportSummaryTotals => ({
   fees: 0,
@@ -417,7 +322,7 @@ export const buildAnnualReportFromTransactions = (
     }
 
     if (trxType === MYFIN.INVEST.TRX_TYPE.COST) {
-      asset.summary.other_costs += getTotalPrice(transaction);
+      asset.summary.other_costs += cashAmount(transaction);
       if (getUnits(transaction) > UNIT_EPSILON) {
         addWarning(warnings, asset, buildCostUnitsRemovedWarning(transaction), seenWarningKeys);
       }
@@ -481,7 +386,6 @@ const matchSell = (
   warnings: AnnualReportWarning[],
   seenWarningKeys: Set<string>
 ) => {
-  const sellUnits = getUnits(transaction);
   const sellReport: AnnualReportSell = {
     ...toBaseTransaction(transaction),
     fifo_matches: [],
@@ -491,48 +395,42 @@ const matchSell = (
   asset.summary.total_withdrawn += getTotalPrice(transaction);
   asset.sells.push(sellReport);
 
-  let remainingSellUnits = sellUnits;
-  while (remainingSellUnits > UNIT_EPSILON && lots.length > 0) {
-    const lot = lots[0];
-    const matchedUnits = Math.min(remainingSellUnits, lot.remaining_units);
-    const lotRatio = matchedUnits / lot.units;
-    const sellRatio = matchedUnits / sellUnits;
-    const acquisitionCost = lot.cost * lotRatio;
-    const acquisitionFees = lot.fees * lotRatio;
-    const proceeds = getTotalPrice(transaction) * sellRatio;
-    const sellFees = getExternalFees(transaction) * sellRatio;
-    const gainLoss = proceeds - sellFees - acquisitionCost - acquisitionFees;
-    const holdingDays = getHoldingDays(lot.transaction, transaction);
-    const heldUnderOneYear = holdingDays < SHORT_TERM_HOLDING_DAYS;
+  const remainingSellUnits = matchSale(
+    lots,
+    transaction,
+    (lot, { matchedUnits, acquisitionCost, acquisitionFees, proceeds, sellFees, gainLoss }) => {
+      const holdingDays = getHoldingDays(lot.transaction, transaction);
+      const heldUnderOneYear = holdingDays < SHORT_TERM_HOLDING_DAYS;
 
-    if (lot.transaction.trx_type === MYFIN.INVEST.TRX_TYPE.INCOME) {
-      addWarning(warnings, asset, buildZeroCostIncomeLotWarning(lot.transaction), seenWarningKeys);
+      if (lot.transaction.trx_type === MYFIN.INVEST.TRX_TYPE.INCOME) {
+        addWarning(
+          warnings,
+          asset,
+          buildZeroCostIncomeLotWarning(lot.transaction),
+          seenWarningKeys
+        );
+      }
+
+      sellReport.fifo_matches.push({
+        acquisition_cost: roundMoney(acquisitionCost),
+        acquisition_fees: roundMoney(acquisitionFees),
+        allocated_fees: roundMoney(acquisitionFees + sellFees),
+        buy_transaction: toBaseTransaction(lot.transaction),
+        gain_loss: roundMoney(gainLoss),
+        held_under_one_year: heldUnderOneYear,
+        holding_days: holdingDays,
+        matched_units: roundUnits(matchedUnits),
+        proceeds: roundMoney(proceeds),
+        sell_fees: roundMoney(sellFees),
+      });
+      asset.summary.realized_gain_loss += gainLoss;
+      if (heldUnderOneYear) {
+        asset.summary.realized_gain_loss_under_one_year += gainLoss;
+      } else {
+        asset.summary.realized_gain_loss_over_one_year += gainLoss;
+      }
     }
-
-    sellReport.fifo_matches.push({
-      acquisition_cost: roundMoney(acquisitionCost),
-      acquisition_fees: roundMoney(acquisitionFees),
-      allocated_fees: roundMoney(acquisitionFees + sellFees),
-      buy_transaction: toBaseTransaction(lot.transaction),
-      gain_loss: roundMoney(gainLoss),
-      held_under_one_year: heldUnderOneYear,
-      holding_days: holdingDays,
-      matched_units: roundUnits(matchedUnits),
-      proceeds: roundMoney(proceeds),
-      sell_fees: roundMoney(sellFees),
-    });
-    asset.summary.realized_gain_loss += gainLoss;
-    if (heldUnderOneYear) {
-      asset.summary.realized_gain_loss_under_one_year += gainLoss;
-    } else {
-      asset.summary.realized_gain_loss_over_one_year += gainLoss;
-    }
-
-    lot.remaining_units -= matchedUnits;
-    remainingSellUnits -= matchedUnits;
-    if (lot.remaining_units <= UNIT_EPSILON) lots.shift();
-  }
-
+  );
   if (remainingSellUnits > UNIT_EPSILON) {
     sellReport.unmatched_units = remainingSellUnits;
     addWarning(
@@ -594,7 +492,7 @@ class InvestReportService {
       const roiTransactions = (
         (await InvestTransactionsService.getAllTransactionsForUserBetweenDates(
           userId,
-          DateTimeUtils.getUnixTimestampFromDate(new Date(year, 0, 1)),
+          0,
           DateTimeUtils.getCurrentUnixTimestamp(),
           prismaTx
         )) as Array<TransactionFlowData & { asset_id: bigint | number }>

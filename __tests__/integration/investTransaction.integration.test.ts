@@ -45,6 +45,95 @@ describe('Invest Transaction tests', () => {
     vi.useRealTimers();
   });
 
+  test.each(['I', 'C'] as const)('rejects mixed %s on create and edit', async (type) => {
+    const args = [
+      simpleAsset.asset_id,
+      DateTimeUtils.getUnixTimestampFromDate(new Date(2026, 0, 20)),
+      'mixed',
+      50,
+      1,
+      0,
+      0,
+      type,
+    ] as const;
+    await expect(
+      InvestTransactionsService.createTransaction(user.user_id, ...args)
+    ).rejects.toThrow();
+    await InvestTransactionsService.createTransaction(
+      user.user_id,
+      simpleAsset.asset_id,
+      args[1],
+      'buy',
+      1000,
+      10,
+      0,
+      0,
+      'B'
+    );
+    const trx = await prisma.invest_transactions.findFirstOrThrow({
+      where: { invest_assets_asset_id: simpleAsset.asset_id },
+    });
+    await expect(
+      InvestTransactionsService.updateTransaction(user.user_id, trx.transaction_id, ...args)
+    ).rejects.toThrow();
+    expect(
+      (
+        await prisma.invest_transactions.findUniqueOrThrow({
+          where: { transaction_id: trx.transaction_id },
+        })
+      ).type
+    ).toBe('B');
+  });
+
+  test('tracks FIFO, same-month changes and confirmed closing values', async () => {
+    const id = simpleAsset.asset_id;
+    const trade = (day: number, amount: number, units: number, type: 'B' | 'S') =>
+      InvestTransactionsService.createTransaction(
+        user.user_id,
+        id,
+        DateTimeUtils.getUnixTimestampFromDate(new Date(2026, 0, day)),
+        type,
+        amount,
+        units,
+        0,
+        0,
+        type
+      );
+    const value = (amount: number) =>
+      InvestAssetService.updateAssetValue(user.user_id, id, amount, 1, 2026, false);
+    const stats = () => InvestAssetService.getAssetStatsForUser(user.user_id);
+    await trade(20, 1000, 10, 'B');
+    await value(1100);
+    expect(
+      (await stats()).return_metrics.current_year.portfolio_return.cumulative_percentage
+    ).toBeCloseTo(10);
+    await trade(22, 600, 5, 'S');
+    expect((await stats()).top_performing_assets[0].valuation_warning).toBe(
+      'units_changed_since_valuation'
+    );
+    await value(600);
+    const partial = await stats();
+    expect(partial.net_investment_by_month['2026-01']).toBe(400);
+    expect(partial.top_performing_assets[0]).toMatchObject({
+      cost_basis: 500,
+      avg_cost_per_unit: 100,
+      realized_gain: 100,
+      unrealized_gain: 100,
+      net_cash_invested: 400,
+      valuation_warning: null,
+      last_valuation_month: '2026-01',
+    });
+    await trade(24, 600, 5, 'S');
+    expect((await stats()).top_performing_assets[0].valuation_warning).toBe('sold_out_with_value');
+    await value(0);
+    expect((await stats()).top_performing_assets[0]).toMatchObject({
+      valuation_warning: null,
+      cost_basis: 0,
+      realized_gain: 200,
+      absolute_roi_value: 200,
+    });
+  });
+
   test('Internal tax - withheld as BTC by the exchange', async () => {
     await InvestTransactionsService.createTransaction(
       user.user_id,
@@ -1103,6 +1192,99 @@ describe('Invest Transaction tests', () => {
     expect(decemberSnapshot.valuation_source).toBe('observed');
   });
 
+  test('Recalculating holdings rebuilds units from transactions and keeps valuations', async () => {
+    const addTrx = (date: Date, type: string, price: number, units: number) =>
+      InvestTransactionsService.createTransaction(
+        user.user_id,
+        simpleAsset.asset_id,
+        DateTimeUtils.getUnixTimestampFromDate(date),
+        type,
+        price,
+        units,
+        0,
+        0,
+        type as invest_transactions_type
+      );
+    await addTrx(new Date(2024, 0, 10), MYFIN.INVEST.TRX_TYPE.BUY, 1_000, 10);
+    await InvestAssetService.updateAssetValue(user.user_id, simpleAsset.asset_id, 1_050, 2, 2024);
+    await addTrx(new Date(2024, 2, 10), MYFIN.INVEST.TRX_TYPE.SELL, 1_100, 10);
+
+    // Rows written by older versions: wrong units on a valued month, and a valuation month
+    // after the sale that still says units are held, worth 0.
+    await prisma.invest_asset_evo_snapshot.update({
+      where: {
+        month_year_invest_assets_asset_id: {
+          month: 2,
+          year: 2024,
+          invest_assets_asset_id: simpleAsset.asset_id,
+        },
+      },
+      data: { units: 3 },
+    });
+    await prisma.invest_asset_evo_snapshot.create({
+      data: {
+        month: 12,
+        year: 2024,
+        units: 10,
+        invested_amount: 100_000,
+        current_value: 0,
+        withdrawn_amount: 0,
+        invest_assets_asset_id: simpleAsset.asset_id,
+        created_at: 0,
+        updated_at: 0,
+        valuation_source: 'legacy',
+      },
+    });
+    await prisma.invest_assets.update({
+      where: { asset_id: simpleAsset.asset_id },
+      data: { units: 10 },
+    });
+    const decemberIssuesBefore = (
+      await InvestAssetService.getAllAssetSnapshotsForUser(user.user_id)
+    )
+      .filter((snapshot) => snapshot.year === 2024 && snapshot.month === 12)
+      .flatMap((snapshot) => snapshot.validation_reasons);
+    expect(decemberIssuesBefore).toContain('missing_valuation');
+
+    const result = await InvestAssetService.recalculateAllAssetsForUser(user.user_id);
+
+    expect(result.assets_recalculated).toBe(1);
+    expect(result.snapshots_updated).toBe(2);
+    // Only the buy month, which really has no valuation, still needs one. The position closed
+    // at zero after the sale, so it gets no "holdings changed" warning.
+    expect(result.issues).toEqual([
+      expect.objectContaining({
+        code: 'missing_valuation',
+        month: 1,
+        year: 2024,
+        to_month: 1,
+        to_year: 2024,
+      }),
+    ]);
+    const snapshot = (month: number) =>
+      prisma.invest_asset_evo_snapshot.findFirstOrThrow({
+        where: { invest_assets_asset_id: simpleAsset.asset_id, month, year: 2024 },
+      });
+    const february = await snapshot(2);
+    expect(Number(february.units)).toBe(10);
+    expect(ConvertUtils.convertBigIntegerToFloat(february.current_value)).toBe(1_050);
+    expect(february.valuation_source).toBe('observed');
+    const december = await snapshot(12);
+    expect(Number(december.units)).toBe(0);
+    expect(ConvertUtils.convertBigIntegerToFloat(december.invested_amount)).toBe(1_000);
+    expect(ConvertUtils.convertBigIntegerToFloat(december.withdrawn_amount)).toBe(1_100);
+    expect(ConvertUtils.convertBigIntegerToFloat(december.current_value)).toBe(0);
+    expect(december.valuation_source).toBe('legacy');
+    const asset = await prisma.invest_assets.findUniqueOrThrow({
+      where: { asset_id: simpleAsset.asset_id },
+    });
+    expect(Number(asset.units)).toBe(0);
+
+    const secondRun = await InvestAssetService.recalculateAllAssetsForUser(user.user_id);
+    expect(secondRun.snapshots_updated).toBe(0);
+    expect(secondRun.issues).toEqual(result.issues);
+  });
+
   test('Asset with losses - negative ROI', async () => {
     const YEAR = 2024;
 
@@ -1744,14 +1926,12 @@ describe('Invest Transaction tests', () => {
       current_value: 1_210,
       invested_value: 1_000,
     });
-    expect(fixedIncomeClass?.return_metrics.current_year.portfolio_return.cumulative_percentage).toBeCloseTo(
-      10,
-      2
-    );
-    expect(stockClass?.return_metrics.current_year.portfolio_return.cumulative_percentage).toBeCloseTo(
-      -10,
-      2
-    );
+    expect(
+      fixedIncomeClass?.return_metrics.current_year.portfolio_return.cumulative_percentage
+    ).toBeCloseTo(10, 2);
+    expect(
+      stockClass?.return_metrics.current_year.portfolio_return.cumulative_percentage
+    ).toBeCloseTo(-10, 2);
     expect(fixedIncomeAsset?.return_metrics?.by_year?.[2025]).toBeDefined();
     expect(fixedIncomeAsset?.return_metrics?.by_year?.[2026].ending_value).toBe(1_210);
     expect(stats.combined_roi_by_year).toBeDefined();

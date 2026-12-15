@@ -486,7 +486,7 @@ describe('investReportService FIFO lots follow holdings', () => {
     ]);
 
     expect(report.assets[0].sells[0]).toMatchObject({ unmatched_units: 1 });
-    expect(report.summary.other_costs).toBe(50);
+    expect(report.summary.other_costs).toBe(0);
     expect(report.warnings.map((warning) => warning.code)).toEqual([
       'COST_UNITS_REMOVED',
       'UNMATCHED_SELL_UNITS',

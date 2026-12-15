@@ -305,6 +305,18 @@ const buildOperation = (
     tags: [group.tag],
   };
 
+  if (group.basePath === '/invest/trx' && schemas.body) {
+    operation.description =
+      'For COST and INCOME supply exactly one positive amount (total_price) or unit quantity (units). Set the other field to zero.';
+  }
+  if (
+    group.basePath === '/invest/assets' &&
+    ['getAllAssetsForUser', 'getAssetStatsForUser'].includes(route.handlerName)
+  ) {
+    operation.description =
+      'Asset amounts include FIFO cost_basis, avg_cost_per_unit, realized_gain, unrealized_gain and signed net_cash_invested. Incomplete FIFO matches produce null amounts. last_valuation_month is YYYY-MM or null. valuation_warning and mixed_transaction_count are advisory. Return metrics include duration_days and cumulative linked monthly Modified Dietz performance. Stats also include net_investment_by_month keyed by YYYY-MM.';
+  }
+
   if (group.tag.toLowerCase().includes('budget')) {
     operation.description = 'Optional expense_items and income_items contain ordered planned spending items (label, amount in currency units, sort_order). Detail and matrix category responses include both arrays. For full saves these fields belong to each category in the JSON-encoded cat_values_arr. Omitted arrays preserve items; nonempty arrays replace items and calculate the total; empty arrays remove items and keep the existing total unless a replacement is provided. Manual totals must match the item sum or the unchanged previous total. Closed budgets are read-only. Actual spending remains at category level.';
   }

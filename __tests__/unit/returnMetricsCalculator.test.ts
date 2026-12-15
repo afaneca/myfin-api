@@ -107,7 +107,7 @@ describe('ReturnMetricsCalculator', () => {
     expect(metrics.portfolio_return.cumulative_percentage).toBeCloseTo(21, 4);
   });
 
-  test('skips inception months without a measurable starting value', () => {
+  test('links the funded inception month with the following month', () => {
     const portfolioValueByMonth = new Map([
       [getPortfolioMonthKey(2025, 1), 1100],
       [getPortfolioMonthKey(2025, 2), 1210],
@@ -130,7 +130,7 @@ describe('ReturnMetricsCalculator', () => {
 
     expect(metrics.absolute_return_value).toBe(210);
     expect(metrics.portfolio_return.status).toBe('ok');
-    expect(metrics.portfolio_return.cumulative_percentage).toBeCloseTo(10, 4);
+    expect(metrics.portfolio_return.cumulative_percentage).toBeCloseTo(21, 4);
   });
 
   test('portfolio return is less distorted than simple ROI during same-month churn', () => {
@@ -256,4 +256,112 @@ describe('ReturnMetricsCalculator', () => {
     expect(metrics.personal_return.status).toBe('no_solution');
     expect(metrics.personal_return.annualized_percentage).toBeNull();
   });
+});
+
+test.each([1, 15, 30, 31])('weights first purchase on day %i from funding', (day) => {
+  const result = calculatePeriodReturnMetrics({
+    beginningValue: 0,
+    endingValue: 1100,
+    periodStartTimestamp: timestamp(2025, 1, 1),
+    periodEndTimestamp: periodEnd(2025, 3, 31),
+    transactions: [
+      transaction({ date_timestamp: timestamp(2025, 3, day), trx_type: 'B', total_price: 100000 }),
+    ],
+    portfolioValueByMonth: new Map(),
+  });
+  expect(result.portfolio_return.cumulative_percentage).toBeCloseTo(10);
+});
+test('restarts after an empty month', () => {
+  const result = calculatePeriodReturnMetrics({
+    beginningValue: 1000,
+    endingValue: 1100,
+    periodStartTimestamp: timestamp(2025, 1, 1),
+    periodEndTimestamp: periodEnd(2025, 3, 31),
+    transactions: [
+      transaction({ date_timestamp: timestamp(2025, 1, 20), trx_type: 'S', total_price: 100000 }),
+      transaction({ date_timestamp: timestamp(2025, 3, 29), trx_type: 'B', total_price: 100000 }),
+    ],
+    portfolioValueByMonth: new Map([
+      [getPortfolioMonthKey(2025, 1), 0],
+      [getPortfolioMonthKey(2025, 2), 0],
+    ]),
+  });
+  expect(result.portfolio_return.cumulative_percentage).toBeCloseTo(10);
+});
+test('legacy unit costs affect valuation only, including XIRR', () => {
+  const run = (total_price: number) =>
+    calculatePeriodReturnMetrics({
+      beginningValue: 1000,
+      endingValue: 950,
+      periodStartTimestamp: timestamp(2025, 1, 1),
+      periodEndTimestamp: periodEnd(2025, 1, 31),
+      transactions: [
+        transaction({
+          date_timestamp: timestamp(2025, 1, 15),
+          trx_type: 'C',
+          units: 0.5,
+          total_price,
+        }),
+      ],
+      portfolioValueByMonth: new Map(),
+    });
+  expect(run(5000)).toEqual(run(0));
+  expect(run(5000).absolute_return_value).toBe(-50);
+});
+
+test.each([
+  { source: 'B', paid: 0 },
+  { source: 'B', paid: 1000 },
+  { source: 'I', paid: 0 },
+  { source: 'I', paid: 1000 },
+])(
+  'unfunded units ($source) use their first valuation as a baseline with $paid in other purchases',
+  ({ source, paid }) => {
+    const transactions = [
+      transaction({ date_timestamp: timestamp(2025, 1, 7), trx_type: source, units: 1 }),
+    ];
+    if (paid)
+      transactions.push(
+        transaction({
+          date_timestamp: timestamp(2025, 1, 15),
+          trx_type: 'B',
+          units: 10,
+          total_price: paid * 100,
+        })
+      );
+    const opening = paid + 100;
+    const run = (month: number) =>
+      calculatePeriodReturnMetrics({
+        beginningValue: 0,
+        endingValue: month === 1 ? opening : opening * 1.1,
+        transactions,
+        periodStartTimestamp: timestamp(2025, 1, 1),
+        periodEndTimestamp: periodEnd(2025, month, 28),
+        portfolioValueByMonth: new Map([[getPortfolioMonthKey(2025, 1), opening]]),
+      });
+    expect(run(1).portfolio_return.cumulative_percentage).toBeNull();
+    expect(run(2).portfolio_return.cumulative_percentage).toBeCloseTo(10);
+    expect(run(2).absolute_return_value).toBeCloseTo(100 + opening * 0.1);
+    if (!paid) expect(run(2).simple_roi.percentage).toBeNull();
+  }
+);
+
+test('unit income after funding still contributes to first-month performance', () => {
+  const result = calculatePeriodReturnMetrics({
+    beginningValue: 0,
+    endingValue: 1100,
+    transactions: [
+      transaction({
+        date_timestamp: timestamp(2025, 1, 7),
+        trx_type: 'B',
+        units: 10,
+        total_price: 100000,
+      }),
+      transaction({ date_timestamp: timestamp(2025, 1, 15), trx_type: 'I', units: 1 }),
+    ],
+    periodStartTimestamp: timestamp(2025, 1, 1),
+    periodEndTimestamp: periodEnd(2025, 1, 31),
+    portfolioValueByMonth: new Map(),
+  });
+  expect(result.portfolio_return.cumulative_percentage).toBeCloseTo(10);
 });
