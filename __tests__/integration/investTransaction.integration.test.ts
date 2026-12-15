@@ -1192,6 +1192,99 @@ describe('Invest Transaction tests', () => {
     expect(decemberSnapshot.valuation_source).toBe('observed');
   });
 
+  test('Recalculating holdings rebuilds units from transactions and keeps valuations', async () => {
+    const addTrx = (date: Date, type: string, price: number, units: number) =>
+      InvestTransactionsService.createTransaction(
+        user.user_id,
+        simpleAsset.asset_id,
+        DateTimeUtils.getUnixTimestampFromDate(date),
+        type,
+        price,
+        units,
+        0,
+        0,
+        type as invest_transactions_type
+      );
+    await addTrx(new Date(2024, 0, 10), MYFIN.INVEST.TRX_TYPE.BUY, 1_000, 10);
+    await InvestAssetService.updateAssetValue(user.user_id, simpleAsset.asset_id, 1_050, 2, 2024);
+    await addTrx(new Date(2024, 2, 10), MYFIN.INVEST.TRX_TYPE.SELL, 1_100, 10);
+
+    // Rows written by older versions: wrong units on a valued month, and a valuation month
+    // after the sale that still says units are held, worth 0.
+    await prisma.invest_asset_evo_snapshot.update({
+      where: {
+        month_year_invest_assets_asset_id: {
+          month: 2,
+          year: 2024,
+          invest_assets_asset_id: simpleAsset.asset_id,
+        },
+      },
+      data: { units: 3 },
+    });
+    await prisma.invest_asset_evo_snapshot.create({
+      data: {
+        month: 12,
+        year: 2024,
+        units: 10,
+        invested_amount: 100_000,
+        current_value: 0,
+        withdrawn_amount: 0,
+        invest_assets_asset_id: simpleAsset.asset_id,
+        created_at: 0,
+        updated_at: 0,
+        valuation_source: 'legacy',
+      },
+    });
+    await prisma.invest_assets.update({
+      where: { asset_id: simpleAsset.asset_id },
+      data: { units: 10 },
+    });
+    const decemberIssuesBefore = (
+      await InvestAssetService.getAllAssetSnapshotsForUser(user.user_id)
+    )
+      .filter((snapshot) => snapshot.year === 2024 && snapshot.month === 12)
+      .flatMap((snapshot) => snapshot.validation_reasons);
+    expect(decemberIssuesBefore).toContain('missing_valuation');
+
+    const result = await InvestAssetService.recalculateAllAssetsForUser(user.user_id);
+
+    expect(result.assets_recalculated).toBe(1);
+    expect(result.snapshots_updated).toBe(2);
+    // Only the buy month, which really has no valuation, still needs one. The position closed
+    // at zero after the sale, so it gets no "holdings changed" warning.
+    expect(result.issues).toEqual([
+      expect.objectContaining({
+        code: 'missing_valuation',
+        month: 1,
+        year: 2024,
+        to_month: 1,
+        to_year: 2024,
+      }),
+    ]);
+    const snapshot = (month: number) =>
+      prisma.invest_asset_evo_snapshot.findFirstOrThrow({
+        where: { invest_assets_asset_id: simpleAsset.asset_id, month, year: 2024 },
+      });
+    const february = await snapshot(2);
+    expect(Number(february.units)).toBe(10);
+    expect(ConvertUtils.convertBigIntegerToFloat(february.current_value)).toBe(1_050);
+    expect(february.valuation_source).toBe('observed');
+    const december = await snapshot(12);
+    expect(Number(december.units)).toBe(0);
+    expect(ConvertUtils.convertBigIntegerToFloat(december.invested_amount)).toBe(1_000);
+    expect(ConvertUtils.convertBigIntegerToFloat(december.withdrawn_amount)).toBe(1_100);
+    expect(ConvertUtils.convertBigIntegerToFloat(december.current_value)).toBe(0);
+    expect(december.valuation_source).toBe('legacy');
+    const asset = await prisma.invest_assets.findUniqueOrThrow({
+      where: { asset_id: simpleAsset.asset_id },
+    });
+    expect(Number(asset.units)).toBe(0);
+
+    const secondRun = await InvestAssetService.recalculateAllAssetsForUser(user.user_id);
+    expect(secondRun.snapshots_updated).toBe(0);
+    expect(secondRun.issues).toEqual(result.issues);
+  });
+
   test('Asset with losses - negative ROI', async () => {
     const YEAR = 2024;
 

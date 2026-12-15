@@ -123,6 +123,17 @@ const getAssetStatsForUser = async (req: Request, res: Response, next: NextFunct
   }
 };
 
+const recalculateAllAssetsForUser = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const sessionData = await CommonsController.checkAuthSessionValidity(req);
+    const data = await InvestAssetService.recalculateAllAssetsForUser(sessionData.userId);
+    res.json(data);
+  } catch (err) {
+    Logger.addLog(err);
+    next(err || APIError.internalServerError());
+  }
+};
+
 const getAllAssetsSummaryForUser = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const sessionData = await CommonsController.checkAuthSessionValidity(req);
@@ -155,5 +166,6 @@ export default {
   deleteAssetValueSnapshot,
   getAssetStatsForUser,
   getAllAssetsSummaryForUser,
+  recalculateAllAssetsForUser,
   deleteAsset,
 };

@@ -148,6 +148,23 @@ interface YearlyROI {
   return_metrics: PeriodReturnMetrics;
 }
 
+interface AssetValuationIssue {
+  asset_id: bigint;
+  asset_name: string;
+  code: SnapshotValidationReason | 'sold_out_with_value' | 'units_changed_since_valuation';
+  /** First and last month of the problem, when it is tied to monthly valuations. */
+  month?: number;
+  year?: number;
+  to_month?: number;
+  to_year?: number;
+}
+
+interface AssetRecalculationResult {
+  assets_recalculated: number;
+  snapshots_updated: number;
+  issues: AssetValuationIssue[];
+}
+
 interface InvestAssetEvoSnapshot {
   month: number;
   year: number;
@@ -342,8 +359,12 @@ class InvestAssetService {
       Math.abs(units) < UNIT_EPSILON &&
       currentValue > 0 &&
       assetTransactions.some((t) => Number(t.units) > 0);
+    // A closed position valued at zero is settled, even if the last valuation was before the sale.
+    const closedAtZero = Math.abs(units) < UNIT_EPSILON && currentValue === 0;
     const changed =
-      observedUnits != null && Math.abs(units - Number(observedUnits)) >= UNIT_EPSILON;
+      !closedAtZero &&
+      observedUnits != null &&
+      Math.abs(units - Number(observedUnits)) >= UNIT_EPSILON;
     const flows = ROICalculator.calculateROI(0, assetTransactions);
     // Calculate ROI
     const roi = InvestAssetService.calculateSingleAssetROI(assetTransactions, currentValue);
@@ -1789,6 +1810,7 @@ class InvestAssetService {
    * Sets the units and amounts of every existing snapshot after the given month to the cumulative
    * state at that month, starting from startingState and applying the asset's transactions since fromDate.
    * Valuations (current_value and valuation_source) are left untouched.
+   * Returns how many snapshots were changed.
    */
   private static async rewriteSnapshotsAfterMonth(
     assetId: bigint,
@@ -1805,7 +1827,7 @@ class InvestAssetService {
                                                      WHERE invest_assets_asset_id = ${assetId}
                                                        AND (year > ${year} OR (year = ${year} AND month > ${month}))
                                                      ORDER BY year ASC, month ASC`) as Array<InvestAssetEvoSnapshot>;
-    if (laterSnapshots.length < 1) return;
+    if (laterSnapshots.length < 1) return 0;
 
     const lastSnapshot = laterSnapshots[laterSnapshots.length - 1];
     const endOfLastSnapshotMonth =
@@ -1820,6 +1842,7 @@ class InvestAssetService {
 
     const state: InvestAssetEvoSnapshot = { ...startingState };
     let trxIndex = 0;
+    let updatedCount = 0;
     for (const snapshot of laterSnapshots) {
       const snapshotMonthIndex = getMonthIndex(snapshot.year, snapshot.month);
       while (
@@ -1850,7 +1873,121 @@ class InvestAssetService {
                                WHERE invest_assets_asset_id = ${assetId}
                                  AND year = ${snapshot.year}
                                  AND month = ${snapshot.month}`;
+      updatedCount++;
     }
+    return updatedCount;
+  }
+
+  /**
+   * Rebuilds the units and amounts of every snapshot of the user's assets from their transactions.
+   * Valuations (current_value, valuation_source and observed_units) are never changed and no snapshot
+   * is added or removed, so running it again changes nothing.
+   * Returns what was changed and the valuations that still need checking.
+   */
+  static async recalculateAllAssetsForUser(
+    userId: bigint,
+    dbClient = undefined
+  ): Promise<AssetRecalculationResult> {
+    return performDatabaseRequest(
+      async (prismaTx) => {
+        const assets = await prismaTx.invest_assets.findMany({
+          where: { users_user_id: userId },
+          select: { asset_id: true },
+        });
+
+        let updatedSnapshots = 0;
+        for (const { asset_id: assetId } of assets) {
+          updatedSnapshots += await InvestAssetService.rewriteSnapshotsAfterMonth(
+            assetId,
+            0,
+            0,
+            {
+              month: 0,
+              year: 0,
+              units: new Decimal(0),
+              invested_amount: 0,
+              current_value: 0,
+              invest_assets_asset_id: assetId,
+              created_at: 0,
+              updated_at: 0,
+              withdrawn_amount: 0,
+              income_amount: 0,
+              cost_amount: 0,
+              fees_taxes: 0,
+            },
+            0,
+            prismaTx
+          );
+          const latestSnapshot = await InvestAssetService.getLatestSnapshotForAsset(
+            assetId,
+            undefined,
+            undefined,
+            prismaTx
+          );
+          if (latestSnapshot) {
+            await prismaTx.invest_assets.update({
+              where: { asset_id: assetId },
+              data: { units: latestSnapshot.units },
+            });
+          }
+        }
+
+        return {
+          assets_recalculated: assets.length,
+          snapshots_updated: updatedSnapshots,
+          issues: await InvestAssetService.getValuationIssuesForUser(userId, prismaTx),
+        };
+      },
+      dbClient,
+      { timeout: 120_000 }
+    );
+  }
+
+  /** Valuation problems left after a recalculation, with consecutive months merged into one range. */
+  private static async getValuationIssuesForUser(
+    userId: bigint,
+    dbClient = prisma
+  ): Promise<AssetValuationIssue[]> {
+    const issues: AssetValuationIssue[] = [];
+    const openRanges = new Map<string, AssetValuationIssue>();
+    const snapshots = await InvestAssetService.getAllAssetSnapshotsForUser(userId, dbClient);
+    for (const snapshot of snapshots) {
+      for (const code of snapshot.validation_reasons) {
+        const key = `${snapshot.asset_id}-${code}`;
+        const range = openRanges.get(key);
+        if (
+          range &&
+          getMonthIndex(range.to_year, range.to_month) + 1 ===
+            getMonthIndex(snapshot.year, snapshot.month)
+        ) {
+          range.to_month = snapshot.month;
+          range.to_year = snapshot.year;
+          continue;
+        }
+        const issue: AssetValuationIssue = {
+          asset_id: snapshot.asset_id,
+          asset_name: snapshot.asset_name,
+          code,
+          month: snapshot.month,
+          year: snapshot.year,
+          to_month: snapshot.month,
+          to_year: snapshot.year,
+        };
+        openRanges.set(key, issue);
+        issues.push(issue);
+      }
+    }
+
+    const assets = await InvestAssetService.getAllAssetsForUser(userId, dbClient);
+    for (const asset of assets) {
+      if (!asset.valuation_warning) continue;
+      issues.push({
+        asset_id: asset.asset_id,
+        asset_name: asset.name,
+        code: asset.valuation_warning,
+      });
+    }
+    return issues;
   }
 
   static async deleteAllAssetEvoSnapshotsForUser(userId: bigint, dbClient = prisma) {

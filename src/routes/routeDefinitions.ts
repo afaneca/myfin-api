@@ -251,6 +251,7 @@ export const routeGroups: RouteGroup[] = [
       },
       { method: 'get', path: '/summary', handlerName: 'getAllAssetsSummaryForUser' },
       { method: 'get', path: '/stats', handlerName: 'getAssetStatsForUser' },
+      { method: 'post', path: '/recalculate', handlerName: 'recalculateAllAssetsForUser' },
     ],
   },
   {
