@@ -14,7 +14,7 @@ import {
   createEmptyReturnMetrics,
 } from '../utils/ReturnMetricsCalculator.js';
 import ConvertUtils from '../utils/convertUtils.js';
-import { UNIT_EPSILON, calculateHoldings } from '../utils/investmentFifo.js';
+import { UNIT_EPSILON, calculateHoldings, getUnitChange } from '../utils/investmentFifo.js';
 import InvestTransactionsService from './investTransactionsService.js';
 
 interface CalculatedAssetAmounts {
@@ -120,7 +120,7 @@ type ValuationSource = 'observed' | 'carried' | 'generated' | 'legacy';
 type SnapshotValidationStatus = 'valid' | 'invalid' | 'needs_valuation' | 'suspicious';
 type SnapshotValidationReason = Exclude<
   ReturnDataIssue['code'],
-  'cash_flow_timing_sensitivity' | 'missing_opening_valuation'
+  'cash_flow_timing_sensitivity' | 'income_after_large_withdrawal' | 'missing_opening_valuation'
 >;
 
 type RawMonthlySnapshot = Omit<MonthlySnapshot, 'validation_status' | 'validation_reasons'> & {
@@ -232,13 +232,7 @@ class InvestAssetService {
         if (Number(trx.date_timestamp) >= start || trx.asset_id == null) continue;
         if (!Number(trx.units) && !Number(trx.fees_taxes_units)) continue;
         const id = String(trx.asset_id);
-        const sign = trx.trx_type === 'S' || trx.trx_type === 'C' ? -1 : 1;
-        balances.set(
-          id,
-          (balances.get(id) ?? 0) +
-            sign * Number(trx.units ?? 0) -
-            Number(trx.fees_taxes_units ?? 0)
-        );
+        balances.set(id, (balances.get(id) ?? 0) + getUnitChange(trx));
       }
       for (const id of new Set([...balances.keys(), ...december.keys()])) {
         const snap = december.get(id);
@@ -463,6 +457,7 @@ class InvestAssetService {
         periodStartTimestamp: currentYearStartTimestamp,
         periodEndTimestamp: currentTimestamp,
         portfolioValueByMonth,
+        holdingTransactions: scopeTransactions,
       }),
       InvestAssetService.getSnapshotDataIssues(scopeSnapshots, currentYear, scopeTransactions)
     );
@@ -521,6 +516,7 @@ class InvestAssetService {
             periodStartTimestamp,
             periodEndTimestamp,
             portfolioValueByMonth,
+            holdingTransactions: scopeTransactions,
           }),
           InvestAssetService.getSnapshotDataIssues(scopeSnapshots, year, scopeTransactions)
         ),
@@ -540,6 +536,7 @@ class InvestAssetService {
           periodStartTimestamp: globalStartTimestamp,
           periodEndTimestamp: currentTimestamp,
           portfolioValueByMonth,
+          holdingTransactions: scopeTransactions,
         }),
         InvestAssetService.getSnapshotDataIssues(scopeSnapshots)
       ),
@@ -1061,6 +1058,7 @@ class InvestAssetService {
           periodStartTimestamp: yearStartTimestamp,
           periodEndTimestamp: yearEndTimestamp,
           portfolioValueByMonth,
+          holdingTransactions: allTransactions,
         });
         const snapshotIssues = InvestAssetService.getSnapshotDataIssues(
           monthlySnapshots,
@@ -1439,6 +1437,7 @@ class InvestAssetService {
         periodStartTimestamp,
         periodEndTimestamp,
         portfolioValueByMonth,
+        holdingTransactions: allTransactions,
       }),
       InvestAssetService.getSnapshotDataIssues(monthlySnapshots)
     );

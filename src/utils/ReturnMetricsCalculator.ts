@@ -1,3 +1,4 @@
+import { UNIT_EPSILON, compareTransactionsByTime, getUnitChange } from './investmentFifo.js';
 import ROICalculator, { cashAmount, type TransactionFlowData } from './ROICalculator.js';
 
 export type ReturnMetricStatus = 'ok' | 'insufficient_data' | 'no_solution' | 'invalid_data';
@@ -8,6 +9,7 @@ export type ReturnDataIssue = {
   code:
     | 'before_first_activity'
     | 'cash_flow_timing_sensitivity'
+    | 'income_after_large_withdrawal'
     | 'missing_valuation'
     | 'possible_rollover_corruption'
     | 'missing_opening_valuation';
@@ -226,7 +228,14 @@ const calculateModifiedDietzReturn = (
   for (const transaction of transactions) {
     const transactionTimestamp = toNumber(transaction.date_timestamp);
     const transactionRoi = ROICalculator.calculateROI(0, [transaction]);
-    const weight = Math.max(0, Math.min(1, (periodEndTimestamp - transactionTimestamp) / duration));
+    // A period that starts and ends at the same moment (bought and sold out together) counts the
+    // money that came in, not the money that left.
+    const weight =
+      periodEndTimestamp > periodStartTimestamp
+        ? Math.max(0, Math.min(1, (periodEndTimestamp - transactionTimestamp) / duration))
+        : transactionRoi.totalNetFlows > 0
+          ? 1
+          : 0;
 
     weightedNetFlows += transactionRoi.totalNetFlows * weight;
     totalNetFlows += transactionRoi.totalNetFlows;
@@ -253,14 +262,210 @@ const calculateModifiedDietzReturn = (
   } as const;
 };
 
+/**
+ * The moments when the measured holding starts (something is held again) or fully exits (the
+ * units of every asset in the history reach zero), in time order. Selling out of one asset while
+ * others are still held is not a full exit.
+ */
+const getHoldingChanges = (holdingTransactions: ReturnMetricsTransaction[]) => {
+  const unitsByAsset = new Map<string, number>();
+  const changes: Array<{ timestamp: number; held: boolean }> = [];
+  let assetsHeld = 0;
+
+  for (const transaction of [...holdingTransactions].sort(compareTransactionsByTime)) {
+    const assetKey = String(transaction.asset_id ?? '');
+    const unitsBefore = unitsByAsset.get(assetKey) ?? 0;
+    const unitsAfter = unitsBefore + getUnitChange(transaction);
+    unitsByAsset.set(assetKey, unitsAfter);
+
+    const wasHeld = unitsBefore > UNIT_EPSILON;
+    const isHeld = unitsAfter > UNIT_EPSILON;
+    if (wasHeld && !isHeld) {
+      assetsHeld--;
+      if (assetsHeld === 0) {
+        changes.push({ timestamp: toNumber(transaction.date_timestamp), held: false });
+      }
+    } else if (!wasHeld && isHeld) {
+      assetsHeld++;
+      if (assetsHeld === 1) {
+        changes.push({ timestamp: toNumber(transaction.date_timestamp), held: true });
+      }
+    }
+  }
+
+  return changes;
+};
+
+/** Whether any units were held just before the given moment. */
+const isHeldBefore = (
+  holdingChanges: Array<{ timestamp: number; held: boolean }>,
+  timestamp: number
+) => holdingChanges.filter((change) => change.timestamp < timestamp).at(-1)?.held ?? false;
+
+type MeasurementSegment = {
+  beginningValue: number;
+  endingValue: number;
+  transactions: ReturnMetricsTransaction[];
+  startTimestamp: number;
+  endTimestamp: number;
+  endsAtFullExit: boolean;
+};
+
+const isFundedBuy = (transaction: ReturnMetricsTransaction) =>
+  transaction.trx_type === 'B' && Number(transaction.total_price) > 0;
+
+/**
+ * Splits a month at each full exit. Measuring the whole month after selling everything early
+ * leaves a tiny denominator that blows small gains up, so the measurement stops at the exit,
+ * where the value is zero, and starts again at the next funded buy in the same month.
+ * Transactions between an exit and that buy stay with the exit's segment.
+ */
+const splitMonthAtFullExits = (
+  month: Omit<MeasurementSegment, 'endsAtFullExit'>,
+  fullExitTimestamps: number[]
+): MeasurementSegment[] => {
+  const segments: MeasurementSegment[] = [];
+  let segmentStart = month.startTimestamp;
+  let beginningValue = month.beginningValue;
+  let remaining = month.transactions;
+
+  for (const exitTimestamp of fullExitTimestamps) {
+    if (exitTimestamp < segmentStart || exitTimestamp > month.endTimestamp) continue;
+
+    const nextBuyTimestamp = remaining.reduce(
+      (first, trx) =>
+        isFundedBuy(trx) && toNumber(trx.date_timestamp) > exitTimestamp
+          ? Math.min(first, toNumber(trx.date_timestamp))
+          : first,
+      Number.POSITIVE_INFINITY
+    );
+    segments.push({
+      beginningValue,
+      endingValue: 0,
+      transactions: remaining.filter((trx) => toNumber(trx.date_timestamp) < nextBuyTimestamp),
+      startTimestamp: segmentStart,
+      endTimestamp: exitTimestamp,
+      endsAtFullExit: true,
+    });
+    if (!Number.isFinite(nextBuyTimestamp)) return segments;
+
+    remaining = remaining.filter((trx) => toNumber(trx.date_timestamp) >= nextBuyTimestamp);
+    segmentStart = nextBuyTimestamp;
+    beginningValue = 0;
+  }
+
+  segments.push({
+    beginningValue,
+    endingValue: month.endingValue,
+    transactions: remaining,
+    startTimestamp: segmentStart,
+    endTimestamp: month.endTimestamp,
+    endsAtFullExit: false,
+  });
+  return segments;
+};
+
+const measureSegment = (segment: MeasurementSegment) => {
+  let measurementStart = segment.startTimestamp;
+  if (segment.beginningValue <= EPSILON) {
+    // Start (or restart) the clock when capital actually enters the portfolio.
+    const firstBuy = segment.transactions.reduce(
+      (first, trx) => (isFundedBuy(trx) ? Math.min(first, Number(trx.date_timestamp)) : first),
+      Number.POSITIVE_INFINITY
+    );
+    // Gifts and income received before funding need a valuation before returns can be measured.
+    if (
+      segment.transactions.some(
+        (trx) =>
+          Number(trx.units) > 0 &&
+          ((trx.trx_type === 'B' && Number(trx.total_price) === 0) ||
+            (trx.trx_type === 'I' && Number(trx.date_timestamp) < firstBuy))
+      )
+    ) {
+      return { type: 'skip' } as const;
+    }
+    // A segment that ends at a full exit may be bought and sold out at the same moment.
+    const startsTooLate = segment.endsAtFullExit
+      ? firstBuy > segment.endTimestamp
+      : firstBuy >= segment.endTimestamp;
+    if (
+      !Number.isFinite(firstBuy) ||
+      startsTooLate ||
+      segment.transactions.some((trx) => Number(trx.date_timestamp) < firstBuy)
+    ) {
+      return { type: 'abort', status: 'insufficient_data' } as const;
+    }
+    measurementStart = firstBuy;
+  }
+
+  const segmentReturn = calculateModifiedDietzReturn(
+    segment.beginningValue,
+    segment.endingValue,
+    segment.transactions,
+    measurementStart,
+    segment.endTimestamp
+  );
+  if (segmentReturn.status === 'no_solution') {
+    return { type: 'abort', status: 'no_solution' } as const;
+  }
+  return { type: 'measured', measurementStart, segmentReturn } as const;
+};
+
+// A month whose return is at least this large (either way) is worth explaining.
+const INCOME_AFTER_WITHDRAWAL_MIN_RETURN = 0.05;
+// The month starts with less than this share of the money held the month before.
+const INCOME_AFTER_WITHDRAWAL_MAX_REMAINING = 0.1;
+
+const isIncomeOnly = (transaction: ReturnMetricsTransaction) =>
+  transaction.trx_type === 'I' ||
+  (transaction.trx_type === 'B' &&
+    Number(transaction.total_price) === 0 &&
+    Number(transaction.units) > 0);
+
+/**
+ * Interest is often paid after the month it was earned in. When most of the money was withdrawn
+ * the month before, that income lands on a tiny balance and the month's return looks huge.
+ * The data is fine, so nothing is corrected: the month is only flagged so it can be explained.
+ */
+const isIncomeAfterLargeWithdrawal = ({
+  monthReturn,
+  monthBeginningValue,
+  monthTransactions,
+  previousMonthBeginningValue,
+  previousMonthTransactions,
+}: {
+  monthReturn: number;
+  monthBeginningValue: number;
+  monthTransactions: ReturnMetricsTransaction[];
+  previousMonthBeginningValue: number;
+  previousMonthTransactions: ReturnMetricsTransaction[];
+}) => {
+  if (Math.abs(monthReturn) < INCOME_AFTER_WITHDRAWAL_MIN_RETURN) return false;
+  if (monthTransactions.length === 0 || !monthTransactions.every(isIncomeOnly)) return false;
+
+  const previousFlows = ROICalculator.calculateROI(0, previousMonthTransactions);
+  if (previousFlows.totalMoneyIn <= EPSILON) return false;
+
+  const previousMonthCapital = previousMonthBeginningValue + previousFlows.totalMoneyOut;
+  return monthBeginningValue < previousMonthCapital * INCOME_AFTER_WITHDRAWAL_MAX_REMAINING;
+};
+
 const calculateLinkedMonthlyModifiedDietz = (
   beginningValue: number,
   endingValue: number,
   transactions: ReturnMetricsTransaction[],
   periodStartTimestamp: number,
   periodEndTimestamp: number,
-  portfolioValueByMonth: Map<string, number>
+  portfolioValueByMonth: Map<string, number>,
+  holdingTransactions?: ReturnMetricsTransaction[]
 ) => {
+  const holdingChanges = holdingTransactions ? getHoldingChanges(holdingTransactions) : [];
+  const fullExitTimestamps = holdingChanges
+    .filter((change) => !change.held)
+    .map((change) => change.timestamp);
+  // Old data may lack units. Only rely on units when the history records them.
+  const tracksUnits = (holdingTransactions ?? []).some((trx) => Number(trx.units) > 0);
+  const allTransactions = holdingTransactions ?? transactions;
   const periodHasData =
     beginningValue > EPSILON ||
     endingValue > EPSILON ||
@@ -311,62 +516,80 @@ const calculateLinkedMonthlyModifiedDietz = (
     const monthHasData =
       monthBeginningValue > EPSILON || monthEndingValue > EPSILON || monthTransactions.length > 0;
 
-    if (monthHasData) {
-      let measurementStart = monthStartTimestamp;
-      if (monthBeginningValue <= EPSILON) {
-        // Start (or restart) the clock when capital actually enters the portfolio.
-        const firstBuy = monthTransactions.reduce(
-          (first, trx) =>
-            trx.trx_type === 'B' && Number(trx.total_price) > 0
-              ? Math.min(first, Number(trx.date_timestamp))
-              : first,
-          Number.POSITIVE_INFINITY
-        );
-        // Gifts and income received before funding need a valuation before returns can be measured.
-        if (
-          monthTransactions.some(
-            (trx) =>
-              Number(trx.units) > 0 &&
-              ((trx.trx_type === 'B' && Number(trx.total_price) === 0) ||
-                (trx.trx_type === 'I' && Number(trx.date_timestamp) < firstBuy))
-          )
-        ) {
-          cursor = incrementMonth(cursor.year, cursor.month);
-          continue;
-        }
-        if (
-          !Number.isFinite(firstBuy) ||
-          firstBuy >= monthEndTimestamp ||
-          monthTransactions.some((trx) => Number(trx.date_timestamp) < firstBuy)
-        ) {
-          return { percentage: null, status: 'insufficient_data' as const };
-        }
-        measurementStart = firstBuy;
-      }
+    // A month that starts with nothing held and has no funded buy has no money to measure a
+    // return against. Leftover income, tax or a stale value would only produce a fake percentage,
+    // so the month is left out. It still counts in the absolute and personal returns.
+    const startsEmptyWithoutFunding =
+      tracksUnits &&
+      !isHeldBefore(holdingChanges, monthStartTimestamp) &&
+      !monthTransactions.some(isFundedBuy);
 
-      const monthReturn = calculateModifiedDietzReturn(
-        monthBeginningValue,
-        monthEndingValue,
-        monthTransactions,
-        measurementStart,
-        monthEndTimestamp
+    if (monthHasData && !startsEmptyWithoutFunding) {
+      const segments = splitMonthAtFullExits(
+        {
+          beginningValue: monthBeginningValue,
+          endingValue: monthEndingValue,
+          transactions: monthTransactions,
+          startTimestamp: monthStartTimestamp,
+          endTimestamp: monthEndTimestamp,
+        },
+        fullExitTimestamps
       );
+      let isTimingSensitive = false;
+      let monthFactor = 1;
 
-      if (monthReturn.status === 'no_solution') {
-        return { percentage: null, status: 'no_solution' as ReturnMetricStatus };
+      for (const segment of segments) {
+        const measured = measureSegment(segment);
+        if (measured.type === 'skip') continue;
+        if (measured.type === 'abort') {
+          return { percentage: null, status: measured.status as ReturnMetricStatus };
+        }
+
+        const { measurementStart, segmentReturn } = measured;
+        if (segmentReturn.status === 'ok' && segmentReturn.percentage !== null) {
+          firstMeasuredStart ??= measurementStart;
+          cumulativeFactor *= 1 + segmentReturn.percentage;
+          monthFactor *= 1 + segmentReturn.percentage;
+          hasReturnPeriod = true;
+          isTimingSensitive ||= segmentReturn.isTimingSensitive;
+        }
       }
 
-      if (monthReturn.status === 'ok' && monthReturn.percentage !== null) {
-        firstMeasuredStart ??= measurementStart;
-        cumulativeFactor *= 1 + monthReturn.percentage;
-        hasReturnPeriod = true;
-        if (monthReturn.isTimingSensitive) {
-          dataIssues.push({
-            code: 'cash_flow_timing_sensitivity',
-            month: cursor.month,
-            year: cursor.year,
-          });
-        }
+      if (isTimingSensitive) {
+        dataIssues.push({
+          code: 'cash_flow_timing_sensitivity',
+          month: cursor.month,
+          year: cursor.year,
+        });
+      }
+
+      const monthBefore = getPreviousMonth(previousMonth.year, previousMonth.month);
+      const previousMonthStart = getMonthStartTimestamp(previousMonth.year, previousMonth.month);
+      if (
+        isIncomeAfterLargeWithdrawal({
+          monthReturn: monthFactor - 1,
+          monthBeginningValue,
+          monthTransactions,
+          previousMonthBeginningValue:
+            previousMonth.year === firstMonth.year && previousMonth.month === firstMonth.month
+              ? beginningValue
+              : (portfolioValueByMonth.get(
+                  getPortfolioMonthKey(monthBefore.year, monthBefore.month)
+                ) ?? 0),
+          previousMonthTransactions: allTransactions.filter((transaction) => {
+            const transactionTimestamp = toNumber(transaction.date_timestamp);
+            return (
+              transactionTimestamp >= previousMonthStart &&
+              transactionTimestamp < getMonthStartTimestamp(cursor.year, cursor.month)
+            );
+          }),
+        })
+      ) {
+        dataIssues.push({
+          code: 'income_after_large_withdrawal',
+          month: cursor.month,
+          year: cursor.year,
+        });
       }
     }
 
@@ -488,6 +711,7 @@ export const calculatePeriodReturnMetrics = ({
   periodStartTimestamp,
   periodEndTimestamp,
   portfolioValueByMonth,
+  holdingTransactions,
 }: {
   beginningValue: number;
   endingValue: number;
@@ -495,6 +719,11 @@ export const calculatePeriodReturnMetrics = ({
   periodStartTimestamp: number;
   periodEndTimestamp: number;
   portfolioValueByMonth: Map<string, number>;
+  /**
+   * Every transaction of what is being measured, from its first one. When given, a month in
+   * which all units are sold is measured only up to the sale (see splitMonthAtFullExits).
+   */
+  holdingTransactions?: ReturnMetricsTransaction[];
 }): PeriodReturnMetrics => {
   if (beginningValue <= EPSILON && transactions.length) {
     periodStartTimestamp = Math.max(
@@ -517,7 +746,8 @@ export const calculatePeriodReturnMetrics = ({
     transactions,
     periodStartTimestamp,
     periodEndTimestamp,
-    portfolioValueByMonth
+    portfolioValueByMonth,
+    holdingTransactions
   );
   const personalReturn = calculatePersonalReturn(
     beginningValue,
