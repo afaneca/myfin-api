@@ -9,6 +9,7 @@ export type ReturnDataIssue = {
   code:
     | 'before_first_activity'
     | 'cash_flow_timing_sensitivity'
+    | 'income_after_large_withdrawal'
     | 'missing_valuation'
     | 'possible_rollover_corruption'
     | 'missing_opening_valuation';
@@ -398,6 +399,45 @@ const measureSegment = (segment: MeasurementSegment) => {
   return { type: 'measured', measurementStart, segmentReturn } as const;
 };
 
+// A month whose return is at least this large (either way) is worth explaining.
+const INCOME_AFTER_WITHDRAWAL_MIN_RETURN = 0.05;
+// The month starts with less than this share of the money held the month before.
+const INCOME_AFTER_WITHDRAWAL_MAX_REMAINING = 0.1;
+
+const isIncomeOnly = (transaction: ReturnMetricsTransaction) =>
+  transaction.trx_type === 'I' ||
+  (transaction.trx_type === 'B' &&
+    Number(transaction.total_price) === 0 &&
+    Number(transaction.units) > 0);
+
+/**
+ * Interest is often paid after the month it was earned in. When most of the money was withdrawn
+ * the month before, that income lands on a tiny balance and the month's return looks huge.
+ * The data is fine, so nothing is corrected: the month is only flagged so it can be explained.
+ */
+const isIncomeAfterLargeWithdrawal = ({
+  monthReturn,
+  monthBeginningValue,
+  monthTransactions,
+  previousMonthBeginningValue,
+  previousMonthTransactions,
+}: {
+  monthReturn: number;
+  monthBeginningValue: number;
+  monthTransactions: ReturnMetricsTransaction[];
+  previousMonthBeginningValue: number;
+  previousMonthTransactions: ReturnMetricsTransaction[];
+}) => {
+  if (Math.abs(monthReturn) < INCOME_AFTER_WITHDRAWAL_MIN_RETURN) return false;
+  if (monthTransactions.length === 0 || !monthTransactions.every(isIncomeOnly)) return false;
+
+  const previousFlows = ROICalculator.calculateROI(0, previousMonthTransactions);
+  if (previousFlows.totalMoneyIn <= EPSILON) return false;
+
+  const previousMonthCapital = previousMonthBeginningValue + previousFlows.totalMoneyOut;
+  return monthBeginningValue < previousMonthCapital * INCOME_AFTER_WITHDRAWAL_MAX_REMAINING;
+};
+
 const calculateLinkedMonthlyModifiedDietz = (
   beginningValue: number,
   endingValue: number,
@@ -408,6 +448,7 @@ const calculateLinkedMonthlyModifiedDietz = (
   holdingTransactions?: ReturnMetricsTransaction[]
 ) => {
   const fullExitTimestamps = holdingTransactions ? getFullExitTimestamps(holdingTransactions) : [];
+  const allTransactions = holdingTransactions ?? transactions;
   const periodHasData =
     beginningValue > EPSILON ||
     endingValue > EPSILON ||
@@ -470,6 +511,7 @@ const calculateLinkedMonthlyModifiedDietz = (
         fullExitTimestamps
       );
       let isTimingSensitive = false;
+      let monthFactor = 1;
 
       for (const segment of segments) {
         const measured = measureSegment(segment);
@@ -482,6 +524,7 @@ const calculateLinkedMonthlyModifiedDietz = (
         if (segmentReturn.status === 'ok' && segmentReturn.percentage !== null) {
           firstMeasuredStart ??= measurementStart;
           cumulativeFactor *= 1 + segmentReturn.percentage;
+          monthFactor *= 1 + segmentReturn.percentage;
           hasReturnPeriod = true;
           isTimingSensitive ||= segmentReturn.isTimingSensitive;
         }
@@ -490,6 +533,35 @@ const calculateLinkedMonthlyModifiedDietz = (
       if (isTimingSensitive) {
         dataIssues.push({
           code: 'cash_flow_timing_sensitivity',
+          month: cursor.month,
+          year: cursor.year,
+        });
+      }
+
+      const monthBefore = getPreviousMonth(previousMonth.year, previousMonth.month);
+      const previousMonthStart = getMonthStartTimestamp(previousMonth.year, previousMonth.month);
+      if (
+        isIncomeAfterLargeWithdrawal({
+          monthReturn: monthFactor - 1,
+          monthBeginningValue,
+          monthTransactions,
+          previousMonthBeginningValue:
+            previousMonth.year === firstMonth.year && previousMonth.month === firstMonth.month
+              ? beginningValue
+              : (portfolioValueByMonth.get(
+                  getPortfolioMonthKey(monthBefore.year, monthBefore.month)
+                ) ?? 0),
+          previousMonthTransactions: allTransactions.filter((transaction) => {
+            const transactionTimestamp = toNumber(transaction.date_timestamp);
+            return (
+              transactionTimestamp >= previousMonthStart &&
+              transactionTimestamp < getMonthStartTimestamp(cursor.year, cursor.month)
+            );
+          }),
+        })
+      ) {
+        dataIssues.push({
+          code: 'income_after_large_withdrawal',
           month: cursor.month,
           year: cursor.year,
         });

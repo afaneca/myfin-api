@@ -120,7 +120,7 @@ type ValuationSource = 'observed' | 'carried' | 'generated' | 'legacy';
 type SnapshotValidationStatus = 'valid' | 'invalid' | 'needs_valuation' | 'suspicious';
 type SnapshotValidationReason = Exclude<
   ReturnDataIssue['code'],
-  'cash_flow_timing_sensitivity' | 'missing_opening_valuation'
+  'cash_flow_timing_sensitivity' | 'income_after_large_withdrawal' | 'missing_opening_valuation'
 >;
 
 type RawMonthlySnapshot = Omit<MonthlySnapshot, 'validation_status' | 'validation_reasons'> & {

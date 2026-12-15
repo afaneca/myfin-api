@@ -492,3 +492,74 @@ describe('full exit within a month', () => {
     ).toEqual(run());
   });
 });
+
+describe('income after a large withdrawal', () => {
+  // Holds 5,000 at the start of October, then something happens in October and in November.
+  const run = (
+    october: ReturnType<typeof transaction>[],
+    november: ReturnType<typeof transaction>[],
+    values: { october: number; november: number }
+  ) => {
+    const holdings = [
+      transaction({
+        date_timestamp: timestamp(2025, 9, 1),
+        trx_type: 'B',
+        units: 5000,
+        total_price: 500000,
+      }),
+      ...october,
+      ...november,
+    ];
+    return calculatePeriodReturnMetrics({
+      beginningValue: 5000,
+      endingValue: values.november,
+      transactions: [...october, ...november],
+      periodStartTimestamp: timestamp(2025, 10, 1),
+      periodEndTimestamp: periodEnd(2025, 11, 30),
+      portfolioValueByMonth: new Map([[getPortfolioMonthKey(2025, 10), values.october]]),
+      holdingTransactions: holdings,
+    }).portfolio_return.data_issues;
+  };
+  const issue = { code: 'income_after_large_withdrawal', month: 11, year: 2025 };
+
+  test('flags interest that lands on a small balance after most of the money left', () => {
+    const issues = run(
+      [
+        transaction({
+          date_timestamp: timestamp(2025, 10, 29),
+          trx_type: 'S',
+          units: 4950,
+          total_price: 495000,
+        }),
+      ],
+      [transaction({ date_timestamp: timestamp(2025, 11, 1), trx_type: 'I', units: 10 })],
+      { october: 50, november: 60 }
+    );
+    expect(issues).toContainEqual(issue);
+  });
+
+  test('stays quiet for interest in an ordinary month', () => {
+    const issues = run(
+      [],
+      [transaction({ date_timestamp: timestamp(2025, 11, 1), trx_type: 'I', units: 10 })],
+      { october: 5000, november: 5010 }
+    );
+    expect(issues).toEqual([]);
+  });
+
+  test('stays quiet for a normal dividend after a partial sale', () => {
+    const issues = run(
+      [
+        transaction({
+          date_timestamp: timestamp(2025, 10, 10),
+          trx_type: 'S',
+          units: 1500,
+          total_price: 150000,
+        }),
+      ],
+      [transaction({ date_timestamp: timestamp(2025, 11, 15), trx_type: 'I', total_price: 2000 })],
+      { october: 3500, november: 3500 }
+    );
+    expect(issues).toEqual([]);
+  });
+});
