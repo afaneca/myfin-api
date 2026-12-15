@@ -66,17 +66,37 @@ export const hasFeesInUnits = (transaction: AnnualReportTransaction) =>
 export const getExternalFees = (transaction: AnnualReportTransaction) =>
   hasFeesInUnits(transaction) ? 0 : getFeesAmount(transaction);
 
-export const compareTransactions = (a: AnnualReportTransaction, b: AnnualReportTransaction) => {
-  const assetDiff = getAssetId(a) - getAssetId(b);
-  if (assetDiff !== 0) return assetDiff;
+type OrderedTransaction = Pick<
+  TransactionFlowData,
+  'date_timestamp' | 'trx_type' | 'transaction_id'
+>;
 
-  const timestampDiff = getTimestamp(a) - getTimestamp(b);
+export const compareTransactionsByTime = (a: OrderedTransaction, b: OrderedTransaction) => {
+  const timestampDiff = toNumber(a.date_timestamp) - toNumber(b.date_timestamp);
   if (timestampDiff !== 0) return timestampDiff;
 
   const typeDiff = (TRX_TYPE_ORDER[a.trx_type] ?? 99) - (TRX_TYPE_ORDER[b.trx_type] ?? 99);
   if (typeDiff !== 0) return typeDiff;
 
-  return getTransactionId(a) - getTransactionId(b);
+  return toNumber(a.transaction_id) - toNumber(b.transaction_id);
+};
+
+export const compareTransactions = (a: AnnualReportTransaction, b: AnnualReportTransaction) => {
+  const assetDiff = getAssetId(a) - getAssetId(b);
+  if (assetDiff !== 0) return assetDiff;
+
+  return compareTransactionsByTime(a, b);
+};
+
+/** Buys and income add units, sells and costs remove them, and fee units always leave the holding. */
+export const getUnitChange = (
+  transaction: Pick<TransactionFlowData, 'trx_type' | 'units' | 'fees_taxes_units'>
+) => {
+  const removesUnits =
+    transaction.trx_type === MYFIN.INVEST.TRX_TYPE.SELL ||
+    transaction.trx_type === MYFIN.INVEST.TRX_TYPE.COST;
+  const units = toNumber(transaction.units);
+  return (removesUnits ? -units : units) - toNumber(transaction.fees_taxes_units);
 };
 
 /**
