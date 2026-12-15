@@ -103,9 +103,27 @@ const getTransactionForUser = async (userId: bigint, trxId: bigint, dbClient = p
 INNER JOIN invest_assets ON invest_assets_asset_id = invest_assets.asset_id
 WHERE  transaction_id = ${trxId} AND users_user_id = ${userId}`;
 
-    if (!result || !Array.isArray(result) || (result as Array<any>).length < 1) return null;
+    if (!result || !Array.isArray(result) || result.length < 1) return null;
     return result[0];
   }, dbClient);
+
+export function validateInvestmentAmounts(
+  type: invest_transactions_type,
+  units: number,
+  totalPrice: number
+) {
+  if (type !== MYFIN.INVEST.TRX_TYPE.INCOME && type !== MYFIN.INVEST.TRX_TYPE.COST) return;
+  if (units > 0 && totalPrice > 0) {
+    throw APIError.notAcceptable(
+      type === MYFIN.INVEST.TRX_TYPE.INCOME
+        ? 'Income transactions cannot have both units and total price set.'
+        : 'Cost transactions cannot have both units and total price set.'
+    );
+  }
+  if (units < 0 || totalPrice < 0 || (units === 0 && totalPrice === 0)) {
+    throw APIError.notAcceptable('Enter a positive amount or a positive number of units.');
+  }
+}
 
 const updateTransaction = async (
   userId: bigint,
@@ -127,6 +145,7 @@ const updateTransaction = async (
     if (!(await InvestAssetService.doesAssetBelongToUser(userId, assetId, prismaTx)) || !oldTrx) {
       throw APIError.notAuthorized();
     }
+    validateInvestmentAmounts(type, units, totalPrice);
     oldDateTimestamp = BigInt(oldTrx.date_timestamp);
     oldAssetId = BigInt(oldTrx.invest_assets_asset_id);
 
@@ -193,11 +212,7 @@ const createTransaction = async (
       throw APIError.notAuthorized();
     }
 
-    if (type === MYFIN.INVEST.TRX_TYPE.INCOME && units > 0 && totalPrice > 0) {
-      throw APIError.notAcceptable(
-        'Income transactions cannot have both units and total price set.'
-      );
-    }
+    validateInvestmentAmounts(type, units, totalPrice);
 
     await prismaTx.invest_transactions.create({
       data: {

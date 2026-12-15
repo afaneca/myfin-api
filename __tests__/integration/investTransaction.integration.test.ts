@@ -45,6 +45,95 @@ describe('Invest Transaction tests', () => {
     vi.useRealTimers();
   });
 
+  test.each(['I', 'C'] as const)('rejects mixed %s on create and edit', async (type) => {
+    const args = [
+      simpleAsset.asset_id,
+      DateTimeUtils.getUnixTimestampFromDate(new Date(2026, 0, 20)),
+      'mixed',
+      50,
+      1,
+      0,
+      0,
+      type,
+    ] as const;
+    await expect(
+      InvestTransactionsService.createTransaction(user.user_id, ...args)
+    ).rejects.toThrow();
+    await InvestTransactionsService.createTransaction(
+      user.user_id,
+      simpleAsset.asset_id,
+      args[1],
+      'buy',
+      1000,
+      10,
+      0,
+      0,
+      'B'
+    );
+    const trx = await prisma.invest_transactions.findFirstOrThrow({
+      where: { invest_assets_asset_id: simpleAsset.asset_id },
+    });
+    await expect(
+      InvestTransactionsService.updateTransaction(user.user_id, trx.transaction_id, ...args)
+    ).rejects.toThrow();
+    expect(
+      (
+        await prisma.invest_transactions.findUniqueOrThrow({
+          where: { transaction_id: trx.transaction_id },
+        })
+      ).type
+    ).toBe('B');
+  });
+
+  test('tracks FIFO, same-month changes and confirmed closing values', async () => {
+    const id = simpleAsset.asset_id;
+    const trade = (day: number, amount: number, units: number, type: 'B' | 'S') =>
+      InvestTransactionsService.createTransaction(
+        user.user_id,
+        id,
+        DateTimeUtils.getUnixTimestampFromDate(new Date(2026, 0, day)),
+        type,
+        amount,
+        units,
+        0,
+        0,
+        type
+      );
+    const value = (amount: number) =>
+      InvestAssetService.updateAssetValue(user.user_id, id, amount, 1, 2026, false);
+    const stats = () => InvestAssetService.getAssetStatsForUser(user.user_id);
+    await trade(20, 1000, 10, 'B');
+    await value(1100);
+    expect(
+      (await stats()).return_metrics.current_year.portfolio_return.cumulative_percentage
+    ).toBeCloseTo(10);
+    await trade(22, 600, 5, 'S');
+    expect((await stats()).top_performing_assets[0].valuation_warning).toBe(
+      'units_changed_since_valuation'
+    );
+    await value(600);
+    const partial = await stats();
+    expect(partial.net_investment_by_month['2026-01']).toBe(400);
+    expect(partial.top_performing_assets[0]).toMatchObject({
+      cost_basis: 500,
+      avg_cost_per_unit: 100,
+      realized_gain: 100,
+      unrealized_gain: 100,
+      net_cash_invested: 400,
+      valuation_warning: null,
+      last_valuation_month: '2026-01',
+    });
+    await trade(24, 600, 5, 'S');
+    expect((await stats()).top_performing_assets[0].valuation_warning).toBe('sold_out_with_value');
+    await value(0);
+    expect((await stats()).top_performing_assets[0]).toMatchObject({
+      valuation_warning: null,
+      cost_basis: 0,
+      realized_gain: 200,
+      absolute_roi_value: 200,
+    });
+  });
+
   test('Internal tax - withheld as BTC by the exchange', async () => {
     await InvestTransactionsService.createTransaction(
       user.user_id,
@@ -1744,14 +1833,12 @@ describe('Invest Transaction tests', () => {
       current_value: 1_210,
       invested_value: 1_000,
     });
-    expect(fixedIncomeClass?.return_metrics.current_year.portfolio_return.cumulative_percentage).toBeCloseTo(
-      10,
-      2
-    );
-    expect(stockClass?.return_metrics.current_year.portfolio_return.cumulative_percentage).toBeCloseTo(
-      -10,
-      2
-    );
+    expect(
+      fixedIncomeClass?.return_metrics.current_year.portfolio_return.cumulative_percentage
+    ).toBeCloseTo(10, 2);
+    expect(
+      stockClass?.return_metrics.current_year.portfolio_return.cumulative_percentage
+    ).toBeCloseTo(-10, 2);
     expect(fixedIncomeAsset?.return_metrics?.by_year?.[2025]).toBeDefined();
     expect(fixedIncomeAsset?.return_metrics?.by_year?.[2026].ending_value).toBe(1_210);
     expect(stats.combined_roi_by_year).toBeDefined();

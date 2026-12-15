@@ -1,4 +1,4 @@
-import ROICalculator, { type TransactionFlowData } from './ROICalculator.js';
+import ROICalculator, { cashAmount, type TransactionFlowData } from './ROICalculator.js';
 
 export type ReturnMetricStatus = 'ok' | 'insufficient_data' | 'no_solution' | 'invalid_data';
 
@@ -16,6 +16,7 @@ export type ReturnDataIssue = {
 };
 
 export type PeriodReturnMetrics = {
+  duration_days: number;
   absolute_return_value: number;
   cash_flows: {
     contributions: number;
@@ -102,6 +103,7 @@ export const buildPortfolioValueByMonth = (snapshots: PortfolioMonthValue[]) => 
 };
 
 export const createEmptyReturnMetrics = (): PeriodReturnMetrics => ({
+  duration_days: 0,
   absolute_return_value: 0,
   cash_flows: {
     contributions: 0,
@@ -136,7 +138,7 @@ const getExternalFees = (transaction: ReturnMetricsTransaction) => {
 };
 
 const getTransactionCashFlowBreakdown = (transaction: ReturnMetricsTransaction) => {
-  const totalPrice = toNumber(transaction.total_price) / 100;
+  const totalPrice = cashAmount(transaction) / 100;
   const units = toNumber(transaction.units);
   const externalFees = getExternalFees(transaction);
 
@@ -178,44 +180,11 @@ const getTransactionCashFlowBreakdown = (transaction: ReturnMetricsTransaction) 
 };
 
 const getTransactionXirrCashFlows = (transaction: ReturnMetricsTransaction) => {
-  const dateTimestamp = toNumber(transaction.date_timestamp);
-  const totalPrice = toNumber(transaction.total_price) / 100;
-  const units = toNumber(transaction.units);
-  const externalFees = getExternalFees(transaction);
-  const flows: Array<{ amount: number; date_timestamp: number }> = [];
-
-  const addFlow = (amount: number) => {
-    if (Math.abs(amount) > EPSILON) {
-      flows.push({ amount, date_timestamp: dateTimestamp });
-    }
-  };
-
-  switch (transaction.trx_type) {
-    case 'B':
-      if (!(totalPrice === 0 && units > 0)) {
-        addFlow(-totalPrice);
-      }
-      addFlow(-externalFees);
-      break;
-    case 'S':
-      addFlow(totalPrice);
-      addFlow(-externalFees);
-      break;
-    case 'I':
-      if (units > 0) {
-        addFlow(-externalFees);
-      } else if (totalPrice > 0) {
-        addFlow(totalPrice);
-        addFlow(-externalFees);
-      }
-      break;
-    case 'C':
-      addFlow(-totalPrice);
-      addFlow(-externalFees);
-      break;
-  }
-
-  return flows;
+  const { totalNetFlows, totalIncome } = ROICalculator.calculateROI(0, [transaction]);
+  const amount = totalIncome - totalNetFlows;
+  return Math.abs(amount) > EPSILON
+    ? [{ amount, date_timestamp: Number(transaction.date_timestamp) }]
+    : [];
 };
 
 const getCashFlows = (transactions: ReturnMetricsTransaction[]) => {
@@ -280,12 +249,7 @@ const calculateModifiedDietzReturn = (
     isTimingSensitive:
       Math.abs(totalNetFlows) > EPSILON &&
       Math.abs(denominator) <
-        Math.max(
-          Math.abs(beginningValue),
-          Math.abs(endingValue),
-          Math.abs(totalNetFlows)
-        ) *
-          0.1,
+        Math.max(Math.abs(beginningValue), Math.abs(endingValue), Math.abs(totalNetFlows)) * 0.1,
   } as const;
 };
 
@@ -311,6 +275,7 @@ const calculateLinkedMonthlyModifiedDietz = (
   const lastMonth = getDateParts(periodEndTimestamp);
   let cursor = { ...firstMonth };
   let cumulativeFactor = 1;
+  let firstMeasuredStart: number | undefined;
   let hasReturnPeriod = false;
   const dataIssues: ReturnDataIssue[] = [];
 
@@ -347,16 +312,43 @@ const calculateLinkedMonthlyModifiedDietz = (
       monthBeginningValue > EPSILON || monthEndingValue > EPSILON || monthTransactions.length > 0;
 
     if (monthHasData) {
+      let measurementStart = monthStartTimestamp;
       if (monthBeginningValue <= EPSILON) {
-        cursor = incrementMonth(cursor.year, cursor.month);
-        continue;
+        // Start (or restart) the clock when capital actually enters the portfolio.
+        const firstBuy = monthTransactions.reduce(
+          (first, trx) =>
+            trx.trx_type === 'B' && Number(trx.total_price) > 0
+              ? Math.min(first, Number(trx.date_timestamp))
+              : first,
+          Number.POSITIVE_INFINITY
+        );
+        // Gifts and income received before funding need a valuation before returns can be measured.
+        if (
+          monthTransactions.some(
+            (trx) =>
+              Number(trx.units) > 0 &&
+              ((trx.trx_type === 'B' && Number(trx.total_price) === 0) ||
+                (trx.trx_type === 'I' && Number(trx.date_timestamp) < firstBuy))
+          )
+        ) {
+          cursor = incrementMonth(cursor.year, cursor.month);
+          continue;
+        }
+        if (
+          !Number.isFinite(firstBuy) ||
+          firstBuy >= monthEndTimestamp ||
+          monthTransactions.some((trx) => Number(trx.date_timestamp) < firstBuy)
+        ) {
+          return { percentage: null, status: 'insufficient_data' as const };
+        }
+        measurementStart = firstBuy;
       }
 
       const monthReturn = calculateModifiedDietzReturn(
         monthBeginningValue,
         monthEndingValue,
         monthTransactions,
-        monthStartTimestamp,
+        measurementStart,
         monthEndTimestamp
       );
 
@@ -365,6 +357,7 @@ const calculateLinkedMonthlyModifiedDietz = (
       }
 
       if (monthReturn.status === 'ok' && monthReturn.percentage !== null) {
+        firstMeasuredStart ??= measurementStart;
         cumulativeFactor *= 1 + monthReturn.percentage;
         hasReturnPeriod = true;
         if (monthReturn.isTimingSensitive) {
@@ -385,6 +378,7 @@ const calculateLinkedMonthlyModifiedDietz = (
   }
 
   return {
+    firstMeasuredStart,
     percentage: (cumulativeFactor - 1) * 100,
     status: 'ok' as ReturnMetricStatus,
     dataIssues,
@@ -502,6 +496,15 @@ export const calculatePeriodReturnMetrics = ({
   periodEndTimestamp: number;
   portfolioValueByMonth: Map<string, number>;
 }): PeriodReturnMetrics => {
+  if (beginningValue <= EPSILON && transactions.length) {
+    periodStartTimestamp = Math.max(
+      periodStartTimestamp,
+      transactions.reduce(
+        (start, trx) => Math.min(start, Number(trx.date_timestamp)),
+        periodEndTimestamp
+      )
+    );
+  }
   const roiTotals = ROICalculator.calculateROI(0, transactions);
   const absoluteReturnValue =
     endingValue + roiTotals.totalIncome - beginningValue - roiTotals.totalNetFlows;
@@ -525,6 +528,10 @@ export const calculatePeriodReturnMetrics = ({
   );
 
   return {
+    duration_days: Math.max(
+      0,
+      Math.floor((periodEndTimestamp - periodStartTimestamp + 1) / SECONDS_PER_DAY)
+    ),
     absolute_return_value: roundMoney(absoluteReturnValue),
     cash_flows: getCashFlows(transactions),
     simple_roi: {
@@ -536,7 +543,7 @@ export const calculatePeriodReturnMetrics = ({
       cumulative_percentage: portfolioReturn.percentage,
       annualized_percentage: calculateAnnualizedPercentage(
         portfolioReturn.percentage,
-        periodStartTimestamp,
+        portfolioReturn.firstMeasuredStart ?? periodStartTimestamp,
         periodEndTimestamp
       ),
       method: 'linked_monthly_modified_dietz',

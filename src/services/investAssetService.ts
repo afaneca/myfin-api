@@ -5,7 +5,7 @@ import APIError from '../errorHandling/apiError.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import DateTimeUtils from '../utils/DateTimeUtils.js';
 import Logger from '../utils/Logger.js';
-import ROICalculator, { type TransactionFlowData } from '../utils/ROICalculator.js';
+import ROICalculator, { cashAmount, type TransactionFlowData } from '../utils/ROICalculator.js';
 import {
   type PeriodReturnMetrics,
   type ReturnDataIssue,
@@ -14,9 +14,18 @@ import {
   createEmptyReturnMetrics,
 } from '../utils/ReturnMetricsCalculator.js';
 import ConvertUtils from '../utils/convertUtils.js';
+import { UNIT_EPSILON, calculateHoldings } from '../utils/investmentFifo.js';
 import InvestTransactionsService from './investTransactionsService.js';
 
 interface CalculatedAssetAmounts {
+  cost_basis?: number | null;
+  avg_cost_per_unit?: number | null;
+  realized_gain?: number | null;
+  unrealized_gain?: number | null;
+  net_cash_invested?: number;
+  last_valuation_month?: string | null;
+  valuation_warning?: 'sold_out_with_value' | 'units_changed_since_valuation' | null;
+  mixed_transaction_count?: number;
   invested_value?: number;
   currently_invested_value?: number;
   withdrawn_amount?: number;
@@ -54,6 +63,7 @@ interface YearlyAssetReturn {
 interface AssetClassReturnStats {
   type: string;
   asset_count: number;
+  cost_basis: number | null;
   invested_value: number;
   fees_taxes: number;
   current_value: number;
@@ -73,6 +83,7 @@ interface CalculatedAssetStats {
   current_year_roi_percentage: number;
 
   // Historical data
+  net_investment_by_month: Record<string, number>;
   monthly_snapshots: Array<MonthlySnapshot>;
   current_value_distribution: Array<AssetTypeDistribution>;
   combined_roi_by_year: Record<number, YearlyROI>;
@@ -86,6 +97,7 @@ interface CalculatedAssetStats {
 }
 
 interface MonthlySnapshot {
+  observed_units?: number | null;
   month: number;
   year: number;
   units: number;
@@ -171,7 +183,8 @@ const getMonthIndexFromTimestamp = (timestamp: bigint | number) =>
 class InvestAssetService {
   private static getSnapshotDataIssues(
     snapshots: MonthlySnapshot[],
-    year?: number
+    year?: number,
+    transactions: TransactionFlowData[] = []
   ): ReturnDataIssue[] {
     const issues = new Map<string, ReturnDataIssue>();
 
@@ -189,6 +202,46 @@ class InvestAssetService {
       }
     }
 
+    if (year !== undefined) {
+      // A zero balance after a full exit is a valid opening. Check each holding separately.
+      const december = new Map(
+        snapshots
+          .filter((s) => s.year === year - 1 && s.month === 12)
+          .map((s) => [String(s.asset_id), s])
+      );
+      const balances = new Map<string, number>();
+      const start = DateTimeUtils.getUnixTimestampFromDate(new Date(year, 0, 1));
+      for (const trx of transactions) {
+        if (Number(trx.date_timestamp) >= start || trx.asset_id == null) continue;
+        if (!Number(trx.units) && !Number(trx.fees_taxes_units)) continue;
+        const id = String(trx.asset_id);
+        const sign = trx.trx_type === 'S' || trx.trx_type === 'C' ? -1 : 1;
+        balances.set(
+          id,
+          (balances.get(id) ?? 0) +
+            sign * Number(trx.units ?? 0) -
+            Number(trx.fees_taxes_units ?? 0)
+        );
+      }
+      for (const id of new Set([...balances.keys(), ...december.keys()])) {
+        const snap = december.get(id);
+        // A carried snapshot may still show units after a full sale.
+        const held = (balances.get(id) ?? Number(snap?.units ?? 0)) > UNIT_EPSILON;
+        if (
+          held &&
+          (!snap || (Number(snap.current_value) === 0 && snap.valuation_source !== 'observed'))
+        ) {
+          issues.set(id, {
+            code: 'missing_opening_valuation',
+            year,
+            asset_id: Number(id),
+            asset_name:
+              snap?.asset_name ??
+              snapshots.find((item) => String(item.asset_id) === id)?.asset_name,
+          });
+        }
+      }
+    }
     return [...issues.values()];
   }
 
@@ -198,6 +251,8 @@ class InvestAssetService {
     status: 'invalid_data' | 'insufficient_data' = 'invalid_data'
   ): PeriodReturnMetrics {
     if (issues.length === 0) return metrics;
+    if (issues.every((issue) => issue.code === 'missing_opening_valuation'))
+      status = 'insufficient_data';
     const dataIssues = [...(metrics.portfolio_return.data_issues ?? []), ...issues].filter(
       (issue, index, allIssues) =>
         allIssues.findIndex(
@@ -238,128 +293,66 @@ class InvestAssetService {
     return snapshots[0];
   }
 
-  static async getTotalFeesAndTaxesForAsset(assetId: bigint, dbClient = prisma) {
-    const result = await dbClient.$queryRaw`SELECT sum(
-                                              (COALESCE(fees_taxes_amount, 0) + 
-                                              (CASE WHEN type = ${MYFIN.INVEST.TRX_TYPE.COST} THEN total_price ELSE 0 END)) / 100
-                                              ) as fees_taxes
-                                              FROM invest_transactions
-                                              WHERE invest_assets_asset_id = ${assetId}`;
-
-    return result[0].fees_taxes ?? 0;
-  }
-
-  /**
-   * Get external fees on income transactions for an asset
-   * External fees are those where fees_taxes_units <= 0 (not deducted from units)
-   */
-  static async getExternalFeesOnIncomeForAsset(assetId: bigint, dbClient = prisma) {
-    const result =
-      await dbClient.$queryRaw`SELECT COALESCE(sum(fees_taxes_amount / 100), 0) as fees_taxes
-                                              FROM invest_transactions
-                                              WHERE invest_assets_asset_id = ${assetId}
-                                                AND type = 'I'
-                                                AND (fees_taxes_units <= 0 OR fees_taxes_units IS NULL)`;
-
-    if (!result || !Array.isArray(result) || result.length < 1) return 0;
-    return Number(result[0].fees_taxes) || 0;
-  }
-
-  static async getAverageBuyingPriceForAsset(assetId: bigint, dbClient = prisma) {
-    const result = await dbClient.$queryRaw`SELECT total_price / units as avg_price
-                                              FROM (SELECT sum(total_price / 100) as total_price, sum(units) as units
-                                                    FROM invest_transactions
-                                                    WHERE invest_assets_asset_id = ${assetId}
-                                                      AND type = 'B') dataset `;
-    return result[0].avg_price;
-  }
-
-  /**
-   * Calculate asset amounts with ROI using transaction data
-   * This matches the calculation used in getAssetStatsForUser
-   *
-   * @param asset Asset to calculate amounts for
-   * @param allSnapshots All snapshots for the user (for filtering by asset)
-   * @param allTransactions All transactions for the user (for filtering by asset)
-   * @param dbClient Database client
-   * @returns Asset with calculated amounts including ROI
-   */
-  private static async calculateAssetAmountsWithROI(
+  private static calculateAssetAmountsWithROI(
     asset: Prisma.invest_assetsCreateInput,
     allSnapshots: Array<MonthlySnapshot>,
     allTransactions: TransactionFlowData[],
-    includeYearly: boolean,
-    dbClient = prisma
-  ): Promise<InvestAssetWithCalculatedAmounts> {
+    includeYearly: boolean
+  ): InvestAssetWithCalculatedAmounts {
     const assetId = asset.asset_id as bigint;
-    const enableLogging = false;
-    // Get latest snapshot for basic amounts
-    const snapshot = await InvestAssetService.getLatestSnapshotForAsset(
-      assetId,
-      undefined,
-      undefined,
-      dbClient
+    const snapshots = allSnapshots.filter((item) => String(item.asset_id) === String(assetId));
+    const snapshot = snapshots.at(-1);
+    const observed = snapshots.filter((item) => item.valuation_source === 'observed').at(-1);
+    const investedValue = Number(snapshot?.invested_amount ?? 0);
+    const withdrawnAmount = Number(snapshot?.withdrawn_amount ?? 0);
+    const currentValue = Number(snapshot?.current_value ?? 0);
+    const incomeAmount = Number(snapshot?.income_amount ?? 0);
+    const costAmount = Number(snapshot?.cost_amount ?? 0);
+    const assetTransactions = allTransactions.filter((t) => String(t.asset_id) === String(assetId));
+    let fees = 0;
+    let incomeFees = 0;
+    let buyAmount = 0;
+    let buyUnits = 0;
+    let mixed = 0;
+    for (const trx of assetTransactions) {
+      const fee = Number(trx.fees_taxes_amount ?? 0);
+      fees += fee;
+      if (trx.trx_type === 'C') fees += cashAmount(trx);
+      if (trx.trx_type === 'I' && !Number(trx.fees_taxes_units)) incomeFees += fee;
+      if (trx.trx_type === 'B') {
+        buyAmount += Number(trx.total_price);
+        buyUnits += Number(trx.units);
+      }
+      if (
+        (trx.trx_type === 'C' || trx.trx_type === 'I') &&
+        Number(trx.units) > 0 &&
+        Number(trx.total_price) > 0
+      )
+        mixed++;
+    }
+    const feesAndTaxes = fees / 100;
+    const currentlyInvestedValue = Math.max(
+      0,
+      investedValue - withdrawnAmount - incomeAmount + incomeFees / 100
     );
-
-    const investedValue = ConvertUtils.convertBigIntegerToFloat(
-      BigInt(snapshot?.invested_amount ?? 0)
-    );
-    const withdrawnAmount = ConvertUtils.convertBigIntegerToFloat(
-      BigInt(snapshot?.withdrawn_amount ?? 0)
-    );
-    const currentValue = ConvertUtils.convertBigIntegerToFloat(
-      BigInt(snapshot?.current_value ?? 0)
-    );
-    const incomeAmount = ConvertUtils.convertBigIntegerToFloat(
-      BigInt(snapshot?.income_amount ?? 0)
-    );
-    const costAmount = ConvertUtils.convertBigIntegerToFloat(BigInt(snapshot?.cost_amount ?? 0));
-    const feesAndTaxes = Number.parseFloat(
-      await InvestAssetService.getTotalFeesAndTaxesForAsset(assetId, dbClient)
-    );
-    if (enableLogging) Logger.addLog(`invested value = ${investedValue}`);
-    if (enableLogging) Logger.addLog(`withdrawn value = ${withdrawnAmount}`);
-    if (enableLogging) Logger.addLog(`current value = ${currentValue}`);
-    if (enableLogging) Logger.addLog(`income value = ${incomeAmount}`);
-    if (enableLogging) Logger.addLog(`cost value = ${costAmount}`);
-    if (enableLogging) Logger.addLog(`fees/taxes value = ${feesAndTaxes}`);
-
-    // Get external fees on income to calculate net income
-    // Net income = gross income - external fees on income
-    const externalFeesOnIncome = await InvestAssetService.getExternalFeesOnIncomeForAsset(
-      assetId,
-      dbClient
-    );
-    const netIncome = incomeAmount - externalFeesOnIncome;
-
-    // Currently invested = invested - withdrawn - net income received
-    let currentlyInvestedValue = investedValue - withdrawnAmount - netIncome;
-    if (currentlyInvestedValue < 0) currentlyInvestedValue = 0;
-
-    const pricePerUnit = await InvestAssetService.getAverageBuyingPriceForAsset(assetId, dbClient);
-
-    if (enableLogging) Logger.addLog(`external fees on income = ${externalFeesOnIncome}`);
-    if (enableLogging) Logger.addLog(`net income: ${netIncome}`);
-    if (enableLogging) Logger.addLog(`currently Invested Value: ${currentlyInvestedValue}`);
-    if (enableLogging) Logger.addLog(`price per unit: ${pricePerUnit}`);
-
-    // Filter transactions for this asset
-    const assetTransactions = allTransactions.filter(
-      (t) =>
-        (t as TransactionFlowData & { asset_id?: bigint }).asset_id?.toString() ===
-        assetId.toString()
-    );
-
+    const pricePerUnit = buyUnits ? buyAmount / 100 / buyUnits : null;
+    const units = Number(snapshot?.units ?? asset.units ?? 0);
+    const observedUnits = observed?.observed_units ?? observed?.units;
+    const soldOut =
+      Math.abs(units) < UNIT_EPSILON &&
+      currentValue > 0 &&
+      assetTransactions.some((t) => Number(t.units) > 0);
+    const changed =
+      observedUnits != null && Math.abs(units - Number(observedUnits)) >= UNIT_EPSILON;
+    const flows = ROICalculator.calculateROI(0, assetTransactions);
     // Calculate ROI
     const roi = InvestAssetService.calculateSingleAssetROI(assetTransactions, currentValue);
-    const returnMetrics = InvestAssetService.calculateAssetReturnMetrics(
-      assetId,
+    const returnMetrics = InvestAssetService.calculateScopeReturnMetrics(
       assetTransactions,
-      allSnapshots,
+      snapshots,
       currentValue,
       includeYearly
     );
-    if (enableLogging) Logger.addLog(`roi result: ${JSON.stringify(roi)}`);
 
     return {
       asset_id: assetId,
@@ -368,6 +361,17 @@ class InvestAssetService {
       type: asset.type,
       units: asset.units as number,
       broker: asset.broker,
+      ...calculateHoldings(assetTransactions, currentValue),
+      net_cash_invested: Number((flows.totalNetFlows - flows.totalIncome).toFixed(2)),
+      mixed_transaction_count: mixed,
+      last_valuation_month: observed
+        ? `${observed.year}-${String(observed.month).padStart(2, '0')}`
+        : null,
+      valuation_warning: soldOut
+        ? 'sold_out_with_value'
+        : changed
+          ? 'units_changed_since_valuation'
+          : null,
       invested_value: investedValue,
       currently_invested_value: currentlyInvestedValue,
       withdrawn_amount: withdrawnAmount,
@@ -439,7 +443,7 @@ class InvestAssetService {
         periodEndTimestamp: currentTimestamp,
         portfolioValueByMonth,
       }),
-      InvestAssetService.getSnapshotDataIssues(scopeSnapshots, currentYear)
+      InvestAssetService.getSnapshotDataIssues(scopeSnapshots, currentYear, scopeTransactions)
     );
 
     if (scopeSnapshots.length === 0 && scopeTransactions.length === 0 && currentValue <= 0) {
@@ -497,7 +501,7 @@ class InvestAssetService {
             periodEndTimestamp,
             portfolioValueByMonth,
           }),
-          InvestAssetService.getSnapshotDataIssues(scopeSnapshots, year)
+          InvestAssetService.getSnapshotDataIssues(scopeSnapshots, year, scopeTransactions)
         ),
       };
     }
@@ -521,40 +525,18 @@ class InvestAssetService {
     };
   }
 
-  private static calculateAssetReturnMetrics(
-    assetId: bigint,
-    assetTransactions: TransactionFlowData[],
-    allSnapshots: Array<MonthlySnapshot>,
-    currentValue: number,
-    includeYearly: boolean
-  ): AssetReturnMetrics {
-    const assetSnapshots = allSnapshots.filter(
-      (snapshot) => snapshot.asset_id?.toString() === assetId.toString()
-    );
-    return InvestAssetService.calculateScopeReturnMetrics(
-      assetTransactions,
-      assetSnapshots,
-      currentValue,
-      includeYearly
-    );
-  }
-
-  private static async calculateAssetsWithROI(
+  private static calculateAssetsWithROI(
     assets: Prisma.invest_assetsCreateInput[],
     monthlySnapshots: MonthlySnapshot[],
     allTransactions: TransactionFlowData[],
-    includeYearly: boolean,
-    dbClient = prisma
-  ): Promise<InvestAssetWithCalculatedAmounts[]> {
-    const calculatedAssets = await Promise.all(
-      assets.map((asset) =>
-        InvestAssetService.calculateAssetAmountsWithROI(
-          asset,
-          monthlySnapshots,
-          allTransactions,
-          includeYearly,
-          dbClient
-        )
+    includeYearly: boolean
+  ): InvestAssetWithCalculatedAmounts[] {
+    const calculatedAssets = assets.map((asset) =>
+      InvestAssetService.calculateAssetAmountsWithROI(
+        asset,
+        monthlySnapshots,
+        allTransactions,
+        includeYearly
       )
     );
 
@@ -593,8 +575,7 @@ class InvestAssetService {
         assets,
         monthlySnapshots,
         allTransactions,
-        false,
-        prismaTx
+        false
       );
     }, dbClient);
   }
@@ -661,8 +642,8 @@ class InvestAssetService {
     return dbClient.$queryRaw`INSERT INTO invest_asset_evo_snapshot (month, year, units, invested_amount, current_value,
                                                                        invest_assets_asset_id, created_at, updated_at,
                                                                        withdrawn_amount, income_amount, cost_amount,
-                                                                       valuation_source)
-                                VALUES (${month}, ${year}, ${units}, ${
+                                                                       valuation_source, observed_units)
+                                VALUES (${month}, ${year}, ${latestSnapshot?.units ?? units}, ${
                                   latestSnapshot?.invested_amount ?? 0
                                 },
                                         ${ConvertUtils.convertFloatToBigInteger(
@@ -679,10 +660,11 @@ class InvestAssetService {
                                         },
                                         ${latestSnapshot?.income_amount ?? 0},
                                         ${latestSnapshot?.cost_amount ?? 0},
-                                        ${valuationSource})
+                                        ${valuationSource}, ${valuationSource === 'observed' ? (latestSnapshot?.units ?? units) : null})
                                 ON DUPLICATE KEY UPDATE current_value = ${ConvertUtils.convertFloatToBigInteger(
                                   newValue
                                 )},
+                                                        observed_units = IF(${valuationSource} = 'observed', units, observed_units),
                                                         valuation_source = IF(valuation_source = 'observed' AND ${valuationSource} = 'carried', valuation_source, ${valuationSource}),
                                                         updated_at    = ${DateTimeUtils.getCurrentUnixTimestamp()}`;
   }
@@ -813,6 +795,7 @@ class InvestAssetService {
                                 ticker                  as 'asset_ticker',
                                 broker                  as 'asset_broker',
                                 invest_asset_evo_snapshot.valuation_source,
+                                invest_asset_evo_snapshot.observed_units,
                                 invest_assets.created_at as 'asset_created_at',
                                 first_transaction.first_transaction_timestamp
                          FROM invest_asset_evo_snapshot
@@ -994,15 +977,13 @@ class InvestAssetService {
       const currentYear = DateTimeUtils.getYearFromTimestamp();
 
       // Fetch all transactions for the entire period once (more efficient than per-year queries)
-      const periodStartTimestamp = DateTimeUtils.getUnixTimestampFromDate(
-        new Date(initialYear, 0, 1)
-      );
+
       const periodEndTimestamp = DateTimeUtils.getCurrentUnixTimestamp();
       const allTransactions =
         prefetchedTransactions ??
         ((await InvestTransactionsService.getAllTransactionsForUserBetweenDates(
           userId,
-          periodStartTimestamp,
+          0,
           periodEndTimestamp,
           prismaTx
         )) as TransactionFlowData[]);
@@ -1062,27 +1043,13 @@ class InvestAssetService {
         });
         const snapshotIssues = InvestAssetService.getSnapshotDataIssues(
           monthlySnapshots,
-          yearInLoop
+          yearInLoop,
+          allTransactions
         );
         returnMetrics = InvestAssetService.withInvalidPortfolioReturn(
           returnMetrics,
           snapshotIssues
         );
-        if (beginningValue <= 0 && yearTransactions.length > 0) {
-          const openingIssue: ReturnDataIssue = {
-            code: 'missing_opening_valuation',
-            year: yearInLoop,
-          };
-          const combinedIssues = [
-            ...(returnMetrics.portfolio_return.data_issues ?? []),
-            openingIssue,
-          ];
-          returnMetrics = InvestAssetService.withInvalidPortfolioReturn(
-            returnMetrics,
-            combinedIssues,
-            snapshotIssues.length > 0 ? 'invalid_data' : 'insufficient_data'
-          );
-        }
         if (enableLogging) Logger.addLog('Transactions in year:');
         if (enableLogging) Logger.addStringifiedLog(yearTransactions);
         if (enableLogging) Logger.addLog('roi result: ');
@@ -1167,13 +1134,32 @@ class InvestAssetService {
           DateTimeUtils.getCurrentUnixTimestamp(),
           prismaTx
         )) as TransactionFlowData[];
-      const userAssets = await InvestAssetService.calculateAssetsWithROI(
+      const userAssets = InvestAssetService.calculateAssetsWithROI(
         assets,
         monthlySnapshots,
         allTransactions,
-        true,
-        prismaTx
+        true
       );
+
+      const netByMonth = new Map<number, number>();
+      for (const trx of allTransactions) {
+        const index = getMonthIndexFromTimestamp(trx.date_timestamp);
+        const flow = ROICalculator.calculateROI(0, [trx]);
+        netByMonth.set(index, (netByMonth.get(index) ?? 0) + flow.totalNetFlows - flow.totalIncome);
+      }
+      const netInvestmentByMonth: Record<string, number> = {};
+      const months = new Set([
+        ...netByMonth.keys(),
+        ...monthlySnapshots.map((s) => getMonthIndex(s.year, s.month)),
+      ]);
+      let cumulative = 0;
+      for (const index of [...months].sort((a, b) => a - b)) {
+        cumulative += netByMonth.get(index) ?? 0;
+        const year = Math.floor((index - 1) / 12);
+        netInvestmentByMonth[`${year}-${String(index - year * 12).padStart(2, '0')}`] = Number(
+          cumulative.toFixed(2)
+        );
+      }
 
       // Calculate totals and distribution
       const { totalCurrentValue, totalCurrentlyInvestedValue, currentValueDistribution } =
@@ -1241,6 +1227,7 @@ class InvestAssetService {
         current_year_roi_percentage: currentYearROI?.roi_percentage ?? 0,
 
         // Historical data
+        net_investment_by_month: netInvestmentByMonth,
         monthly_snapshots: monthlySnapshots,
         current_value_distribution: currentValueDistribution,
         combined_roi_by_year: combinedRoiByYear,
@@ -1315,10 +1302,7 @@ class InvestAssetService {
             (transaction as TransactionFlowData & { asset_id?: bigint }).asset_id?.toString()
           )
         );
-        const currentValue = assets.reduce(
-          (total, asset) => total + (asset.current_value ?? 0),
-          0
-        );
+        const currentValue = assets.reduce((total, asset) => total + (asset.current_value ?? 0), 0);
         const metrics = InvestAssetService.calculateScopeReturnMetrics(
           classTransactions,
           classSnapshots,
@@ -1329,10 +1313,10 @@ class InvestAssetService {
         return {
           type,
           asset_count: assets.length,
-          invested_value: assets.reduce(
-            (total, asset) => total + (asset.invested_value ?? 0),
-            0
-          ),
+          cost_basis: assets.some((a) => a.cost_basis == null)
+            ? null
+            : Number(assets.reduce((sum, a) => sum + (a.cost_basis ?? 0), 0).toFixed(2)),
+          invested_value: assets.reduce((total, asset) => total + (asset.invested_value ?? 0), 0),
           fees_taxes: assets.reduce((total, asset) => total + (asset.fees_taxes ?? 0), 0),
           current_value: currentValue,
           allocation_percentage:

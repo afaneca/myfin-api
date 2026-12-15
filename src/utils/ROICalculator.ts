@@ -16,6 +16,8 @@
  * Used for calculating total money in/out
  */
 interface TransactionFlowData {
+  transaction_id?: bigint | number;
+  asset_id?: bigint | number;
   date_timestamp: bigint | number;
   /** Transaction type: 'B' = Buy, 'S' = Sell, 'I' = Income, 'C' = Cost */
   trx_type: string;
@@ -42,6 +44,13 @@ interface ROIResult {
   totalMoneyIn: number;
   /** Total income received (performance, not capital) */
   totalIncome: number;
+}
+
+// A unit deduction already reduces the holding. Historical dual entries retain their raw amount for audit.
+export function cashAmount(trx: Pick<TransactionFlowData, 'trx_type' | 'total_price' | 'units'>) {
+  return (trx.trx_type === 'C' || trx.trx_type === 'I') && Number(trx.units) > 0
+    ? 0
+    : Number(trx.total_price);
 }
 
 export class ROICalculator {
@@ -111,7 +120,7 @@ export class ROICalculator {
     moneyIn: number;
     income: number;
   } {
-    const totalPrice = Number(trx.total_price) || 0;
+    const totalPrice = cashAmount(trx) || 0;
     const units = Number(trx.units) || 0;
     const feesAmount = Number(trx.fees_taxes_amount) || 0;
     const feesUnits = Number(trx.fees_taxes_units) || 0;
