@@ -563,3 +563,109 @@ describe('income after a large withdrawal', () => {
     expect(issues).toEqual([]);
   });
 });
+
+describe('months that start with nothing held', () => {
+  const buyJanuary = transaction({
+    date_timestamp: timestamp(2025, 1, 2),
+    trx_type: 'B',
+    units: 10,
+    total_price: 100000,
+  });
+  const sellFebruary = transaction({
+    date_timestamp: timestamp(2025, 2, 10),
+    trx_type: 'S',
+    units: 10,
+    total_price: 101000,
+  });
+  const run = (
+    later: ReturnType<typeof transaction>[],
+    values: [number, number][],
+    endMonth: number,
+    endingValue: number
+  ) => {
+    const transactions = [buyJanuary, sellFebruary, ...later];
+    return calculatePeriodReturnMetrics({
+      beginningValue: 0,
+      endingValue,
+      transactions,
+      periodStartTimestamp: timestamp(2025, 1, 1),
+      periodEndTimestamp: periodEnd(2025, endMonth, 28),
+      portfolioValueByMonth: new Map(
+        values.map(([month, value]) => [getPortfolioMonthKey(2025, month), value])
+      ),
+      holdingTransactions: transactions,
+    });
+  };
+
+  test('skips a month with only income and tax, and counts again from the next buy', () => {
+    const metrics = run(
+      [
+        // €5 interest minus €1 tax paid after everything was sold.
+        transaction({
+          date_timestamp: timestamp(2025, 3, 1),
+          trx_type: 'I',
+          total_price: 500,
+          fees_taxes_amount: 100,
+        }),
+        transaction({
+          date_timestamp: timestamp(2025, 4, 1),
+          trx_type: 'B',
+          units: 10,
+          total_price: 100000,
+        }),
+      ],
+      [
+        [1, 1005],
+        [2, 0],
+        [3, 0],
+      ],
+      4,
+      1020
+    );
+
+    // January +0.5%, February up to the sale +0.5%, March skipped, April +2%.
+    expect(metrics.portfolio_return.cumulative_percentage).toBeCloseTo((1.01 * 1.02 - 1) * 100, 6);
+    expect(metrics.absolute_return_value).toBeCloseTo(10 + 4 + 20, 6);
+  });
+
+  test('skips a month that only carries a stale value', () => {
+    const metrics = run(
+      [],
+      [
+        [1, 1005],
+        [2, 50],
+      ],
+      3,
+      40
+    );
+
+    expect(metrics.portfolio_return.cumulative_percentage).toBeCloseTo(1, 6);
+  });
+
+  test('leaves months that hold units unchanged', () => {
+    const transactions = [
+      buyJanuary,
+      transaction({
+        date_timestamp: timestamp(2025, 2, 10),
+        trx_type: 'S',
+        units: 4,
+        total_price: 40000,
+      }),
+    ];
+    const input = {
+      beginningValue: 0,
+      endingValue: 620,
+      transactions,
+      periodStartTimestamp: timestamp(2025, 1, 1),
+      periodEndTimestamp: periodEnd(2025, 3, 28),
+      portfolioValueByMonth: new Map([
+        [getPortfolioMonthKey(2025, 1), 1005],
+        [getPortfolioMonthKey(2025, 2), 610],
+      ]),
+    };
+
+    expect(calculatePeriodReturnMetrics({ ...input, holdingTransactions: transactions })).toEqual(
+      calculatePeriodReturnMetrics(input)
+    );
+  });
+});

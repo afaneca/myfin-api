@@ -263,12 +263,13 @@ const calculateModifiedDietzReturn = (
 };
 
 /**
- * Moments when nothing is held any more: the units of every asset in the history reach zero.
- * Selling out of one asset while others are still held is not a full exit.
+ * The moments when the measured holding starts (something is held again) or fully exits (the
+ * units of every asset in the history reach zero), in time order. Selling out of one asset while
+ * others are still held is not a full exit.
  */
-const getFullExitTimestamps = (holdingTransactions: ReturnMetricsTransaction[]) => {
+const getHoldingChanges = (holdingTransactions: ReturnMetricsTransaction[]) => {
   const unitsByAsset = new Map<string, number>();
-  const exits: number[] = [];
+  const changes: Array<{ timestamp: number; held: boolean }> = [];
   let assetsHeld = 0;
 
   for (const transaction of [...holdingTransactions].sort(compareTransactionsByTime)) {
@@ -281,14 +282,25 @@ const getFullExitTimestamps = (holdingTransactions: ReturnMetricsTransaction[]) 
     const isHeld = unitsAfter > UNIT_EPSILON;
     if (wasHeld && !isHeld) {
       assetsHeld--;
-      if (assetsHeld === 0) exits.push(toNumber(transaction.date_timestamp));
+      if (assetsHeld === 0) {
+        changes.push({ timestamp: toNumber(transaction.date_timestamp), held: false });
+      }
     } else if (!wasHeld && isHeld) {
       assetsHeld++;
+      if (assetsHeld === 1) {
+        changes.push({ timestamp: toNumber(transaction.date_timestamp), held: true });
+      }
     }
   }
 
-  return exits;
+  return changes;
 };
+
+/** Whether any units were held just before the given moment. */
+const isHeldBefore = (
+  holdingChanges: Array<{ timestamp: number; held: boolean }>,
+  timestamp: number
+) => holdingChanges.filter((change) => change.timestamp < timestamp).at(-1)?.held ?? false;
 
 type MeasurementSegment = {
   beginningValue: number;
@@ -447,7 +459,12 @@ const calculateLinkedMonthlyModifiedDietz = (
   portfolioValueByMonth: Map<string, number>,
   holdingTransactions?: ReturnMetricsTransaction[]
 ) => {
-  const fullExitTimestamps = holdingTransactions ? getFullExitTimestamps(holdingTransactions) : [];
+  const holdingChanges = holdingTransactions ? getHoldingChanges(holdingTransactions) : [];
+  const fullExitTimestamps = holdingChanges
+    .filter((change) => !change.held)
+    .map((change) => change.timestamp);
+  // Old data may lack units. Only rely on units when the history records them.
+  const tracksUnits = (holdingTransactions ?? []).some((trx) => Number(trx.units) > 0);
   const allTransactions = holdingTransactions ?? transactions;
   const periodHasData =
     beginningValue > EPSILON ||
@@ -499,7 +516,15 @@ const calculateLinkedMonthlyModifiedDietz = (
     const monthHasData =
       monthBeginningValue > EPSILON || monthEndingValue > EPSILON || monthTransactions.length > 0;
 
-    if (monthHasData) {
+    // A month that starts with nothing held and has no funded buy has no money to measure a
+    // return against. Leftover income, tax or a stale value would only produce a fake percentage,
+    // so the month is left out. It still counts in the absolute and personal returns.
+    const startsEmptyWithoutFunding =
+      tracksUnits &&
+      !isHeldBefore(holdingChanges, monthStartTimestamp) &&
+      !monthTransactions.some(isFundedBuy);
+
+    if (monthHasData && !startsEmptyWithoutFunding) {
       const segments = splitMonthAtFullExits(
         {
           beginningValue: monthBeginningValue,
