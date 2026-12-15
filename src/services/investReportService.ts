@@ -1,11 +1,13 @@
 import { performDatabaseRequest, prisma } from '../config/prisma.js';
 import { MYFIN } from '../consts.js';
 import DateTimeUtils from '../utils/DateTimeUtils.js';
+import type { TransactionFlowData } from '../utils/ROICalculator.js';
 import {
   type PeriodReturnMetrics,
   createEmptyReturnMetrics,
 } from '../utils/ReturnMetricsCalculator.js';
 import InvestAssetService from './investAssetService.js';
+import InvestTransactionsService from './investTransactionsService.js';
 
 const INTERNAL_UNIT_FEES_WARNING = 'INTERNAL_UNIT_FEES';
 const COST_UNITS_REMOVED_WARNING = 'COST_UNITS_REMOVED';
@@ -543,7 +545,15 @@ const matchSell = (
 };
 
 class InvestReportService {
-  static async getAnnualReportForUser(userId: bigint, year: number, dbClient = prisma) {
+  /**
+   * @param assetIds Only include these assets. Leave undefined to include every asset.
+   */
+  static async getAnnualReportForUser(
+    userId: bigint,
+    year: number,
+    assetIds?: Array<bigint | number>,
+    dbClient = prisma
+  ) {
     return performDatabaseRequest(async (prismaTx) => {
       const yearEndTimestamp = getYearEndTimestamp(year);
       const transactions = await prismaTx.$queryRaw<AnnualReportTransaction[]>`
@@ -571,8 +581,39 @@ class InvestReportService {
           invest_transactions.date_timestamp ASC,
           invest_transactions.transaction_id ASC
       `;
-      const roiByYear = await InvestAssetService.getCombinedROIByYear(userId, year, prismaTx);
-      return buildAnnualReportFromTransactions(year, transactions, roiByYear[year]);
+      if (!assetIds) {
+        const roiByYear = await InvestAssetService.getCombinedROIByYear(userId, year, prismaTx);
+        return buildAnnualReportFromTransactions(year, transactions, roiByYear[year]);
+      }
+
+      // Ids that are not the user's own match nothing: every query here is limited to the user.
+      const selectedAssetIds = new Set(assetIds.map(String));
+      const isSelected = (assetId: bigint | number) => selectedAssetIds.has(String(assetId));
+
+      // Same inputs getCombinedROIByYear would fetch, limited to the selected assets.
+      const roiTransactions = (
+        (await InvestTransactionsService.getAllTransactionsForUserBetweenDates(
+          userId,
+          DateTimeUtils.getUnixTimestampFromDate(new Date(year, 0, 1)),
+          DateTimeUtils.getCurrentUnixTimestamp(),
+          prismaTx
+        )) as Array<TransactionFlowData & { asset_id: bigint | number }>
+      ).filter((trx) => isSelected(trx.asset_id));
+      const roiSnapshots = (
+        await InvestAssetService.getAllAssetSnapshotsForUser(userId, prismaTx)
+      ).filter((snapshot) => isSelected(snapshot.asset_id));
+      const roiByYear = await InvestAssetService.getCombinedROIByYear(
+        userId,
+        year,
+        prismaTx,
+        roiTransactions,
+        roiSnapshots
+      );
+      return buildAnnualReportFromTransactions(
+        year,
+        transactions.filter((transaction) => isSelected(transaction.asset_id)),
+        roiByYear[year]
+      );
     }, dbClient);
   }
 }

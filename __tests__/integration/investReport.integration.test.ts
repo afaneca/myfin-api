@@ -223,4 +223,97 @@ describe('Invest annual report endpoint', () => {
       'ZERO_COST_INCOME_LOT',
     ]);
   });
+
+  test('limits the report to the selected assets', async () => {
+    const user = await UserService.createUser({
+      username: 'report-brokers-user',
+      password: '123',
+      email: 'report-brokers@myfinbudget.com',
+    });
+    const login = await UserService.attemptLogin('report-brokers-user', '123', false);
+    const createAsset = (name: string, broker?: string) =>
+      InvestAssetService.createAsset(user.user_id, {
+        name,
+        type: MYFIN.INVEST.ASSET_TYPE.ETF,
+        ticker: name,
+        units: 0,
+        broker,
+      });
+    const addTrx = (assetId: bigint, date: Date, type: string, totalPrice: number, units: number) =>
+      InvestTransactionsService.createTransaction(
+        user.user_id,
+        assetId,
+        DateTimeUtils.getUnixTimestampFromDate(date),
+        '',
+        totalPrice,
+        units,
+        0,
+        0,
+        type as invest_transactions_type
+      );
+
+    const brokerA = await createAsset('AAA', 'BROKER_A');
+    const brokerB = await createAsset('BBB', 'BROKER_B');
+    const noBroker = await createAsset('CCC');
+    for (const asset of [brokerA, brokerB, noBroker]) {
+      await addTrx(asset.asset_id, new Date(2024, 0, 10), MYFIN.INVEST.TRX_TYPE.BUY, 100, 1);
+      await InvestAssetService.updateAssetValue(user.user_id, asset.asset_id, 100, 12, 2024);
+    }
+    await addTrx(brokerA.asset_id, new Date(2025, 3, 1), MYFIN.INVEST.TRX_TYPE.SELL, 150, 1);
+    await addTrx(brokerB.asset_id, new Date(2025, 3, 1), MYFIN.INVEST.TRX_TYPE.SELL, 300, 1);
+    await addTrx(noBroker.asset_id, new Date(2025, 3, 1), MYFIN.INVEST.TRX_TYPE.SELL, 120, 1);
+
+    const getReport = async (query = '') => {
+      const response = await fetch(`${baseUrl}/invest/reports/annual/2025${query}`, {
+        headers: { authusername: 'report-brokers-user', sessionkey: login.sessionkey },
+      });
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const assetNames = (body: { assets: { name: string }[] }) =>
+      body.assets.map((asset) => asset.name).sort();
+
+    const all = await getReport();
+    expect(assetNames(all)).toEqual(['AAA', 'BBB', 'CCC']);
+    expect(all.summary.realized_gain_loss).toBe(270);
+    expect(all.summary.beginning_value).toBe(300);
+
+    const onlyA = await getReport(`?assets=${brokerA.asset_id}`);
+    expect(assetNames(onlyA)).toEqual(['AAA']);
+    expect(onlyA.summary.realized_gain_loss).toBe(50);
+    expect(onlyA.summary.total_withdrawn).toBe(150);
+    expect(onlyA.summary.beginning_value).toBe(100);
+
+    const bAndC = await getReport(`?assets=${brokerB.asset_id}&assets=${noBroker.asset_id}`);
+    expect(assetNames(bAndC)).toEqual(['BBB', 'CCC']);
+    expect(bAndC.summary.realized_gain_loss).toBe(220);
+    expect(bAndC.summary.beginning_value).toBe(200);
+
+    // Another user's asset id matches nothing.
+    const otherUser = await UserService.createUser({
+      username: 'report-other-user',
+      password: '123',
+      email: 'report-other@myfinbudget.com',
+    });
+    const otherAsset = await InvestAssetService.createAsset(otherUser.user_id, {
+      name: 'Other ETF',
+      type: MYFIN.INVEST.ASSET_TYPE.ETF,
+      ticker: 'OTH',
+      units: 0,
+    });
+    await InvestTransactionsService.createTransaction(
+      otherUser.user_id,
+      otherAsset.asset_id,
+      DateTimeUtils.getUnixTimestampFromDate(new Date(2025, 3, 1)),
+      '',
+      100,
+      1,
+      0,
+      0,
+      MYFIN.INVEST.TRX_TYPE.BUY as invest_transactions_type
+    );
+    const foreign = await getReport(`?assets=${otherAsset.asset_id}`);
+    expect(foreign.assets).toEqual([]);
+    expect(foreign.summary.realized_gain_loss).toBe(0);
+  });
 });
