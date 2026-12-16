@@ -88,7 +88,7 @@ MCP is off for each user until they turn it on in **Profile > MCP**, where they 
 switch an app between full and read-only access, and create manual tokens for scripts that can't do OAuth.
 
 The full guide (setup, connecting apps, every tool and troubleshooting) is in the
-[MyFin wiki](https://myfinbudget.com/goto/wiki-mcp).
+[MyFin wiki](http://go.myfinbudget.com/wiki-mcp).
 
 | Env var          | Default                     | Meaning                                                                                                                     |
 |------------------|-----------------------------|-----------------------------------------------------------------------------------------------------------------------------|
