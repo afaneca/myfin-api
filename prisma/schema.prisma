@@ -162,6 +162,7 @@ model invest_assets {
   created_at                BigInt
   updated_at                BigInt?
   users_user_id             BigInt
+  valuation_mode            String                      @default("manual") @db.VarChar(20)
   invest_asset_evo_snapshot invest_asset_evo_snapshot[]
   invest_transactions       invest_transactions[]
 

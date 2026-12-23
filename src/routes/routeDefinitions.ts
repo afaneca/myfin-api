@@ -249,6 +249,17 @@ export const routeGroups: RouteGroup[] = [
         path: '/:id/value/:year/:month',
         handlerName: 'deleteAssetValueSnapshot',
       },
+      {
+        method: 'post',
+        path: '/:id/cash-valuation/preview',
+        handlerName: 'getCashValuationPreview',
+      },
+      { method: 'post', path: '/:id/cash-valuation/apply', handlerName: 'applyCashValuation' },
+      {
+        method: 'post',
+        path: '/:id/value/:year/:month/use-calculated',
+        handlerName: 'useCalculatedValue',
+      },
       { method: 'get', path: '/summary', handlerName: 'getAllAssetsSummaryForUser' },
       { method: 'get', path: '/stats', handlerName: 'getAssetStatsForUser' },
       { method: 'post', path: '/recalculate', handlerName: 'recalculateAllAssetsForUser' },
