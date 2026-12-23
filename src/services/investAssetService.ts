@@ -13,6 +13,13 @@ import {
   calculatePeriodReturnMetrics,
   createEmptyReturnMetrics,
 } from '../utils/ReturnMetricsCalculator.js';
+import {
+  type AssetValuationMode,
+  type CashValuationMonth,
+  type ExistingValuation,
+  type ValuationSource,
+  calculateCashValuation,
+} from '../utils/cashValuation.js';
 import ConvertUtils from '../utils/convertUtils.js';
 import { UNIT_EPSILON, calculateHoldings, getUnitChange } from '../utils/investmentFifo.js';
 import InvestTransactionsService from './investTransactionsService.js';
@@ -45,6 +52,7 @@ export type InvestAssetWithCalculatedAmounts = CalculatedAssetAmounts & {
   type?: string;
   units?: number | Prisma.Decimal;
   broker?: string;
+  valuation_mode?: AssetValuationMode;
   return_metrics?: AssetReturnMetrics;
 };
 
@@ -116,7 +124,6 @@ interface MonthlySnapshot {
   validation_reasons: SnapshotValidationReason[];
 }
 
-type ValuationSource = 'observed' | 'carried' | 'generated' | 'legacy';
 type SnapshotValidationStatus = 'valid' | 'invalid' | 'needs_valuation' | 'suspicious';
 type SnapshotValidationReason = Exclude<
   ReturnDataIssue['code'],
@@ -188,6 +195,20 @@ interface Asset {
   units?: number;
   type: string;
   broker: string;
+  valuation_mode?: AssetValuationMode;
+}
+
+interface CashValuationPreview {
+  asset_id: bigint;
+  first_month: number | null;
+  first_year: number | null;
+  months: CashValuationMonth[];
+  add_count: number;
+  replace_count: number;
+  keep_count: number;
+  /** Months the user typed, which replaceTyped would replace. */
+  typed_count: number;
+  current_value: number | null;
 }
 
 const getMonthIndex = (year: number, month: number) => year * 12 + month;
@@ -240,7 +261,10 @@ class InvestAssetService {
         const held = (balances.get(id) ?? Number(snap?.units ?? 0)) > UNIT_EPSILON;
         if (
           held &&
-          (!snap || (Number(snap.current_value) === 0 && snap.valuation_source !== 'observed'))
+          (!snap ||
+            (Number(snap.current_value) === 0 &&
+              snap.valuation_source !== 'observed' &&
+              snap.valuation_source !== 'auto'))
         ) {
           issues.set(id, {
             code: 'missing_opening_valuation',
@@ -313,7 +337,15 @@ class InvestAssetService {
     const assetId = asset.asset_id as bigint;
     const snapshots = allSnapshots.filter((item) => String(item.asset_id) === String(assetId));
     const snapshot = snapshots.at(-1);
-    const observed = snapshots.filter((item) => item.valuation_source === 'observed').at(-1);
+    const valuationMode = (asset.valuation_mode ?? 'manual') as AssetValuationMode;
+    // A cash-like asset is valued from its transactions, so its computed months count as valuations too.
+    const observed = snapshots
+      .filter(
+        (item) =>
+          item.valuation_source === 'observed' ||
+          (valuationMode === 'cash' && item.valuation_source === 'auto')
+      )
+      .at(-1);
     const investedValue = Number(snapshot?.invested_amount ?? 0);
     const withdrawnAmount = Number(snapshot?.withdrawn_amount ?? 0);
     const currentValue = Number(snapshot?.current_value ?? 0);
@@ -357,6 +389,7 @@ class InvestAssetService {
     const closedAtZero = Math.abs(units) < UNIT_EPSILON && currentValue === 0;
     const changed =
       !closedAtZero &&
+      observed?.valuation_source === 'observed' &&
       observedUnits != null &&
       Math.abs(units - Number(observedUnits)) >= UNIT_EPSILON;
     const flows = ROICalculator.calculateROI(0, assetTransactions);
@@ -376,6 +409,7 @@ class InvestAssetService {
       type: asset.type,
       units: asset.units as number,
       broker: asset.broker,
+      valuation_mode: valuationMode,
       ...calculateHoldings(assetTransactions, currentValue),
       net_cash_invested: Number((flows.totalNetFlows - flows.totalIncome).toFixed(2)),
       mixed_transaction_count: mixed,
@@ -606,6 +640,7 @@ class InvestAssetService {
         units: asset.units ?? 0,
         type: asset.type,
         broker: asset.broker,
+        valuation_mode: asset.valuation_mode ?? 'manual',
         created_at: DateTimeUtils.getCurrentUnixTimestamp(),
         updated_at: DateTimeUtils.getCurrentUnixTimestamp(),
         users_user_id: userId,
@@ -625,6 +660,7 @@ class InvestAssetService {
         units: asset.units,
         type: asset.type,
         broker: asset.broker,
+        valuation_mode: asset.valuation_mode,
         updated_at: DateTimeUtils.getCurrentUnixTimestamp(),
       },
     });
@@ -648,9 +684,12 @@ class InvestAssetService {
     units: number | Prisma.Decimal,
     withdrawnAmount: number,
     newValue: number,
-    valuationSource: 'observed' | 'carried',
-    dbClient = prisma
+    valuationSource: 'observed' | 'carried' | 'auto',
+    dbClient = prisma,
+    replaceTyped = false
   ) {
+    // Typed values (observed, legacy) win: a carried or computed value only replaces them when asked to.
+    const keepsTyped = valuationSource !== 'observed' && !replaceTyped;
     const latestSnapshot = await InvestAssetService.getLatestSnapshotForAsset(
       assetId,
       month,
@@ -679,11 +718,11 @@ class InvestAssetService {
                                         ${latestSnapshot?.income_amount ?? 0},
                                         ${latestSnapshot?.cost_amount ?? 0},
                                         ${valuationSource}, ${valuationSource === 'observed' ? (latestSnapshot?.units ?? units) : null})
-                                ON DUPLICATE KEY UPDATE current_value = ${ConvertUtils.convertFloatToBigInteger(
+                                ON DUPLICATE KEY UPDATE current_value = IF(${keepsTyped} AND valuation_source IN ('observed', 'legacy'), current_value, ${ConvertUtils.convertFloatToBigInteger(
                                   newValue
-                                )},
-                                                        observed_units = IF(${valuationSource} = 'observed', units, observed_units),
-                                                        valuation_source = IF(valuation_source = 'observed' AND ${valuationSource} = 'carried', valuation_source, ${valuationSource}),
+                                )}),
+                                                        observed_units = IF(${valuationSource} = 'observed', units, IF(${keepsTyped} AND valuation_source IN ('observed', 'legacy'), observed_units, NULL)),
+                                                        valuation_source = IF(${keepsTyped} AND valuation_source IN ('observed', 'legacy'), valuation_source, ${valuationSource}),
                                                         updated_at    = ${DateTimeUtils.getCurrentUnixTimestamp()}`;
   }
 
@@ -769,6 +808,322 @@ class InvestAssetService {
     }, dbClient);
   }
 
+  private static async getCashValuationData(assetId: bigint, dbClient = prisma) {
+    const transactions = (
+      await InvestAssetService.getAllTransactionsForAssetBetweenDates(
+        assetId,
+        0,
+        DateTimeUtils.getCurrentUnixTimestamp() + 1,
+        dbClient
+      )
+    ).map(
+      (trx): TransactionFlowData => ({
+        transaction_id: trx.transaction_id,
+        asset_id: trx.invest_assets_asset_id,
+        date_timestamp: trx.date_timestamp,
+        trx_type: trx.type,
+        total_price: trx.total_price,
+        units: Number(trx.units ?? 0),
+        fees_taxes_amount: trx.fees_taxes_amount,
+        fees_taxes_units: Number(trx.fees_taxes_units ?? 0),
+      })
+    );
+    const existing: ExistingValuation[] = (
+      await dbClient.invest_asset_evo_snapshot.findMany({
+        where: { invest_assets_asset_id: assetId },
+        select: { month: true, year: true, current_value: true, valuation_source: true },
+      })
+    ).map((row) => ({
+      month: row.month,
+      year: row.year,
+      current_value: Number(row.current_value),
+      valuation_source: row.valuation_source as ValuationSource,
+    }));
+    return { transactions, existing };
+  }
+
+  /**
+   * The month-end values a cash-like asset gets from its transactions, from the month of its first
+   * transaction to the current month, next to the values it has now. Nothing is written.
+   */
+  static async getCashValuationPreview(
+    userId: bigint,
+    assetId: bigint,
+    replaceTyped = false,
+    dbClient = undefined
+  ): Promise<CashValuationPreview> {
+    return performDatabaseRequest(async (prismaTx) => {
+      if (!(await InvestAssetService.doesAssetBelongToUser(userId, assetId, prismaTx))) {
+        throw APIError.notAuthorized();
+      }
+      return InvestAssetService.buildCashValuationPreview(assetId, replaceTyped, prismaTx);
+    }, dbClient);
+  }
+
+  private static async buildCashValuationPreview(
+    assetId: bigint,
+    replaceTyped: boolean,
+    dbClient = prisma
+  ): Promise<CashValuationPreview> {
+    const { transactions, existing } = await InvestAssetService.getCashValuationData(
+      assetId,
+      dbClient
+    );
+    const firstTimestamp = transactions[0]?.date_timestamp;
+    if (firstTimestamp == null) {
+      return {
+        asset_id: assetId,
+        first_month: null,
+        first_year: null,
+        months: [],
+        add_count: 0,
+        replace_count: 0,
+        keep_count: 0,
+        typed_count: 0,
+        current_value: null,
+      };
+    }
+
+    const firstMonth = DateTimeUtils.getMonthNumberFromTimestamp(Number(firstTimestamp));
+    const firstYear = DateTimeUtils.getYearFromTimestamp(Number(firstTimestamp));
+    const months = calculateCashValuation({
+      transactions,
+      existing,
+      fromMonth: firstMonth,
+      fromYear: firstYear,
+      toMonth: DateTimeUtils.getMonthNumberFromTimestamp(),
+      toYear: DateTimeUtils.getYearFromTimestamp(),
+      replaceTyped,
+    });
+    const count = (result: CashValuationMonth['result']) =>
+      months.filter((month) => month.result === result).length;
+    return {
+      asset_id: assetId,
+      first_month: firstMonth,
+      first_year: firstYear,
+      months,
+      add_count: count('add'),
+      replace_count: count('replace'),
+      keep_count: count('keep'),
+      typed_count: months.filter(
+        (month) => month.current_source === 'observed' || month.current_source === 'legacy'
+      ).length,
+      current_value: months.at(-1)?.computed_value ?? null,
+    };
+  }
+
+  /**
+   * Writes the computed months of a cash-like asset, through performUpdateAssetValue so typed
+   * values are only replaced when replaceTyped is set. Months after the current one that already
+   * exist (the buffer) carry the latest value. Returns how many months were written.
+   */
+  private static async writeCashValuation(
+    assetId: bigint,
+    months: CashValuationMonth[],
+    {
+      replaceTyped = false,
+      onlyChanged = false,
+      firstActivityMonthIndex = Number.NEGATIVE_INFINITY,
+    }: { replaceTyped?: boolean; onlyChanged?: boolean; firstActivityMonthIndex?: number },
+    dbClient = prisma
+  ) {
+    let written = 0;
+    let added = false;
+    for (const month of months) {
+      if (month.result === 'keep') continue;
+      // No new rows before the first transaction (e.g. after it was deleted).
+      if (
+        month.result === 'add' &&
+        getMonthIndex(month.year, month.month) < firstActivityMonthIndex
+      )
+        continue;
+      if (
+        onlyChanged &&
+        month.current_source === 'auto' &&
+        Math.abs((month.current_value ?? 0) - month.computed_value) < 0.005
+      )
+        continue;
+      const latest = await InvestAssetService.getLatestSnapshotForAsset(
+        assetId,
+        month.month,
+        month.year,
+        dbClient
+      );
+      await InvestAssetService.performUpdateAssetValue(
+        month.month,
+        month.year,
+        assetId,
+        Number(latest?.units ?? 0),
+        ConvertUtils.convertBigIntegerToFloat(BigInt(latest?.withdrawn_amount ?? 0)) as number,
+        month.computed_value,
+        'auto',
+        dbClient,
+        replaceTyped
+      );
+      written++;
+      if (month.result === 'add') added = true;
+    }
+
+    const last = months.at(-1);
+    if (last) {
+      const latestValue =
+        last.result === 'keep' ? (last.current_value ?? last.computed_value) : last.computed_value;
+      const bufferRows = await dbClient.invest_asset_evo_snapshot.findMany({
+        where: {
+          invest_assets_asset_id: assetId,
+          valuation_source: { in: ['carried', 'generated', 'auto'] },
+          OR: [{ year: { gt: last.year } }, { year: last.year, month: { gt: last.month } }],
+        },
+        select: { month: true, year: true, current_value: true, withdrawn_amount: true },
+      });
+      for (const row of bufferRows) {
+        if (Math.abs(Number(row.current_value) / 100 - latestValue) < 0.005) continue;
+        await InvestAssetService.performUpdateAssetValue(
+          row.month,
+          row.year,
+          assetId,
+          0,
+          ConvertUtils.convertBigIntegerToFloat(row.withdrawn_amount) as number,
+          latestValue,
+          'carried',
+          dbClient
+        );
+      }
+    }
+
+    // New rows took their amounts from the month before; bring them in line with the transactions.
+    if (added) await InvestAssetService.rebuildSnapshotAmounts(assetId, dbClient);
+    return written;
+  }
+
+  private static async rebuildSnapshotAmounts(assetId: bigint, dbClient = prisma) {
+    return InvestAssetService.rewriteSnapshotsAfterMonth(
+      assetId,
+      0,
+      0,
+      {
+        month: 0,
+        year: 0,
+        units: new Decimal(0),
+        invested_amount: 0,
+        current_value: 0,
+        invest_assets_asset_id: assetId,
+        created_at: 0,
+        updated_at: 0,
+        withdrawn_amount: 0,
+        income_amount: 0,
+        cost_amount: 0,
+        fees_taxes: 0,
+      },
+      0,
+      dbClient
+    );
+  }
+
+  /** Writes the values a cash-like asset gets from its transactions, as shown by the preview. */
+  static async applyCashValuation(
+    userId: bigint,
+    assetId: bigint,
+    replaceTyped = false,
+    dbClient = undefined
+  ) {
+    return performDatabaseRequest(async (prismaTx) => {
+      const asset = await prismaTx.invest_assets.findFirst({
+        where: { users_user_id: userId, asset_id: assetId },
+        select: { valuation_mode: true },
+      });
+      if (!asset) throw APIError.notAuthorized();
+      if (asset.valuation_mode !== 'cash') {
+        throw APIError.notAcceptable('Only cash-like assets get their value from transactions.');
+      }
+      const preview = await InvestAssetService.buildCashValuationPreview(
+        assetId,
+        replaceTyped,
+        prismaTx
+      );
+      const written = await InvestAssetService.writeCashValuation(
+        assetId,
+        preview.months,
+        { replaceTyped },
+        prismaTx
+      );
+      return { ...preview, months_written: written };
+    }, dbClient);
+  }
+
+  /**
+   * After a transaction of a cash-like asset is added, edited or deleted, works its value out again
+   * from that month to the current month. Typed months are kept and later months carry on from them.
+   * Does nothing for manual assets.
+   */
+  static async recalculateCashValuationFrom(
+    assetId: bigint,
+    fromTimestamp: bigint | number,
+    dbClient = prisma
+  ) {
+    const asset = await dbClient.invest_assets.findUnique({
+      where: { asset_id: assetId },
+      select: { valuation_mode: true },
+    });
+    if (asset?.valuation_mode !== 'cash') return 0;
+
+    const { transactions, existing } = await InvestAssetService.getCashValuationData(
+      assetId,
+      dbClient
+    );
+    const currentMonth = DateTimeUtils.getMonthNumberFromTimestamp();
+    const currentYear = DateTimeUtils.getYearFromTimestamp();
+    let fromMonth = DateTimeUtils.getMonthNumberFromTimestamp(Number(fromTimestamp));
+    let fromYear = DateTimeUtils.getYearFromTimestamp(Number(fromTimestamp));
+    const firstTimestamp = transactions[0]?.date_timestamp;
+    const firstActivityMonthIndex =
+      firstTimestamp == null
+        ? Number.POSITIVE_INFINITY
+        : getMonthIndexFromTimestamp(Number(firstTimestamp));
+    if (getMonthIndex(fromYear, fromMonth) > getMonthIndex(currentYear, currentMonth)) return 0;
+    if (getMonthIndex(fromYear, fromMonth) < firstActivityMonthIndex && firstTimestamp != null) {
+      // Months before the first transaction stay as they are, unless they were computed.
+      const hasComputedBefore = existing.some(
+        (row) =>
+          row.valuation_source === 'auto' &&
+          getMonthIndex(row.year, row.month) >= getMonthIndex(fromYear, fromMonth) &&
+          getMonthIndex(row.year, row.month) < firstActivityMonthIndex
+      );
+      if (!hasComputedBefore) {
+        fromMonth = DateTimeUtils.getMonthNumberFromTimestamp(Number(firstTimestamp));
+        fromYear = DateTimeUtils.getYearFromTimestamp(Number(firstTimestamp));
+      }
+    }
+
+    const previous = DateTimeUtils.decrementMonthByX(fromMonth, fromYear, 1);
+    const startSnapshot = await InvestAssetService.getLatestSnapshotForAsset(
+      assetId,
+      previous.month,
+      previous.year,
+      dbClient
+    );
+    const months = calculateCashValuation({
+      transactions,
+      existing,
+      fromMonth,
+      fromYear,
+      toMonth: currentMonth,
+      toYear: currentYear,
+      startValue: Number(startSnapshot?.current_value ?? 0),
+    }).filter(
+      // Before the first transaction only computed months are brought back to zero.
+      (month) =>
+        getMonthIndex(month.year, month.month) >= firstActivityMonthIndex ||
+        month.current_source === 'auto'
+    );
+    return InvestAssetService.writeCashValuation(
+      assetId,
+      months,
+      { onlyChanged: true, firstActivityMonthIndex },
+      dbClient
+    );
+  }
+
   static async deleteAssetValueSnapshot(
     userId: bigint,
     assetId: bigint,
@@ -851,6 +1206,7 @@ class InvestAssetService {
 
       if (
         snapshot.valuation_source !== 'observed' &&
+        snapshot.valuation_source !== 'auto' &&
         Number(snapshot.current_value) === 0 &&
         Number(snapshot.units) > 0 &&
         Number(snapshot.invested_amount) > 0

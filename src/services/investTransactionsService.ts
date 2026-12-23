@@ -184,6 +184,7 @@ const recalculateAssetSnapshotsFrom = async (assetId: bigint, fromTimestamp: big
     DateTimeUtils.getCurrentUnixTimestamp() + 1,
     prisma
   );
+  await InvestAssetService.recalculateCashValuationFrom(assetId, fromTimestamp, prisma);
 
   await prisma.invest_assets.update({
     where: {
@@ -236,6 +237,7 @@ const createTransaction = async (
       DateTimeUtils.getCurrentUnixTimestamp() + 1,
       prismaTx
     );
+    await InvestAssetService.recalculateCashValuationFrom(assetId, dateTimestamp, prismaTx);
     //Logger.addLog(`Latest snapshot: ${JSON.stringify(latestSnapshot)}`);
     await prismaTx.invest_assets.update({
       where: {
@@ -268,6 +270,11 @@ const deleteTransaction = async (userId: bigint, trxId: bigint, dbClient = undef
     transaction.invest_assets_asset_id,
     Number(transaction.date_timestamp) - 1,
     DateTimeUtils.getCurrentUnixTimestamp() + 1,
+    prisma
+  );
+  await InvestAssetService.recalculateCashValuationFrom(
+    transaction.invest_assets_asset_id,
+    transaction.date_timestamp,
     prisma
   );
   //Logger.addLog(`Latest snapshot: ${JSON.stringify(latestSnapshot)}`);

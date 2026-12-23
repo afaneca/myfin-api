@@ -392,6 +392,7 @@ class BackupManager {
           units: asset.units,
           type: asset.type,
           broker: asset.broker,
+          valuation_mode: asset.valuation_mode === 'cash' ? 'cash' : 'manual',
           created_at: asset.created_at,
           updated_at: asset.updated_at,
           users_user_id: userId,

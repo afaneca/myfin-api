@@ -25,6 +25,7 @@ const createAssetSchema = joi.object({
     .required(),
   ticker: joi.string().required(),
   broker: joi.string().required(),
+  valuation_mode: joi.string().valid('manual', 'cash').optional().default('manual'),
 });
 
 const createAsset = async (req: Request, res: Response, next: NextFunction) => {
@@ -47,6 +48,7 @@ const updateAssetSchema = joi.object({
     .required(),
   ticker: joi.string().optional().default(''),
   broker: joi.string().optional().default(''),
+  valuation_mode: joi.string().valid('manual', 'cash').optional(),
 });
 
 const updateAsset = async (req: Request, res: Response, next: NextFunction) => {
@@ -112,6 +114,42 @@ const deleteAssetValueSnapshot = async (req: Request, res: Response, next: NextF
   }
 };
 
+const cashValuationSchema = joi.object({
+  replace_typed: joi.boolean().optional().default(false),
+});
+
+const getCashValuationPreview = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const sessionData = await CommonsController.checkAuthSessionValidity(req);
+    const input = await cashValuationSchema.validateAsync(req.body ?? {});
+    const data = await InvestAssetService.getCashValuationPreview(
+      sessionData.userId,
+      BigInt(req.params.id as string),
+      input.replace_typed
+    );
+    res.json(data);
+  } catch (err) {
+    Logger.addLog(err);
+    next(err || APIError.internalServerError());
+  }
+};
+
+const applyCashValuation = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const sessionData = await CommonsController.checkAuthSessionValidity(req);
+    const input = await cashValuationSchema.validateAsync(req.body ?? {});
+    const data = await InvestAssetService.applyCashValuation(
+      sessionData.userId,
+      BigInt(req.params.id as string),
+      input.replace_typed
+    );
+    res.json(data);
+  } catch (err) {
+    Logger.addLog(err);
+    next(err || APIError.internalServerError());
+  }
+};
+
 const getAssetStatsForUser = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const sessionData = await CommonsController.checkAuthSessionValidity(req);
@@ -164,6 +202,8 @@ export default {
   updateAsset,
   updateCurrentAssetValue,
   deleteAssetValueSnapshot,
+  getCashValuationPreview,
+  applyCashValuation,
   getAssetStatsForUser,
   getAllAssetsSummaryForUser,
   recalculateAllAssetsForUser,
