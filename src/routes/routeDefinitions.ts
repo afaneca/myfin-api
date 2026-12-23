@@ -255,6 +255,11 @@ export const routeGroups: RouteGroup[] = [
         handlerName: 'getCashValuationPreview',
       },
       { method: 'post', path: '/:id/cash-valuation/apply', handlerName: 'applyCashValuation' },
+      {
+        method: 'post',
+        path: '/:id/value/:year/:month/use-calculated',
+        handlerName: 'useCalculatedValue',
+      },
       { method: 'get', path: '/summary', handlerName: 'getAllAssetsSummaryForUser' },
       { method: 'get', path: '/stats', handlerName: 'getAssetStatsForUser' },
       { method: 'post', path: '/recalculate', handlerName: 'recalculateAllAssetsForUser' },

@@ -150,6 +150,26 @@ const applyCashValuation = async (req: Request, res: Response, next: NextFunctio
   }
 };
 
+const useCalculatedValue = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const sessionData = await CommonsController.checkAuthSessionValidity(req);
+    const { month, year } = await deleteAssetValueSnapshotSchema.validateAsync({
+      month: req.params.month,
+      year: req.params.year,
+    });
+    await InvestAssetService.useCalculatedValue(
+      sessionData.userId,
+      BigInt(req.params.id as string),
+      month,
+      year
+    );
+    res.json('Calculated value restored.');
+  } catch (err) {
+    Logger.addLog(err);
+    next(err || APIError.internalServerError());
+  }
+};
+
 const getAssetStatsForUser = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const sessionData = await CommonsController.checkAuthSessionValidity(req);
@@ -204,6 +224,7 @@ export default {
   deleteAssetValueSnapshot,
   getCashValuationPreview,
   applyCashValuation,
+  useCalculatedValue,
   getAssetStatsForUser,
   getAllAssetsSummaryForUser,
   recalculateAllAssetsForUser,

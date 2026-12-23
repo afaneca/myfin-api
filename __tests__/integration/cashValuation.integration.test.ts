@@ -414,4 +414,36 @@ describe('Cash-like asset valuation', () => {
     // February 2026 is typed (€1,050), so the end still carries on from it.
     expect(result.months.at(-1)?.computed_value).toBe(858);
   }, 60_000);
+  test('a typed month can go back to its calculated value', async () => {
+    await setMode('cash');
+    await InvestAssetService.applyCashValuation(user.user_id, assetId);
+    expect((await valuesByMonth())[2]).toEqual([1050, 'observed']);
+
+    await InvestAssetService.useCalculatedValue(user.user_id, assetId, 2, 2026);
+
+    const values = await valuesByMonth();
+    expect(values[2]).toEqual([1000, 'auto']);
+    expect(values[3]).toEqual([1008, 'auto']);
+    expect(values[6]).toEqual([808, 'auto']);
+  });
+
+  test('only the owner can go back to the calculated value, and only on cash-like assets', async () => {
+    const other = await UserService.createUser({
+      username: 'other',
+      password: '123',
+      email: 'other@myfinbudget.com',
+    });
+    await expect(
+      InvestAssetService.useCalculatedValue(user.user_id, assetId, 2, 2026)
+    ).rejects.toThrow();
+    await setMode('cash');
+    const before = await rowsOf();
+    await expect(
+      InvestAssetService.useCalculatedValue(other.user_id, assetId, 2, 2026)
+    ).rejects.toThrow();
+    await expect(
+      InvestAssetService.useCalculatedValue(user.user_id, assetId, 2, 2020)
+    ).rejects.toThrow();
+    expect(await rowsOf()).toEqual(before);
+  });
 });

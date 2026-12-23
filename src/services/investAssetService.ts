@@ -1053,6 +1053,49 @@ class InvestAssetService {
   }
 
   /**
+   * Drops the value the user typed for a month of a cash-like asset: the month goes back to the
+   * value worked out from the transactions, and the months after it are recalculated.
+   */
+  static async useCalculatedValue(
+    userId: bigint,
+    assetId: bigint,
+    month: number,
+    year: number,
+    dbClient = undefined
+  ) {
+    return performDatabaseRequest(
+      async (prismaTx) => {
+        const asset = await prismaTx.invest_assets.findFirst({
+          where: { users_user_id: userId, asset_id: assetId },
+          select: { valuation_mode: true },
+        });
+        if (!asset) throw APIError.notAuthorized();
+        if (asset.valuation_mode !== 'cash') {
+          throw APIError.notAcceptable('Only cash-like assets get their value from transactions.');
+        }
+        const updated = await prismaTx.invest_asset_evo_snapshot.updateMany({
+          where: { invest_assets_asset_id: assetId, month, year },
+          data: {
+            valuation_source: 'auto',
+            observed_units: null,
+            updated_at: DateTimeUtils.getCurrentUnixTimestamp(),
+          },
+        });
+        if (updated.count === 0) {
+          throw APIError.notFound('Investment value snapshot not found.');
+        }
+        await InvestAssetService.recalculateCashValuationFrom(
+          assetId,
+          DateTimeUtils.getUnixTimestampFromDate(new Date(year, month - 1, 1)),
+          prismaTx
+        );
+      },
+      dbClient,
+      { timeout: 60_000 }
+    );
+  }
+
+  /**
    * After a transaction of a cash-like asset is added, edited or deleted, works its value out again
    * from that month to the current month. Typed months are kept and later months carry on from them.
    * Does nothing for manual assets.
