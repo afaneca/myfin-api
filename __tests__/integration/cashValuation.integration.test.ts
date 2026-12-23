@@ -7,6 +7,7 @@ import InvestAssetService from '../../src/services/investAssetService.js';
 import InvestTransactionsService from '../../src/services/investTransactionsService.js';
 import UserService from '../../src/services/userService.js';
 import DateTimeUtils from '../../src/utils/DateTimeUtils.js';
+import BackupManager from '../../src/utils/backupManager.js';
 
 const day = (year: number, month: number, date: number) =>
   BigInt(DateTimeUtils.getUnixTimestampFromDate(new Date(year, month - 1, date, 12)));
@@ -215,4 +216,202 @@ describe('Cash-like asset valuation', () => {
     await addTrx(day(2026, 6, 1), 'B', 42, 42);
     expect((await valuesByMonth())[6]).toEqual([858, 'auto']);
   });
+  const rowsOf = () =>
+    prisma.invest_asset_evo_snapshot.findMany({
+      where: { invest_assets_asset_id: assetId },
+      orderBy: [{ year: 'asc' }, { month: 'asc' }],
+      select: {
+        month: true,
+        year: true,
+        units: true,
+        invested_amount: true,
+        withdrawn_amount: true,
+        income_amount: true,
+        cost_amount: true,
+        fees_taxes: true,
+        current_value: true,
+        valuation_source: true,
+        observed_units: true,
+      },
+    });
+
+  test('another user can neither preview nor apply', async () => {
+    await setMode('cash');
+    const other = await UserService.createUser({
+      username: 'other',
+      password: '123',
+      email: 'other@myfinbudget.com',
+    });
+    const before = await rowsOf();
+
+    await expect(
+      InvestAssetService.getCashValuationPreview(other.user_id, assetId)
+    ).rejects.toThrow();
+    await expect(
+      InvestAssetService.applyCashValuation(other.user_id, assetId, true)
+    ).rejects.toThrow();
+    expect(await rowsOf()).toEqual(before);
+  });
+
+  test('applying twice changes nothing the second time', async () => {
+    await setMode('cash');
+    await InvestAssetService.applyCashValuation(user.user_id, assetId);
+    const once = (await rowsOf()).map(({ current_value, valuation_source, units }) => ({
+      current_value,
+      valuation_source,
+      units,
+    }));
+    await InvestAssetService.applyCashValuation(user.user_id, assetId);
+    const twice = (await rowsOf()).map(({ current_value, valuation_source, units }) => ({
+      current_value,
+      valuation_source,
+      units,
+    }));
+    expect(twice).toEqual(once);
+  });
+
+  test('a manual asset gets exactly the rows it got before', async () => {
+    // Same steps on a manual and on a cash-like asset that is switched back: rows must match.
+    const manualRows = await rowsOf();
+    expect(await InvestAssetService.recalculateCashValuationFrom(assetId, day(2026, 1, 1))).toBe(0);
+    expect(await rowsOf()).toEqual(manualRows);
+  });
+
+  test('a full sale, then a new purchase', async () => {
+    await setMode('cash');
+    await addTrx(day(2026, 5, 10), 'S', 858, 808);
+    await addTrx(day(2026, 6, 2), 'B', 300, 300);
+    await InvestAssetService.applyCashValuation(user.user_id, assetId);
+
+    const values = await valuesByMonth();
+    expect(values[5]).toEqual([0, 'auto']);
+    expect(values[6]).toEqual([300, 'auto']);
+  });
+
+  test('a backdated transaction before the first month', async () => {
+    await setMode('cash');
+    await InvestAssetService.applyCashValuation(user.user_id, assetId);
+    await addTrx(day(2025, 11, 20), 'B', 500, 500);
+
+    const rows = await prisma.invest_asset_evo_snapshot.findMany({
+      where: { invest_assets_asset_id: assetId, year: 2025, month: { in: [11, 12] } },
+      orderBy: { month: 'asc' },
+    });
+    expect(rows.map((row) => [Number(row.current_value) / 100, row.valuation_source])).toEqual([
+      [500, 'auto'],
+      [500, 'auto'],
+    ]);
+    const values = await valuesByMonth();
+    expect(values[1]).toEqual([1500, 'auto']);
+    // February is typed, so March onwards still carry on from €1,050.
+    expect(values[2]).toEqual([1050, 'observed']);
+    expect(values[3]).toEqual([1058, 'auto']);
+  });
+
+  test('deleting every transaction brings computed months back to zero', async () => {
+    await setMode('cash');
+    await InvestAssetService.applyCashValuation(user.user_id, assetId);
+    const transactions = await prisma.invest_transactions.findMany({
+      where: { invest_assets_asset_id: assetId },
+      orderBy: { date_timestamp: 'desc' },
+    });
+    for (const trx of transactions) {
+      await InvestTransactionsService.deleteTransaction(user.user_id, trx.transaction_id);
+    }
+    const values = await valuesByMonth();
+    expect(values[1]).toEqual([0, 'auto']);
+    expect(values[2]).toEqual([1050, 'observed']);
+    expect(values[6]).toEqual([1050, 'auto']);
+    const preview = await InvestAssetService.getCashValuationPreview(user.user_id, assetId);
+    expect(preview.months).toEqual([]);
+  });
+
+  test('a future transaction is left out until its month', async () => {
+    await setMode('cash');
+    await InvestAssetService.applyCashValuation(user.user_id, assetId);
+    await addTrx(day(2026, 8, 1), 'B', 1000, 1000);
+
+    expect((await valuesByMonth())[6]).toEqual([858, 'auto']);
+    const preview = await InvestAssetService.getCashValuationPreview(user.user_id, assetId);
+    expect(preview.months.at(-1)).toMatchObject({ month: 6, computed_value: 858 });
+  });
+
+  test('cash, manual and cash again', async () => {
+    await setMode('cash');
+    await InvestAssetService.applyCashValuation(user.user_id, assetId);
+    await setMode('manual');
+    await InvestAssetService.updateAssetValue(user.user_id, assetId, 870, 6, 2026, false);
+    await setMode('cash');
+
+    const preview = await InvestAssetService.getCashValuationPreview(user.user_id, assetId);
+    expect(preview.months.at(-1)).toMatchObject({ result: 'keep', current_value: 870 });
+    expect(preview.typed_count).toBe(2);
+  });
+
+  test('returns of a cash-like asset have no data warnings', async () => {
+    await setMode('cash');
+    await InvestAssetService.applyCashValuation(user.user_id, assetId, true);
+    const stats = await InvestAssetService.getAssetStatsForUser(user.user_id);
+
+    expect(stats.monthly_snapshots.every((snap) => snap.validation_status === 'valid')).toBe(true);
+    expect(stats.return_metrics.global.portfolio_return.data_issues).toEqual([]);
+    expect(stats.return_metrics.global.portfolio_return.status).toBe('ok');
+    expect(stats.total_current_value).toBe(808);
+  });
+
+  test('backups keep the valuation mode and the value sources', async () => {
+    await setMode('cash');
+    await InvestAssetService.applyCashValuation(user.user_id, assetId);
+    const backup = JSON.parse(JSON.stringify(await BackupManager.createBackup(user.user_id)));
+    // An older backup has no valuation mode for its assets.
+    const oldBackup = JSON.parse(JSON.stringify(backup));
+    for (const asset of oldBackup.invest_assets) asset.valuation_mode = undefined;
+    for (const snap of oldBackup.invest_asset_evo_snapshot) snap.valuation_source = undefined;
+
+    await UserService.restoreUser(user.user_id, backup);
+    let asset = await prisma.invest_assets.findFirstOrThrow({
+      where: { users_user_id: user.user_id },
+    });
+    assetId = asset.asset_id;
+    expect(asset.valuation_mode).toBe('cash');
+    expect((await valuesByMonth())[2]).toEqual([1050, 'observed']);
+    expect((await valuesByMonth())[3]).toEqual([1058, 'auto']);
+
+    await UserService.restoreUser(user.user_id, oldBackup);
+    asset = await prisma.invest_assets.findFirstOrThrow({ where: { users_user_id: user.user_id } });
+    assetId = asset.asset_id;
+    expect(asset.valuation_mode).toBe('manual');
+    expect((await valuesByMonth())[3]).toEqual([1058, 'legacy']);
+  });
+
+  test('ten years of monthly interest apply quickly', async () => {
+    await setMode('cash');
+    for (let index = 0; index < 120; index++) {
+      const year = 2016 + Math.floor(index / 12);
+      const month = (index % 12) + 1;
+      await prisma.invest_transactions.create({
+        data: {
+          date_timestamp: day(year, month, 28),
+          units: 1,
+          fees_taxes_amount: 0,
+          fees_taxes_units: 0,
+          total_price: 0,
+          note: 'interest',
+          type: 'I',
+          invest_assets_asset_id: assetId,
+          created_at: 0,
+          updated_at: 0,
+        },
+      });
+    }
+    const started = Date.now();
+    const result = await InvestAssetService.applyCashValuation(user.user_id, assetId);
+    expect(Date.now() - started).toBeLessThan(30_000);
+    expect(result.months.length).toBeGreaterThan(120);
+    expect(
+      result.months.find((month) => month.year === 2025 && month.month === 12)?.computed_value
+    ).toBe(120);
+    // February 2026 is typed (€1,050), so the end still carries on from it.
+    expect(result.months.at(-1)?.computed_value).toBe(858);
+  }, 60_000);
 });

@@ -43,6 +43,8 @@ export interface BackupData {
   transaction_has_tags?: Prisma.transaction_has_tagsGetPayload<object>[];
 }
 
+const RESTORABLE_VALUATION_SOURCES = ['observed', 'carried', 'generated', 'legacy', 'auto'];
+
 class BackupManager {
   static async createBackup(userId: bigint, dbClient = prisma): Promise<BackupData> {
     const [
@@ -591,6 +593,12 @@ class BackupManager {
           withdrawn_amount: snapshot.withdrawn_amount,
           income_amount: snapshot.income_amount ?? 0,
           cost_amount: snapshot.cost_amount ?? 0,
+          fees_taxes: snapshot.fees_taxes ?? 0,
+          observed_units: snapshot.observed_units ?? null,
+          // Older backups have no source: their values count as typed, as before.
+          valuation_source: RESTORABLE_VALUATION_SOURCES.includes(snapshot.valuation_source)
+            ? snapshot.valuation_source
+            : 'legacy',
         },
       });
       return newSnapshot;

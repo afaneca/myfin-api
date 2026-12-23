@@ -688,8 +688,10 @@ class InvestAssetService {
     dbClient = prisma,
     replaceTyped = false
   ) {
-    // Typed values (observed, legacy) win: a carried or computed value only replaces them when asked to.
-    const keepsTyped = valuationSource !== 'observed' && !replaceTyped;
+    // Typed values (observed, legacy) win over computed ones: 'auto' only replaces them when asked to.
+    // Carried and observed writes keep their original behaviour, so manual assets are unaffected.
+    const keepsTyped = valuationSource === 'auto' && !replaceTyped;
+    const isAuto = valuationSource === 'auto';
     const latestSnapshot = await InvestAssetService.getLatestSnapshotForAsset(
       assetId,
       month,
@@ -721,8 +723,8 @@ class InvestAssetService {
                                 ON DUPLICATE KEY UPDATE current_value = IF(${keepsTyped} AND valuation_source IN ('observed', 'legacy'), current_value, ${ConvertUtils.convertFloatToBigInteger(
                                   newValue
                                 )}),
-                                                        observed_units = IF(${valuationSource} = 'observed', units, IF(${keepsTyped} AND valuation_source IN ('observed', 'legacy'), observed_units, NULL)),
-                                                        valuation_source = IF(${keepsTyped} AND valuation_source IN ('observed', 'legacy'), valuation_source, ${valuationSource}),
+                                                        observed_units = IF(${valuationSource} = 'observed', units, IF(${isAuto} AND NOT (${keepsTyped} AND valuation_source IN ('observed', 'legacy')), NULL, observed_units)),
+                                                        valuation_source = IF(${keepsTyped} AND valuation_source IN ('observed', 'legacy'), valuation_source, IF(valuation_source = 'observed' AND ${valuationSource} = 'carried', valuation_source, ${valuationSource})),
                                                         updated_at    = ${DateTimeUtils.getCurrentUnixTimestamp()}`;
   }
 
@@ -943,18 +945,13 @@ class InvestAssetService {
         Math.abs((month.current_value ?? 0) - month.computed_value) < 0.005
       )
         continue;
-      const latest = await InvestAssetService.getLatestSnapshotForAsset(
-        assetId,
-        month.month,
-        month.year,
-        dbClient
-      );
+      // A new row's amounts are rebuilt from the transactions below, so units and withdrawn can be 0 here.
       await InvestAssetService.performUpdateAssetValue(
         month.month,
         month.year,
         assetId,
-        Number(latest?.units ?? 0),
-        ConvertUtils.convertBigIntegerToFloat(BigInt(latest?.withdrawn_amount ?? 0)) as number,
+        0,
+        0,
         month.computed_value,
         'auto',
         dbClient,
@@ -1027,28 +1024,32 @@ class InvestAssetService {
     replaceTyped = false,
     dbClient = undefined
   ) {
-    return performDatabaseRequest(async (prismaTx) => {
-      const asset = await prismaTx.invest_assets.findFirst({
-        where: { users_user_id: userId, asset_id: assetId },
-        select: { valuation_mode: true },
-      });
-      if (!asset) throw APIError.notAuthorized();
-      if (asset.valuation_mode !== 'cash') {
-        throw APIError.notAcceptable('Only cash-like assets get their value from transactions.');
-      }
-      const preview = await InvestAssetService.buildCashValuationPreview(
-        assetId,
-        replaceTyped,
-        prismaTx
-      );
-      const written = await InvestAssetService.writeCashValuation(
-        assetId,
-        preview.months,
-        { replaceTyped },
-        prismaTx
-      );
-      return { ...preview, months_written: written };
-    }, dbClient);
+    return performDatabaseRequest(
+      async (prismaTx) => {
+        const asset = await prismaTx.invest_assets.findFirst({
+          where: { users_user_id: userId, asset_id: assetId },
+          select: { valuation_mode: true },
+        });
+        if (!asset) throw APIError.notAuthorized();
+        if (asset.valuation_mode !== 'cash') {
+          throw APIError.notAcceptable('Only cash-like assets get their value from transactions.');
+        }
+        const preview = await InvestAssetService.buildCashValuationPreview(
+          assetId,
+          replaceTyped,
+          prismaTx
+        );
+        const written = await InvestAssetService.writeCashValuation(
+          assetId,
+          preview.months,
+          { replaceTyped },
+          prismaTx
+        );
+        return { ...preview, months_written: written };
+      },
+      dbClient,
+      { timeout: 120_000 }
+    );
   }
 
   /**
@@ -1839,6 +1840,7 @@ class InvestAssetService {
           name: true,
           ticker: true,
           type: true,
+          valuation_mode: true,
         },
       });
     }, dbClient);
