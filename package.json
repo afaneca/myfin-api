@@ -16,6 +16,7 @@
     "db:deploy": "prisma migrate deploy",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev && prisma generate",
+    "db:create-migration": "sh scripts/create-migration.sh",
     "db:reset": "prisma migrate reset && prisma generate",
     "db:migrate-from-db": "prisma db pull && prisma migrate dev && prisma generate",
     "db:seed": "prisma db seed",

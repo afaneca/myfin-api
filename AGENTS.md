@@ -13,7 +13,7 @@ Guidance for anyone working on this repository, including AI coding agents. MyFi
 
 - Amounts are integer cents in `BigInt` columns. Convert only at the edges with `src/utils/convertUtils.ts`, because floats lose cents.
 - Every query that reads or changes user data filters by the session's user, and every id in a request is checked against that user. A missing check shows one user's data to another.
-- The schema changes only through a new migration in `prisma/migrations`.
+- The schema changes only through a new migration in `prisma/migrations`, created with `npm run db:create-migration -- <name>`, never `npm run db:migrate`.
 - Keep responses working for older web and Android versions, because they update on their own schedule.
 - Do only what the task needs. Mention useful extra changes instead of making them, and don't bump dependencies or reformat unrelated files.
 - Leave uncommitted changes you didn't make alone.

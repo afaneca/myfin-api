@@ -20,10 +20,15 @@ On Windows, run the commands inside WSL. PowerShell usually doesn't have this pr
 | `npm run check` / `npm run check:fix` | Biome lint and format check / fix |
 | `npm run test:unit:run` | Unit tests |
 | `npm run test:integration [pattern]` | Integration tests against a database in Docker |
+| `npm run db:create-migration -- <name>` | Create a migration from `prisma/schema.prisma` on a throwaway database |
 | `npm run db:migrate` | Create and apply a migration on the database in `.env` |
 | `npm run db:deploy` | Apply pending migrations to the database in `.env` |
 
 `db:migrate`, `db:deploy`, `db:reset` and `db:seed` change the database in `.env`. Run them only on a database you can lose.
+
+### Creating a migration
+
+Change `prisma/schema.prisma`, then run `npm run db:create-migration -- <name>` (for example `add_goal_notes`). It needs Docker. It starts a throwaway database, applies the existing migrations, writes the SQL for your schema change to `prisma/migrations/<timestamp>_<name>/migration.sql`, checks that it applies and leaves nothing out, regenerates the Prisma client and removes the database. Review the SQL before committing it. Your own database gets the migration later, with `npm run db:deploy` or the next `npm run start:dev`.
 
 ### Sandbox
 
