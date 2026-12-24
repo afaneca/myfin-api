@@ -4,6 +4,7 @@
     "start": "npx tsx src/server.ts",
     "prestart": "prisma generate",
     "start:dev": "tsx src/scripts/startDev.ts",
+    "dev:sandbox": "sh scripts/dev-sandbox.sh",
     "prestart:dev": "prisma generate",
     "build": "prisma generate && tsc",
     "lint": "biome lint .",
