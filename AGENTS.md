@@ -41,6 +41,12 @@ Run what fits the change, from cheapest to most thorough:
 3. `npm run test:integration [pattern]` when routes, Prisma queries or SQL change. It needs Docker. CI runs the unit and integration tests on every pull request.
 4. `npm run dev:sandbox` to try a flow end to end, also with the web or Android app.
 
+## Keeping the docs current
+
+- Before changing an area, read this file and the doc for that area in `docs/`.
+- In the same commit, update the doc or this file when your change makes it wrong (a command, path, workflow or rule) or adds a rule or decision that can't be seen in the code. Why: contributors and agents follow these files, so a stale line causes the next mistake.
+- Skip doc updates for routine changes that follow existing patterns, such as a bug fix, a new field or a copy tweak, so the docs stay short.
+
 ## Commits and pull requests
 
 - Branch from `origin/main` without tracking it: `git fetch && git switch --no-track -c <issue id>-short-slug origin/main`, or `fix/…`, `feature/…`, `chore/…` without an issue.
