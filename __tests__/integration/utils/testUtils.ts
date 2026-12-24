@@ -33,7 +33,8 @@ export const assertAccountBalanceAtMonth = async (
   expectedBalance
 ) => {
   const accountBalance = await AccountService.getBalanceSnapshotAtMonth(accountId, month, year);
-  expect(accountBalance.balance).toBeCloseTo(expectedBalance);
+  // A month before any balance row has a balance of zero
+  expect(Number(accountBalance?.balance ?? 0)).toBeCloseTo(expectedBalance);
 };
 
 export const assertCurrentAccountBalance = async (accountId: bigint, expectedBalance) => {

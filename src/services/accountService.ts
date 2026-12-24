@@ -6,8 +6,6 @@ import ConvertUtils from '../utils/convertUtils.js';
 import UserService from './userService.js';
 
 const Account = prisma.accounts;
-const Transaction = prisma.transactions;
-const BalanceSnapshot = prisma.balances_snapshot;
 
 interface BalanceSnapshot {
   month: number;
@@ -120,22 +118,50 @@ class AccountService {
     return result !== null;
   }
 
-  static async deleteAccount(accountId: bigint) {
-    const deleteTransactions = Transaction.deleteMany({
-      where: {
-        OR: [{ accounts_account_from_id: accountId }, { accounts_account_to_id: accountId }],
+  /**
+   * Deletes an account with its transactions and balances. Its transfers also leave or reach
+   * another account, so each of those accounts is rebuilt from its earliest transfer with it.
+   */
+  static async deleteAccount(userId: bigint, accountId: bigint, dbClient = undefined) {
+    await performDatabaseRequest(
+      async (prismaTx) => {
+        const accountTrxFilter = {
+          OR: [{ accounts_account_from_id: accountId }, { accounts_account_to_id: accountId }],
+        };
+        const transactions = await prismaTx.transactions.findMany({
+          where: accountTrxFilter,
+          select: {
+            date_timestamp: true,
+            accounts_account_from_id: true,
+            accounts_account_to_id: true,
+          },
+        });
+
+        const otherAccounts = new Map<bigint, number>();
+        for (const trx of transactions) {
+          for (const otherId of [trx.accounts_account_from_id, trx.accounts_account_to_id]) {
+            if (!otherId || otherId === accountId) continue;
+            const date = Number(trx.date_timestamp);
+            otherAccounts.set(otherId, Math.min(otherAccounts.get(otherId) ?? date, date));
+          }
+        }
+
+        await prismaTx.transactions.deleteMany({ where: accountTrxFilter });
+        await prismaTx.balances_snapshot.deleteMany({ where: { accounts_account_id: accountId } });
+        await prismaTx.accounts.delete({ where: { account_id: accountId } });
+
+        for (const [otherId, earliestDate] of otherAccounts) {
+          const newBalance = await this.recalculateBalanceForAccountIncrementally(
+            otherId,
+            earliestDate - 1,
+            prismaTx
+          );
+          await this.setNewAccountBalance(userId, otherId, newBalance, prismaTx);
+        }
       },
-    });
-
-    const deleteBalanceSnapshots = BalanceSnapshot.deleteMany({
-      where: { accounts_account_id: accountId },
-    });
-
-    const deleteAccount = Account.delete({
-      where: { account_id: accountId },
-    });
-
-    await prisma.$transaction([deleteTransactions, deleteBalanceSnapshots, deleteAccount]);
+      dbClient,
+      { maxWait: 10_000, timeout: 120_000 }
+    );
   }
 
   static async updateAccount(account: UpdateAccountType, userId: bigint) {
@@ -173,29 +199,17 @@ class AccountService {
     });
   }
 
-  static async removeBalanceSnapshotsForAccountBetweenMonths(
+  /** Deletes the account's month balances from the given month onward, future months included. */
+  static async removeBalanceSnapshotsForAccountFromMonth(
     accountId: bigint,
-    month1: number,
-    year1: number,
-    month2: number,
-    year2: number,
+    month: number,
+    year: number,
     prismaClient = prisma
   ) {
-    if (year2 !== year1) {
-      return prismaClient.$queryRaw`DELETE
-                                    FROM balances_snapshot
-                                    WHERE accounts_account_id = ${accountId}
-                                      AND ((year > ${year1} AND year < ${year2}) OR
-                                           (year = ${year1} AND month >= ${month1}) OR
-                                           (year = ${year2} AND month <= ${month2})) `;
-    }
-
     return prismaClient.$queryRaw`DELETE
                                   FROM balances_snapshot
                                   WHERE accounts_account_id = ${accountId}
-                                          AND year = ${year1}
-                                          AND month >= ${month1}
-                                          AND month <= ${month2} `;
+                                    AND (year > ${year} OR (year = ${year} AND month >= ${month}))`;
   }
 
   static async getBalanceSnapshotAtMonth(
@@ -233,10 +247,9 @@ class AccountService {
       updated_timestamp = ${currentTimestamp};`;
   }
 
-  static async getAllTransactionsForAccountBetweenDates(
+  static async getAllTransactionsForAccountFromDate(
     accountId: bigint,
     fromDate: number,
-    toDate: number,
     prismaClient = prisma
   ): Promise<any[]> {
     return prismaClient.$queryRaw`SELECT transaction_id,
@@ -247,171 +260,81 @@ class AccountService {
                                          accounts_account_from_id,
                                          accounts_account_to_id
                                   FROM transactions
-                                  WHERE date_timestamp BETWEEN ${fromDate} AND ${toDate}
+                                  WHERE date_timestamp >= ${fromDate}
                                     AND (accounts_account_from_id = ${accountId} OR
                                          accounts_account_to_id = ${accountId})
                                   ORDER BY date_timestamp ASC`;
   }
 
+  /**
+   * Rebuilds the account's month balances from the month of fromDate onward and returns the
+   * balance after all of the account's transactions, future-dated ones included.
+   *
+   * Balances are only known at the end of each month, so the rebuild starts from the balance two
+   * months before fromDate and replays every transaction from the month before it. Each transaction
+   * writes its month and the next two. A month with no row has the balance of the latest month
+   * before it that has one, which is how every reader of balances_snapshot looks balances up.
+   */
   static async recalculateBalanceForAccountIncrementally(
     accountId: bigint,
     fromDate: number | bigint,
-    toDate: number | bigint,
     dbClient = prisma
   ) {
-    /* Logger.addLog(`account: ${accountId} | fromDate: ${fromDate} | toDate: ${toDate}`); */
-    /*
-     * Given that I'm unable to know the balance of an account at any specific time (only at the end of each month),
-     * I will need to recalculate from the beginning of the previous month relative to $fromDate all the way to the end of
-     * month after associated with $toDate.
-     */
+    const fromMonth = DateTimeUtils.getMonthNumberFromTimestamp(Number(fromDate));
+    const fromYear = DateTimeUtils.getYearFromTimestamp(Number(fromDate));
 
-    /*
-     * Loop through all the months that are being recalculated to clean up the data
-     * Very important in case there are months with no transactions at all
-     */
-    const month1 = DateTimeUtils.getMonthNumberFromTimestamp(Number(fromDate));
-    const year1 = DateTimeUtils.getYearFromTimestamp(Number(fromDate));
-    const month2 = DateTimeUtils.getMonthNumberFromTimestamp(Number(toDate));
-    const year2 = DateTimeUtils.getYearFromTimestamp(Number(toDate));
+    // Every row from here on is rewritten below, so none can keep a value from an older state
+    await this.removeBalanceSnapshotsForAccountFromMonth(accountId, fromMonth, fromYear, dbClient);
 
-    await this.removeBalanceSnapshotsForAccountBetweenMonths(
+    const twoMonthsBefore = DateTimeUtils.decrementMonthByX(fromMonth, fromYear, 2);
+    const priorSnapshot = await this.getBalanceSnapshotAtMonth(
       accountId,
-      month1,
-      year1,
-      month2,
-      year2,
+      twoMonthsBefore.month,
+      twoMonthsBefore.year,
       dbClient
     );
+    let balance: number = ConvertUtils.convertFloatToBigInteger(priorSnapshot?.balance || '0') || 0;
 
-    let beginMonth = month1;
-    let beginYear = year1;
-
-    let priorMonthsBalance: any = (await this.getBalanceSnapshotAtMonth(
+    const replayStart = DateTimeUtils.getUnixTimestampFromDate(
+      new Date(fromYear, fromMonth - 2, 1)
+    );
+    const trxList = await this.getAllTransactionsForAccountFromDate(
       accountId,
-      beginMonth > 2 ? beginMonth - 2 : 12 - 2 + beginMonth,
-      beginMonth > 2 ? beginYear : beginYear - 1,
-      dbClient
-    )) ?? { balance: 0 };
-    priorMonthsBalance = ConvertUtils.convertFloatToBigInteger(priorMonthsBalance.balance || '0');
-
-    if (!priorMonthsBalance) {
-      priorMonthsBalance = 0;
-    }
-
-    let addCustomBalanceSnapshotsPromises = [];
-    addCustomBalanceSnapshotsPromises.push(
-      this.addCustomBalanceSnapshot(accountId, beginMonth, beginYear, priorMonthsBalance, dbClient)
-    );
-
-    /* Reset balance for next 2 months (in case there are no transactions in
-                                                  these months and the balance doesn't get recalculated */
-    addCustomBalanceSnapshotsPromises.push(
-      this.addCustomBalanceSnapshot(
-        accountId,
-        beginMonth < 12 ? beginMonth + 1 : 1,
-        beginMonth < 12 ? beginYear : beginYear + 1,
-        priorMonthsBalance,
-        dbClient
-      )
-    );
-
-    addCustomBalanceSnapshotsPromises.push(
-      this.addCustomBalanceSnapshot(
-        accountId,
-        beginMonth < 11 ? beginMonth + 2 : 1,
-        beginMonth < 11 ? beginYear : beginYear + 1,
-        priorMonthsBalance,
-        dbClient
-      )
-    );
-
-    await Promise.all(addCustomBalanceSnapshotsPromises);
-
-    // Decrease begin month by 1
-    if (beginMonth > 1) {
-      beginMonth -= 1;
-    } else {
-      beginMonth = 12;
-      beginYear -= 1;
-    }
-
-    let endMonth = DateTimeUtils.getMonthNumberFromTimestamp(toDate);
-    let endYear = DateTimeUtils.getYearFromTimestamp(toDate);
-
-    // Increase end month by 1
-    if (endMonth < 12) {
-      endMonth += 1;
-    } else {
-      endMonth = 1;
-      endYear += 1;
-    }
-
-    fromDate = new Date(`${beginYear}-${beginMonth}-1`).getTime() / 1000;
-    toDate = new Date(`${endYear}-${endMonth}-1`).getTime() / 1000;
-    const trxList = await this.getAllTransactionsForAccountBetweenDates(
-      accountId,
-      fromDate,
-      toDate,
+      replayStart,
       dbClient
     );
-
-    let initialBalance = priorMonthsBalance;
-    if (!initialBalance) {
-      initialBalance = 0;
-    }
 
     for (const trx of trxList) {
-      /* Logger.addStringifiedLog(trx); */
       const trxDate = Number.parseInt(trx.date_timestamp, 10);
       const month = DateTimeUtils.getMonthNumberFromTimestamp(trxDate);
       const year = DateTimeUtils.getYearFromTimestamp(trxDate);
 
-      const trxType = trx.type;
       let trxAmount = Number.parseInt(trx.amount, 10);
-
       if (
-        trxType === MYFIN.TRX_TYPES.EXPENSE ||
-        (trxType === MYFIN.TRX_TYPES.TRANSFER &&
+        trx.type === MYFIN.TRX_TYPES.EXPENSE ||
+        (trx.type === MYFIN.TRX_TYPES.TRANSFER &&
           trx.accounts_account_from_id &&
           trx.accounts_account_from_id == accountId)
       ) {
         trxAmount *= -1;
-        /* Logger.addLog(`Trx type is ${trxType}, trxAmmount: ${trxAmount}`); */
       }
+      balance += trxAmount;
 
-      initialBalance += trxAmount;
-
-      addCustomBalanceSnapshotsPromises = [];
-
-      addCustomBalanceSnapshotsPromises.push(
-        this.addCustomBalanceSnapshot(accountId, month, year, initialBalance, dbClient)
+      await Promise.all(
+        [0, 1, 2].map((offset) => {
+          const snapshotMonth = DateTimeUtils.incrementMonthByX(month, year, offset);
+          return this.addCustomBalanceSnapshot(
+            accountId,
+            snapshotMonth.month,
+            snapshotMonth.year,
+            balance,
+            dbClient
+          );
+        })
       );
-      addCustomBalanceSnapshotsPromises.push(
-        this.addCustomBalanceSnapshot(
-          accountId,
-          month < 12 ? month + 1 : 1,
-          month < 12 ? year : year + 1,
-          initialBalance,
-          dbClient
-        )
-      );
-
-      addCustomBalanceSnapshotsPromises.push(
-        this.addCustomBalanceSnapshot(
-          accountId,
-          month < 11 ? month + 2 : 1,
-          month < 11 ? year : year + 1,
-          initialBalance,
-          dbClient
-        )
-      );
-
-      await Promise.all(addCustomBalanceSnapshotsPromises);
     }
 
-    /* Logger.addLog(`FINAL BALANCE: ${initialBalance}`); */
-    return initialBalance;
+    return balance;
   }
 
   static async changeBalance(
@@ -513,7 +436,6 @@ class AccountService {
       const recalculatedBalance = await this.recalculateBalanceForAccountIncrementally(
         accountId,
         0,
-        DateTimeUtils.getCurrentUnixTimestamp() + 1,
         dbTx
       );
       await this.setNewAccountBalance(userId, accountId, recalculatedBalance, dbTx);

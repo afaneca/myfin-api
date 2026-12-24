@@ -5,6 +5,7 @@ import AccountService from '../../src/services/accountService.js';
 import TransactionService from '../../src/services/transactionService.js';
 import UserService from '../../src/services/userService.js';
 import DateTimeUtils from '../../src/utils/DateTimeUtils.js';
+import ConvertUtils from '../../src/utils/convertUtils.js';
 import { assertAccountBalanceAtMonth, assertCurrentAccountBalance } from './utils/testUtils.js';
 
 describe('Transaction tests', () => {
@@ -384,5 +385,85 @@ describe('Transaction tests', () => {
     await expect(
       TransactionService.patchTransaction(other.user_id, id, { description: 'mine now' })
     ).rejects.toMatchObject({ code: 404 });
+  });
+
+  const addIncome = (accountId: bigint, amount: number, date: Date) =>
+    TransactionService.createTransaction(user.user_id, {
+      account_from_id: null,
+      account_to_id: accountId,
+      amount,
+      category_id: null,
+      date_timestamp: DateTimeUtils.getUnixTimestampFromDate(date),
+      description: 'income',
+      entity_id: null,
+      is_essential: false,
+      tags: [],
+      type: MYFIN.TRX_TYPES.INCOME,
+    });
+
+  const storedBalance = async (accountId: bigint) =>
+    ConvertUtils.convertBigIntegerToFloat(
+      (await prisma.accounts.findUniqueOrThrow({ where: { account_id: accountId } })).current_balance
+    );
+
+  test('Deleting an account recalculates the other account of its transfers', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 11, 15, 12));
+
+    await addIncome(account1.account_id, 100, new Date(2026, 9, 1, 12));
+    await TransactionService.createTransaction(user.user_id, {
+      account_from_id: account1.account_id,
+      account_to_id: account2.account_id,
+      amount: 30,
+      category_id: null,
+      date_timestamp: DateTimeUtils.getUnixTimestampFromDate(new Date(2026, 9, 2, 12)),
+      description: 'transfer',
+      entity_id: null,
+      is_essential: false,
+      tags: [],
+      type: MYFIN.TRX_TYPES.TRANSFER,
+    });
+    await assertCurrentAccountBalance(account1.account_id, 70);
+
+    await AccountService.deleteAccount(user.user_id, account2.account_id);
+
+    await assertCurrentAccountBalance(account1.account_id, 100);
+    await assertAccountBalanceAtMonth(account1.account_id, 10, 2026, 100);
+  });
+
+  test('A transaction dated next month counts right away and stays counted', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 2, 15, 12));
+
+    await addIncome(account1.account_id, 100, new Date(2026, 1, 10, 12));
+    await addIncome(account1.account_id, 50, new Date(2026, 2, 10, 12));
+    await addIncome(account1.account_id, 10, new Date(2026, 3, 10, 12));
+    expect(await storedBalance(account1.account_id)).toBeCloseTo(160);
+
+    // The account sits idle for a few months before the next transaction
+    vi.setSystemTime(new Date(2026, 7, 15, 12));
+    await addIncome(account1.account_id, 1, new Date(2026, 7, 10, 12));
+
+    await assertCurrentAccountBalance(account1.account_id, 161);
+    await assertAccountBalanceAtMonth(account1.account_id, 3, 2026, 150);
+    await assertAccountBalanceAtMonth(account1.account_id, 6, 2026, 160);
+  });
+
+  test('Emptying a month keeps the months after it right', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 11, 15, 12));
+
+    await addIncome(account1.account_id, 100, new Date(2026, 0, 10, 12));
+    await addIncome(account1.account_id, 40, new Date(2026, 1, 10, 12));
+    const onlyMarchTrx = await addIncome(account1.account_id, 5, new Date(2026, 2, 10, 12));
+    await addIncome(account1.account_id, 7, new Date(2026, 8, 10, 12));
+
+    await TransactionService.deleteTransaction(user.user_id, Number(onlyMarchTrx.transaction_id));
+    await assertCurrentAccountBalance(account1.account_id, 147);
+    await assertAccountBalanceAtMonth(account1.account_id, 5, 2026, 140);
+
+    // A later transaction starts from the months that the delete rebuilt
+    await addIncome(account1.account_id, 1, new Date(2026, 6, 10, 12));
+    await assertCurrentAccountBalance(account1.account_id, 148);
   });
 });

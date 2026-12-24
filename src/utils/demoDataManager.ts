@@ -1448,7 +1448,6 @@ const createMockData = async (userId: bigint, dbClient = undefined) =>
       const newBalance = await AccountService.recalculateBalanceForAccountIncrementally(
         account.account_id,
         0,
-        DateTimeUtils.getCurrentUnixTimestamp() + 1,
         prismaTx
       );
       await AccountService.setNewAccountBalance(userId, account.account_id, newBalance, prismaTx);

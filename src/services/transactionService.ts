@@ -364,7 +364,6 @@ const createTransaction = async (
         newBalance = await AccountService.recalculateBalanceForAccountIncrementally(
           trx.account_to_id,
           trx.date_timestamp - 1,
-          DateTimeUtils.getCurrentUnixTimestamp() + 1,
           prismaTx
         );
         await AccountService.setNewAccountBalance(userId, trx.account_to_id, newBalance, prismaTx);
@@ -373,7 +372,6 @@ const createTransaction = async (
         newBalance = await AccountService.recalculateBalanceForAccountIncrementally(
           trx.account_from_id,
           trx.date_timestamp - 1,
-          DateTimeUtils.getCurrentUnixTimestamp() + 1,
           prismaTx
         );
         await AccountService.setNewAccountBalance(
@@ -388,14 +386,12 @@ const createTransaction = async (
         newBalance = await AccountService.recalculateBalanceForAccountIncrementally(
           trx.account_to_id,
           trx.date_timestamp - 1,
-          DateTimeUtils.getCurrentUnixTimestamp() + 1,
           prismaTx
         );
         await AccountService.setNewAccountBalance(userId, trx.account_to_id, newBalance, prismaTx);
         newBalance = await AccountService.recalculateBalanceForAccountIncrementally(
           trx.account_from_id,
           trx.date_timestamp - 1,
-          DateTimeUtils.getCurrentUnixTimestamp() + 1,
           prismaTx
         );
         await AccountService.setNewAccountBalance(
@@ -498,7 +494,6 @@ const deleteTransaction = async (userId: bigint, transactionId: number, dbClient
         newBalance = await AccountService.recalculateBalanceForAccountIncrementally(
           oldAccountTo,
           oldTimestamp - 1n,
-          DateTimeUtils.getCurrentUnixTimestamp() + 1,
           prismaTx
         );
         await AccountService.setNewAccountBalance(userId, oldAccountTo, newBalance, prismaTx);
@@ -507,7 +502,6 @@ const deleteTransaction = async (userId: bigint, transactionId: number, dbClient
         newBalance = await AccountService.recalculateBalanceForAccountIncrementally(
           oldAccountFrom,
           oldTimestamp - 1n,
-          DateTimeUtils.getCurrentUnixTimestamp() + 1,
           prismaTx
         );
         await AccountService.setNewAccountBalance(userId, oldAccountFrom, newBalance, prismaTx);
@@ -517,14 +511,12 @@ const deleteTransaction = async (userId: bigint, transactionId: number, dbClient
         newBalance = await AccountService.recalculateBalanceForAccountIncrementally(
           oldAccountTo,
           oldTimestamp - 1n,
-          DateTimeUtils.getCurrentUnixTimestamp() + 1,
           prismaTx
         );
         await AccountService.setNewAccountBalance(userId, oldAccountTo, newBalance, prismaTx);
         newBalance = await AccountService.recalculateBalanceForAccountIncrementally(
           oldAccountFrom,
           oldTimestamp - 1n,
-          DateTimeUtils.getCurrentUnixTimestamp() + 1,
           prismaTx
         );
         await AccountService.setNewAccountBalance(userId, oldAccountFrom, newBalance, prismaTx);
@@ -666,12 +658,10 @@ const updateTransaction = async (
       prismaTx
     );
 
-    const recalculationEnd = DateTimeUtils.getCurrentUnixTimestamp() + 1;
     for (const [accountId, recalculationStart] of affectedAccounts) {
       const newBalance = await AccountService.recalculateBalanceForAccountIncrementally(
         accountId,
         recalculationStart,
-        recalculationEnd,
         prismaTx
       );
       await AccountService.setNewAccountBalance(userId, accountId, newBalance, prismaTx);
