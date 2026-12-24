@@ -1,79 +1,49 @@
-# Codex Instructions
+# MyFin API
 
-## Project
+Guidance for anyone working on this repository, including AI coding agents. MyFin API is the backend of MyFin, a personal finance app: a Node.js 22 Express server in TypeScript with Prisma 7 on MySQL/MariaDB. The web app ([afaneca/myfin](https://github.com/afaneca/myfin)) and the Android app ([afaneca/myfin-android](https://github.com/afaneca/myfin-android)) are its clients, and it also runs an MCP server for AI assistants.
 
-MyFin API is a Node.js Express backend written in TypeScript. It uses Prisma for the database layer, Vitest for tests, Biome for linting/formatting, and Docker Compose for integration-test services.
+## Docs: read the one that fits the task
 
-Keep changes narrowly scoped to the user's request. Avoid unrelated refactors, formatting churn, dependency bumps, generated-file edits, or API/schema changes unless they are required for the task. If an adjacent change looks useful but is not necessary, call it out instead of applying it.
+- [`docs/architecture.md`](docs/architecture.md): before changing code you haven't worked on yet. It maps the folders and has the app-wide rules (raw SQL numbers, dates, sessions, OpenAPI, locales).
+- [`docs/features/account-balances.md`](docs/features/account-balances.md): before touching transactions, accounts, imports or anything that changes a balance.
+- [`docs/features/investments.md`](docs/features/investments.md): before touching investment assets, their transactions, values, market prices, returns or reports.
+- [`docs/features/year-planner.md`](docs/features/year-planner.md): before touching the Year planner (margins, surplus routes, moves) or the monthly budget figures it reads.
+- [`docs/features/mcp.md`](docs/features/mcp.md): before touching the MCP server, its tools or its OAuth flow, or a REST route that MCP tools call.
+- [`docs/development.md`](docs/development.md): to set up, run the server or the sandbox, or for branch, pull request and release details.
 
-## Runtime And Shell
+## Rules that always apply
 
-This project is intended to run from WSL or a Linux shell. When running project commands from Codex Desktop on Windows, prefer WSL commands instead of PowerShell because PowerShell may not have this project's Node/npm toolchain on `PATH`.
+- Amounts are integer cents in `BigInt` columns. Convert only at the edges with `src/utils/convertUtils.ts`, because floats lose cents.
+- Every query that reads or changes user data filters by the session's user, and every id in a request is checked against that user. A missing check shows one user's data to another.
+- The schema changes only through a new migration in `prisma/migrations`, created with `npm run db:create-migration -- <name>`, never `npm run db:migrate`.
+- Keep responses working for older web and Android versions, because they update on their own schedule.
+- Do only what the task needs. Mention useful extra changes instead of making them, and don't bump dependencies or reformat unrelated files.
+- Leave uncommitted changes you didn't make alone.
 
-Use this pattern for Node/npm commands:
+## Databases
 
-```bash
-wsl --cd <repo-wsl-path> bash -lic "npm run test:unit:run"
-```
+The database in `.env` may hold someone's real finances. Don't run migrations, resets, seeds or test data against it, and don't create users through an API that uses it. Use one of these instead:
 
-Replace `<repo-wsl-path>` with this checkout's Linux path. The `bash -lic` part matters when Node and npm are provided by shell startup tooling such as nvm, because a login shell loads that environment.
+- `npm run test:integration` starts its own database in Docker and removes it afterwards.
+- `npm run dev:sandbox` starts the API on port 3011 with a throwaway database and a demo account (`demo` / `demo1234`), removed when you stop it.
 
-Do not spend time rediscovering that `npm` is missing in PowerShell. Start with WSL for `node`, `npm`, `npx`, `prisma`, `vitest`, `tsx`, Docker Compose, and other project tooling.
+## Check your work
 
-Native WSL `rg` may be unavailable in this environment, while a Windows-injected `rg` path may appear but fail with permission errors. If `rg` is not usable inside WSL, use `find`, `grep`, `sed`, and `git grep` instead.
+Run what fits the change, from cheapest to most thorough:
 
-Do not commit personal machine paths, usernames, local absolute home directories, secrets, tokens, or private environment values to assistant guidance files.
+1. `npm run test:unit:run` for logic changes. Add or update a test next to the code you changed (`__tests__/unit`, `__tests__/integration`).
+2. `npm run build` for type errors, and `npm run check` for lint and formatting.
+3. `npm run test:integration [pattern]` when routes, Prisma queries or SQL change. It needs Docker.
+4. `npm run dev:sandbox` to try a flow end to end, also with the web or Android app.
 
-## Common Commands
+## Keeping the docs current
 
-Run commands from the repository root.
+- Before changing an area, read the doc listed above for it.
+- In the same commit, update the doc or this file when your change makes it wrong (a command, path, workflow or rule) or adds a rule or decision that can't be seen in the code. Why: contributors and agents follow these files, so a stale line causes the next mistake.
+- Skip doc updates for routine changes that follow existing patterns, such as a bug fix, a new field or a copy tweak, so the docs stay short.
 
-```bash
-npm run build
-npm run check
-npm run lint
-npm run format
-npm run test:unit:run
-npm run test:integration
-npm run db:generate
-npm run db:deploy
-```
+## Commits
 
-Prefer the smallest meaningful verification for the change. For most service or utility edits, start with focused unit tests and `npm run build`; broaden to `npm run check` or integration tests when behavior crosses API, database, route, Prisma, or Docker-backed boundaries.
-
-Integration tests start Docker Compose services, deploy migrations against `.env.test`, run Vitest with `vitest.config.integration.ts`, and tear services down. They are heavier than unit tests, so run them when the touched behavior needs database-backed coverage.
-
-## Code Style
-
-Follow the existing TypeScript style and module boundaries:
-
-- Controllers translate HTTP input/output and delegate business logic.
-- Services contain domain behavior.
-- Prisma access belongs behind the existing Prisma client/config patterns.
-- Routes are registered through `src/routes`.
-- OpenAPI changes live in `src/docs/openApi.ts`.
-- Locale-facing text should keep `src/locales/en.json` and `src/locales/pt.json` aligned.
-
-Use existing helpers and local patterns before adding abstractions. Keep comments sparse and only add them where they explain non-obvious behavior.
-
-## Tests
-
-Unit tests live under `__tests__/unit` and integration tests live under `__tests__/integration`.
-
-When adding or changing behavior, add or adjust tests close to the affected code. Do not rewrite broad test fixtures unless the task requires it.
-
-## Git And Commits
-
-The repo uses GitHub flow: `main` is the only long-lived branch and it deploys to the production server on every merge.
-
-- Create branches from `origin/main` without upstream tracking, e.g. `git fetch && git switch --no-track -c 123-short-slug origin/main`. Name them `<issue id>-slug` when there is an issue, otherwise `fix/...` or `feature/...`.
-- Open pull requests against `main`. Unit and integration tests must pass before merging.
-- Releases: bump the version in a dedicated PR (`npm version X.Y.Z --no-git-tag-version` plus `ARG VERSION` in the `Dockerfile`), merge it, then publish the Release Drafter draft. Publishing creates the `X.Y.Z` tag, which builds the Docker images. Do not bump the version in feature PRs.
-
-Do not revert or overwrite user changes. Check `git status --short` before editing when possible, and treat unexpected local changes as user-owned.
-
-When asked to commit, follow `.github/git-commit-instructions.md`: if the branch name starts with an integer issue id, prefix the commit message with that id, then use a type such as `Doc`, `Add`, `Fix`, or `Refactor`.
-
-## Communication
-
-Be concise and concrete. Do not provide confidence percentages for every factual statement or code operation unless the user explicitly asks for them.
+- Branch from `origin/main` without tracking it: `git switch --no-track -c <issue id>-slug origin/main`.
+- Commit messages: `[#123] <type>: what changed`, with an optional issue prefix and the type `feature`, `fix`, `chore` or `doc`. For example `[#312] fix: keep FIFO lots in purchase order`. Describe the change only, with no tool signatures or trailers.
+- Don't bump the version in a feature branch.
