@@ -2,6 +2,12 @@
 
 Guidance for anyone working on this repository, including AI coding agents. Setup, branching and releases are in [`docs/development.md`](docs/development.md).
 
+More docs:
+
+- [`docs/architecture.md`](docs/architecture.md): main parts, app-wide rules and decisions.
+- [`docs/features/account-balances.md`](docs/features/account-balances.md): how account balances and their monthly history stay right.
+- [`docs/features/investments.md`](docs/features/investments.md): assets, valuations, snapshots and returns.
+
 ## Project
 
 MyFin API is the backend of MyFin, a personal finance app. It is a Node.js 22 Express server in TypeScript, using Prisma 7 with MySQL/MariaDB, Vitest for tests and Biome for linting and formatting. The web app ([afaneca/myfin](https://github.com/afaneca/myfin)) and the Android app ([afaneca/myfin-android](https://github.com/afaneca/myfin-android)) are its clients, so an API change can break them.
@@ -12,7 +18,7 @@ MyFin API is the backend of MyFin, a personal finance app. It is a Node.js 22 Ex
 - `src/controllers`: validate HTTP input with joi and call services. No business logic here.
 - `src/services`: domain logic and database access through Prisma.
 - `src/mcp`: the MCP server that exposes MyFin to AI assistants.
-- `src/docs/openApi.ts`: the OpenAPI document. Update it with any route change, because the Android app checks its code against it.
+- `src/docs/openApi.ts`: builds the OpenAPI document (`/docs.json`) from the routes and the controllers' joi schemas. Check it after a route change and add a description there when the generated one isn't enough, because the Android app checks its code against it.
 - `src/locales`: user-facing strings. Every file in the folder gets the same keys.
 - `prisma/schema.prisma` and `prisma/migrations`: the schema. Change it only through a new migration.
 - `__tests__/unit` and `__tests__/integration`: tests.
