@@ -3,6 +3,7 @@ import joi from 'joi';
 import { MYFIN } from '../consts.js';
 import APIError from '../errorHandling/apiError.js';
 import InvestAssetService from '../services/investAssetService.js';
+import MarketValuationService from '../services/marketValuationService.js';
 import Logger from '../utils/Logger.js';
 import CommonsController from './commonsController.js';
 
@@ -10,7 +11,7 @@ const getAllAssetsForUser = async (req: Request, res: Response, next: NextFuncti
   try {
     const sessionData = await CommonsController.checkAuthSessionValidity(req);
     const data = await InvestAssetService.getAllAssetsForUser(sessionData.userId);
-    res.json(data);
+    res.json(await MarketValuationService.withPriceWarnings(data));
   } catch (err) {
     Logger.addLog(err);
     next(err || APIError.internalServerError());
@@ -25,14 +26,30 @@ const createAssetSchema = joi.object({
     .required(),
   ticker: joi.string().required(),
   broker: joi.string().required(),
-  valuation_mode: joi.string().valid('manual', 'cash').optional().default('manual'),
+  valuation_mode: joi.string().valid('manual', 'cash', 'price').optional().default('manual'),
+  price_symbol: joi.string().trim().max(32).optional().allow(null, ''),
 });
 
+/**
+ * For an asset that follows a market price: checks the symbol and returns the columns to save.
+ * Nothing for other modes, so saving a manual or cash-like asset never calls the provider.
+ */
 const createAsset = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const sessionData = await CommonsController.checkAuthSessionValidity(req);
-    const input = await createAssetSchema.validateAsync(req.body);
-    await InvestAssetService.createAsset(sessionData.userId, input);
+    const { price_symbol: _symbol, ...input } = await createAssetSchema.validateAsync(req.body);
+    const priceData = await MarketValuationService.resolveLink(
+      sessionData.userId,
+      { ...input, price_symbol: _symbol },
+      null
+    );
+    const created = await InvestAssetService.createAsset(sessionData.userId, {
+      ...input,
+      ...priceData.data,
+    });
+    if (priceData.relinked) {
+      await MarketValuationService.afterLink(created.asset_id);
+    }
     res.json('New account added!');
   } catch (err) {
     Logger.addLog(err);
@@ -48,18 +65,29 @@ const updateAssetSchema = joi.object({
     .required(),
   ticker: joi.string().optional().default(''),
   broker: joi.string().optional().default(''),
-  valuation_mode: joi.string().valid('manual', 'cash').optional(),
+  valuation_mode: joi.string().valid('manual', 'cash', 'price').optional(),
+  price_symbol: joi.string().trim().max(32).optional().allow(null, ''),
 });
 
 const updateAsset = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const sessionData = await CommonsController.checkAuthSessionValidity(req);
-    const input = await updateAssetSchema.validateAsync(req.body);
-    const assetId = req.params.id;
+    const { price_symbol: symbol, ...input } = await updateAssetSchema.validateAsync(req.body);
+    const assetId = BigInt(req.params.id as string);
+    const previous = await InvestAssetService.getPriceLink(sessionData.userId, assetId);
+    const priceData = await MarketValuationService.resolveLink(
+      sessionData.userId,
+      { ...input, price_symbol: symbol },
+      previous
+    );
     await InvestAssetService.updateAsset(sessionData.userId, {
       assetId: assetId,
       ...input,
+      ...priceData.data,
     });
+    if (priceData.relinked) {
+      await MarketValuationService.afterLink(assetId);
+    }
     res.json('Account updated!');
   } catch (err) {
     Logger.addLog(err);
@@ -157,13 +185,99 @@ const useCalculatedValue = async (req: Request, res: Response, next: NextFunctio
       month: req.params.month,
       year: req.params.year,
     });
-    await InvestAssetService.useCalculatedValue(
-      sessionData.userId,
-      BigInt(req.params.id as string),
-      month,
-      year
-    );
+    const assetId = BigInt(req.params.id as string);
+    const link = await InvestAssetService.getPriceLink(sessionData.userId, assetId);
+    if (link.valuation_mode === 'price') {
+      await MarketValuationService.useMarketValue(sessionData.userId, assetId, month, year);
+    } else {
+      await InvestAssetService.useCalculatedValue(sessionData.userId, assetId, month, year);
+    }
     res.json('Calculated value restored.');
+  } catch (err) {
+    Logger.addLog(err);
+    next(err || APIError.internalServerError());
+  }
+};
+
+const getMarketStatus = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    await CommonsController.checkAuthSessionValidity(req);
+    res.json({ enabled: MarketValuationService.isEnabled(), provider: 'yahoo' });
+  } catch (err) {
+    Logger.addLog(err);
+    next(err || APIError.internalServerError());
+  }
+};
+
+const marketSearchSchema = joi.object({
+  q: joi.string().trim().min(1).max(64).required(),
+});
+
+const searchMarketSymbols = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    await CommonsController.checkAuthSessionValidity(req);
+    const { q } = await marketSearchSchema.validateAsync({ q: req.query.q });
+    res.json(await MarketValuationService.search(q));
+  } catch (err) {
+    Logger.addLog(err);
+    next(err || APIError.internalServerError());
+  }
+};
+
+const marketQuoteSchema = joi.object({
+  symbol: joi.string().trim().min(1).max(32).required(),
+});
+
+const getMarketQuote = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const sessionData = await CommonsController.checkAuthSessionValidity(req);
+    const { symbol } = await marketQuoteSchema.validateAsync({ symbol: req.query.symbol });
+    res.json(await MarketValuationService.getQuoteForUser(sessionData.userId, symbol));
+  } catch (err) {
+    Logger.addLog(err);
+    next(err || APIError.internalServerError());
+  }
+};
+
+const getMarketValuationPreview = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const sessionData = await CommonsController.checkAuthSessionValidity(req);
+    const input = await cashValuationSchema.validateAsync(req.body ?? {});
+    res.json(
+      await MarketValuationService.getPreview(
+        sessionData.userId,
+        BigInt(req.params.id as string),
+        input.replace_typed
+      )
+    );
+  } catch (err) {
+    Logger.addLog(err);
+    next(err || APIError.internalServerError());
+  }
+};
+
+const applyMarketValuation = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const sessionData = await CommonsController.checkAuthSessionValidity(req);
+    const input = await cashValuationSchema.validateAsync(req.body ?? {});
+    res.json(
+      await MarketValuationService.apply(
+        sessionData.userId,
+        BigInt(req.params.id as string),
+        input.replace_typed
+      )
+    );
+  } catch (err) {
+    Logger.addLog(err);
+    next(err || APIError.internalServerError());
+  }
+};
+
+const dismissMarketSplit = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const sessionData = await CommonsController.checkAuthSessionValidity(req);
+    await MarketValuationService.dismissSplit(sessionData.userId, BigInt(req.params.id as string));
+    res.json('Split warning dismissed.');
   } catch (err) {
     Logger.addLog(err);
     next(err || APIError.internalServerError());
@@ -225,6 +339,12 @@ export default {
   getCashValuationPreview,
   applyCashValuation,
   useCalculatedValue,
+  getMarketStatus,
+  searchMarketSymbols,
+  getMarketQuote,
+  getMarketValuationPreview,
+  applyMarketValuation,
+  dismissMarketSplit,
   getAssetStatsForUser,
   getAllAssetsSummaryForUser,
   recalculateAllAssetsForUser,

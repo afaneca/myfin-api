@@ -19,6 +19,7 @@ import {
   type ExistingValuation,
   type ValuationSource,
   calculateCashValuation,
+  isComputedValuationMode,
 } from '../utils/cashValuation.js';
 import ConvertUtils from '../utils/convertUtils.js';
 import { UNIT_EPSILON, calculateHoldings, getUnitChange } from '../utils/investmentFifo.js';
@@ -53,6 +54,10 @@ export type InvestAssetWithCalculatedAmounts = CalculatedAssetAmounts & {
   units?: number | Prisma.Decimal;
   broker?: string;
   valuation_mode?: AssetValuationMode;
+  price_symbol?: string | null;
+  price_currency?: string | null;
+  price_status?: string | null;
+  price_synced_at?: number | null;
   return_metrics?: AssetReturnMetrics;
 };
 
@@ -106,6 +111,8 @@ interface CalculatedAssetStats {
 
 interface MonthlySnapshot {
   observed_units?: number | null;
+  /** The market close behind the month's value, for market-priced assets. */
+  price_used?: number | null;
   month: number;
   year: number;
   units: number;
@@ -196,6 +203,22 @@ interface Asset {
   type: string;
   broker: string;
   valuation_mode?: AssetValuationMode;
+  price_symbol?: string;
+  price_currency?: string;
+  price_status?: string;
+  price_synced_at?: number;
+  price_linked_at?: number | bigint;
+}
+
+/** A month to write: what the cash-like and market valuations have in common. */
+export interface ComputedValuationMonth {
+  month: number;
+  year: number;
+  current_value: number | null;
+  current_source: ValuationSource | null;
+  computed_value: number;
+  result: 'add' | 'replace' | 'keep';
+  price_used?: number | null;
 }
 
 interface CashValuationPreview {
@@ -338,12 +361,12 @@ class InvestAssetService {
     const snapshots = allSnapshots.filter((item) => String(item.asset_id) === String(assetId));
     const snapshot = snapshots.at(-1);
     const valuationMode = (asset.valuation_mode ?? 'manual') as AssetValuationMode;
-    // A cash-like asset is valued from its transactions, so its computed months count as valuations too.
+    // Cash-like and market-priced assets are valued by MyFin, so computed months count as valuations too.
     const observed = snapshots
       .filter(
         (item) =>
           item.valuation_source === 'observed' ||
-          (valuationMode === 'cash' && item.valuation_source === 'auto')
+          (isComputedValuationMode(valuationMode) && item.valuation_source === 'auto')
       )
       .at(-1);
     const investedValue = Number(snapshot?.invested_amount ?? 0);
@@ -410,6 +433,11 @@ class InvestAssetService {
       units: asset.units as number,
       broker: asset.broker,
       valuation_mode: valuationMode,
+      price_symbol: (asset.price_symbol as string | null | undefined) ?? null,
+      price_currency: (asset.price_currency as string | null | undefined) ?? null,
+      price_status: (asset.price_status as string | null | undefined) ?? null,
+      price_synced_at:
+        asset.price_synced_at == null ? null : Number(asset.price_synced_at as bigint | number),
       ...calculateHoldings(assetTransactions, currentValue),
       net_cash_invested: Number((flows.totalNetFlows - flows.totalIncome).toFixed(2)),
       mixed_transaction_count: mixed,
@@ -641,6 +669,11 @@ class InvestAssetService {
         type: asset.type,
         broker: asset.broker,
         valuation_mode: asset.valuation_mode ?? 'manual',
+        price_symbol: asset.price_symbol,
+        price_currency: asset.price_currency,
+        price_status: asset.price_status,
+        price_synced_at: asset.price_synced_at,
+        price_linked_at: asset.price_linked_at,
         created_at: DateTimeUtils.getCurrentUnixTimestamp(),
         updated_at: DateTimeUtils.getCurrentUnixTimestamp(),
         users_user_id: userId,
@@ -661,9 +694,24 @@ class InvestAssetService {
         type: asset.type,
         broker: asset.broker,
         valuation_mode: asset.valuation_mode,
+        price_symbol: asset.price_symbol,
+        price_currency: asset.price_currency,
+        price_status: asset.price_status,
+        price_synced_at: asset.price_synced_at,
+        price_linked_at: asset.price_linked_at,
         updated_at: DateTimeUtils.getCurrentUnixTimestamp(),
       },
     });
+  }
+
+  /** The valuation mode and market link of a user's asset. Not the user's asset: notAuthorized. */
+  static async getPriceLink(userId: bigint, assetId: bigint, dbClient = prisma) {
+    const asset = await dbClient.invest_assets.findFirst({
+      where: { users_user_id: userId, asset_id: assetId },
+      select: { valuation_mode: true, price_symbol: true, price_linked_at: true },
+    });
+    if (!asset) throw APIError.notAuthorized();
+    return asset;
   }
 
   static async doesAssetBelongToUser(userId: bigint, assetId: bigint, dbClient = prisma) {
@@ -686,7 +734,9 @@ class InvestAssetService {
     newValue: number,
     valuationSource: 'observed' | 'carried' | 'auto',
     dbClient = prisma,
-    replaceTyped = false
+    replaceTyped = false,
+    /** The market close behind the value. Stored even on typed months, which keep their value. */
+    priceUsed: number | null = null
   ) {
     // Typed values (observed, legacy) win over computed ones: 'auto' only replaces them when asked to.
     // Carried and observed writes keep their original behaviour, so manual assets are unaffected.
@@ -701,7 +751,7 @@ class InvestAssetService {
     return dbClient.$queryRaw`INSERT INTO invest_asset_evo_snapshot (month, year, units, invested_amount, current_value,
                                                                        invest_assets_asset_id, created_at, updated_at,
                                                                        withdrawn_amount, income_amount, cost_amount,
-                                                                       valuation_source, observed_units)
+                                                                       valuation_source, observed_units, price_used)
                                 VALUES (${month}, ${year}, ${latestSnapshot?.units ?? units}, ${
                                   latestSnapshot?.invested_amount ?? 0
                                 },
@@ -719,12 +769,13 @@ class InvestAssetService {
                                         },
                                         ${latestSnapshot?.income_amount ?? 0},
                                         ${latestSnapshot?.cost_amount ?? 0},
-                                        ${valuationSource}, ${valuationSource === 'observed' ? (latestSnapshot?.units ?? units) : null})
+                                        ${valuationSource}, ${valuationSource === 'observed' ? (latestSnapshot?.units ?? units) : null}, ${priceUsed})
                                 ON DUPLICATE KEY UPDATE current_value = IF(${keepsTyped} AND valuation_source IN ('observed', 'legacy'), current_value, ${ConvertUtils.convertFloatToBigInteger(
                                   newValue
                                 )}),
                                                         observed_units = IF(${valuationSource} = 'observed', units, IF(${isAuto} AND NOT (${keepsTyped} AND valuation_source IN ('observed', 'legacy')), NULL, observed_units)),
                                                         valuation_source = IF(${keepsTyped} AND valuation_source IN ('observed', 'legacy'), valuation_source, IF(valuation_source = 'observed' AND ${valuationSource} = 'carried', valuation_source, ${valuationSource})),
+                                                        price_used = IF(${priceUsed} IS NULL, price_used, ${priceUsed}),
                                                         updated_at    = ${DateTimeUtils.getCurrentUnixTimestamp()}`;
   }
 
@@ -915,13 +966,13 @@ class InvestAssetService {
   }
 
   /**
-   * Writes the computed months of a cash-like asset, through performUpdateAssetValue so typed
-   * values are only replaced when replaceTyped is set. Months after the current one that already
-   * exist (the buffer) carry the latest value. Returns how many months were written.
+   * Writes the computed months of a cash-like or market-priced asset, through performUpdateAssetValue
+   * so typed values are only replaced when replaceTyped is set. Months after the current one that
+   * already exist (the buffer) carry the latest value. Returns how many months were written.
    */
-  private static async writeCashValuation(
+  static async writeComputedValuation(
     assetId: bigint,
-    months: CashValuationMonth[],
+    months: ComputedValuationMonth[],
     {
       replaceTyped = false,
       onlyChanged = false,
@@ -955,7 +1006,8 @@ class InvestAssetService {
         month.computed_value,
         'auto',
         dbClient,
-        replaceTyped
+        replaceTyped,
+        month.price_used ?? null
       );
       written++;
       if (month.result === 'add') added = true;
@@ -993,7 +1045,7 @@ class InvestAssetService {
     return written;
   }
 
-  private static async rebuildSnapshotAmounts(assetId: bigint, dbClient = prisma) {
+  static async rebuildSnapshotAmounts(assetId: bigint, dbClient = prisma) {
     return InvestAssetService.rewriteSnapshotsAfterMonth(
       assetId,
       0,
@@ -1039,7 +1091,7 @@ class InvestAssetService {
           replaceTyped,
           prismaTx
         );
-        const written = await InvestAssetService.writeCashValuation(
+        const written = await InvestAssetService.writeComputedValuation(
           assetId,
           preview.months,
           { replaceTyped },
@@ -1160,7 +1212,7 @@ class InvestAssetService {
         getMonthIndex(month.year, month.month) >= firstActivityMonthIndex ||
         month.current_source === 'auto'
     );
-    return InvestAssetService.writeCashValuation(
+    return InvestAssetService.writeComputedValuation(
       assetId,
       months,
       { onlyChanged: true, firstActivityMonthIndex },
@@ -1213,6 +1265,7 @@ class InvestAssetService {
                                 broker                  as 'asset_broker',
                                 invest_asset_evo_snapshot.valuation_source,
                                 invest_asset_evo_snapshot.observed_units,
+                                invest_asset_evo_snapshot.price_used,
                                 invest_assets.created_at as 'asset_created_at',
                                 first_transaction.first_transaction_timestamp
                          FROM invest_asset_evo_snapshot
@@ -1282,6 +1335,7 @@ class InvestAssetService {
 
       return {
         ...snapshot,
+        price_used: snapshot.price_used == null ? null : Number(snapshot.price_used),
         valuation_source: snapshot.valuation_source ?? 'legacy',
         validation_status: validationStatus,
         validation_reasons: reasons,
@@ -1884,6 +1938,7 @@ class InvestAssetService {
           ticker: true,
           type: true,
           valuation_mode: true,
+          price_symbol: true,
         },
       });
     }, dbClient);

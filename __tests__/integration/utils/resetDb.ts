@@ -28,5 +28,7 @@ export default async () => {
     prisma.accounts.deleteMany(),
     prisma.otp_codes.deleteMany(),
     prisma.users.deleteMany(),
+    prisma.market_prices.deleteMany(),
+    prisma.market_splits.deleteMany(),
   ]);
 };
