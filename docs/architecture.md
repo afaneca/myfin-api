@@ -9,7 +9,7 @@ How the API is put together, and the rules and decisions that apply everywhere. 
 - **Services** (`src/services`): all domain logic and database access. Most work runs inside `performDatabaseRequest` (`src/config/prisma.ts`), which opens a Prisma transaction or joins the one passed in as `dbClient`. Pass `dbClient` down so one request stays in one transaction.
 - **Database**: MySQL or MariaDB through Prisma 7 and `@prisma/adapter-mariadb`. The schema is `prisma/schema.prisma`; every change is a migration in `prisma/migrations`. Some queries use raw SQL (`$queryRaw`).
 - **OpenAPI**: `src/docs/openApi.ts` builds the document at runtime from the route list and each controller's joi schemas, and serves it at `/docs.json`. Hand-written descriptions sit in the same file. After a route change, check `/docs.json` and add a description when the generated one isn't enough, because the Android app checks its API code against this document.
-- **MCP server** (`src/mcp`): exposes MyFin to AI assistants, with its own OAuth flow (`src/mcp/oauth`). Tools call the same services as the HTTP routes.
+- **MCP server** (`src/mcp`): exposes MyFin to AI assistants, with its own OAuth flow (`src/mcp/oauth`). Tools mostly run the REST controllers in-process, see [`features/mcp.md`](features/mcp.md).
 - **Localization**: `src/locales/<locale>.json`, picked per request from the client's language by `src/middlewares/i18n.ts`. Every file in the folder gets the same keys.
 - **Tests**: `__tests__/unit` (Vitest, no database) and `__tests__/integration` (Vitest against a MySQL container started by `npm run test:integration`).
 

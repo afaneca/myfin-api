@@ -7,6 +7,8 @@ Guidance for anyone working on this repository, including AI coding agents. MyFi
 - [`docs/architecture.md`](docs/architecture.md): before changing code you haven't worked on yet. It maps the folders and has the app-wide rules (raw SQL numbers, dates, sessions, OpenAPI, locales).
 - [`docs/features/account-balances.md`](docs/features/account-balances.md): before touching transactions, accounts, imports or anything that changes a balance.
 - [`docs/features/investments.md`](docs/features/investments.md): before touching investment assets, their transactions, values, market prices, returns or reports.
+- [`docs/features/year-planner.md`](docs/features/year-planner.md): before touching the Year planner (margins, surplus routes, moves) or the monthly budget figures it reads.
+- [`docs/features/mcp.md`](docs/features/mcp.md): before touching the MCP server, its tools or its OAuth flow, or a REST route that MCP tools call.
 - [`docs/development.md`](docs/development.md): to set up, run the server or the sandbox, or for branch, pull request and release details.
 
 ## Rules that always apply
