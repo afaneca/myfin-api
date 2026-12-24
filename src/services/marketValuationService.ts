@@ -144,6 +144,38 @@ const getLinkData = (
   };
 };
 
+/**
+ * The market link columns to save. An asset that already follows the same symbol keeps its link
+ * without asking the provider again, so it can still be edited while the provider is down or
+ * market prices are turned off. `relinked` says whether prices must be fetched for it.
+ */
+const resolveLink = async (
+  userId: bigint,
+  input: { valuation_mode?: string; price_symbol?: string | null; type: string },
+  previous: {
+    valuation_mode?: string | null;
+    price_symbol?: string | null;
+    price_linked_at?: bigint | null;
+  } | null
+) => {
+  if (input.valuation_mode !== 'price') return { relinked: false, data: {} };
+  const symbol = input.price_symbol || previous?.price_symbol;
+  if (!symbol) {
+    throw APIError.badRequest('Pick a market symbol for this asset.', 'symbol_required');
+  }
+  if (previous?.valuation_mode === 'price' && previous.price_symbol === symbol) {
+    if (!isPriceEligibleType(input.type)) {
+      throw APIError.notAcceptable(
+        'Only ETFs, stocks, crypto, index funds and investment funds can follow a market price.',
+        'type_not_eligible'
+      );
+    }
+    return { relinked: false, data: {} };
+  }
+  const quote = await validateLink(userId, symbol, input.type);
+  return { relinked: true, data: getLinkData(quote, previous) };
+};
+
 const getValuationData = async (assetId: bigint, dbClient = prisma) => {
   const transactions = (
     await InvestAssetService.getAllTransactionsForAssetBetweenDates(
@@ -591,6 +623,7 @@ export default {
   getQuoteForUser,
   validateLink,
   getLinkData,
+  resolveLink,
   ensureAssetHistory,
   afterLink,
   recalculateFrom,

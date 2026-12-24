@@ -167,6 +167,42 @@ describe('Market price valuation', () => {
     ).rejects.toMatchObject({ rationale: 'market_disabled' });
   });
 
+  test('a linked asset can be edited while the provider is down or prices are off', async () => {
+    await linkToSymbol('TEST.DE');
+    const previous = await InvestAssetService.getPriceLink(user.user_id, assetId);
+    provider.missing.add('TEST.DE');
+
+    const sameSymbol = { valuation_mode: 'price', type: MYFIN.INVEST.ASSET_TYPE.ETF };
+    expect(await MarketValuationService.resolveLink(user.user_id, sameSymbol, previous)).toEqual({
+      relinked: false,
+      data: {},
+    });
+    process.env.MARKET_DATA_ENABLED = 'false';
+    expect(
+      await MarketValuationService.resolveLink(
+        user.user_id,
+        { ...sameSymbol, price_symbol: 'TEST.DE' },
+        previous
+      )
+    ).toEqual({ relinked: false, data: {} });
+
+    // A new symbol, or a type that can't follow a price, is still checked.
+    await expect(
+      MarketValuationService.resolveLink(
+        user.user_id,
+        { ...sameSymbol, price_symbol: 'OTHER.DE' },
+        previous
+      )
+    ).rejects.toMatchObject({ rationale: 'market_disabled' });
+    await expect(
+      MarketValuationService.resolveLink(
+        user.user_id,
+        { ...sameSymbol, type: MYFIN.INVEST.ASSET_TYPE.FIXED_INCOME },
+        previous
+      )
+    ).rejects.toMatchObject({ rationale: 'type_not_eligible' });
+  });
+
   test('linking stores the prices once and values the current month only', async () => {
     await linkToSymbol('TEST.DE');
 

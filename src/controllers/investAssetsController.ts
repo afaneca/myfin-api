@@ -34,34 +34,20 @@ const createAssetSchema = joi.object({
  * For an asset that follows a market price: checks the symbol and returns the columns to save.
  * Nothing for other modes, so saving a manual or cash-like asset never calls the provider.
  */
-const getPriceLinkData = async (
-  userId: bigint,
-  input: { valuation_mode?: string; price_symbol?: string | null; type: string },
-  previous: { price_symbol?: string | null; price_linked_at?: bigint | null } | null
-) => {
-  if (input.valuation_mode !== 'price') return {};
-  const symbol = input.price_symbol || previous?.price_symbol;
-  if (!symbol) {
-    throw APIError.badRequest('Pick a market symbol for this asset.', 'symbol_required');
-  }
-  const quote = await MarketValuationService.validateLink(userId, symbol, input.type);
-  return MarketValuationService.getLinkData(quote, previous);
-};
-
 const createAsset = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const sessionData = await CommonsController.checkAuthSessionValidity(req);
     const { price_symbol: _symbol, ...input } = await createAssetSchema.validateAsync(req.body);
-    const priceData = await getPriceLinkData(
+    const priceData = await MarketValuationService.resolveLink(
       sessionData.userId,
       { ...input, price_symbol: _symbol },
       null
     );
     const created = await InvestAssetService.createAsset(sessionData.userId, {
       ...input,
-      ...priceData,
+      ...priceData.data,
     });
-    if (input.valuation_mode === 'price') {
+    if (priceData.relinked) {
       await MarketValuationService.afterLink(created.asset_id);
     }
     res.json('New account added!');
@@ -89,7 +75,7 @@ const updateAsset = async (req: Request, res: Response, next: NextFunction) => {
     const { price_symbol: symbol, ...input } = await updateAssetSchema.validateAsync(req.body);
     const assetId = BigInt(req.params.id as string);
     const previous = await InvestAssetService.getPriceLink(sessionData.userId, assetId);
-    const priceData = await getPriceLinkData(
+    const priceData = await MarketValuationService.resolveLink(
       sessionData.userId,
       { ...input, price_symbol: symbol },
       previous
@@ -97,9 +83,9 @@ const updateAsset = async (req: Request, res: Response, next: NextFunction) => {
     await InvestAssetService.updateAsset(sessionData.userId, {
       assetId: assetId,
       ...input,
-      ...priceData,
+      ...priceData.data,
     });
-    if (input.valuation_mode === 'price') {
+    if (priceData.relinked) {
       await MarketValuationService.afterLink(assetId);
     }
     res.json('Account updated!');
