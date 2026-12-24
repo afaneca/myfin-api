@@ -62,7 +62,7 @@ const deleteAccount = async (req, res, next) => {
       throw APIError.notAuthorized();
     }
 
-    await AccountService.deleteAccount(account.account_id);
+    await AccountService.deleteAccount(sessionData.userId, account.account_id);
     res.json('Account successfully deleted!');
   } catch (err) {
     Logger.addLog(err);
