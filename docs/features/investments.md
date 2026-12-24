@@ -27,7 +27,7 @@ How the API tracks investment assets, their monthly values and their returns. Co
   - portfolio return: monthly Modified Dietz returns linked together (a time-weighted return), cumulative and annualized,
   - personal return: XIRR on the real cash flows, annualized.
   When a month's data can't be trusted, the result carries `data_issues` (for example `missing_valuation`, `possible_rollover_corruption`, `income_after_large_withdrawal`) so the apps can explain the number or leave it out.
-- The **annual report** (`/invest/reports`) can be filtered by asset. The broker is a field on each asset, so an asset belongs to one broker, and the same fund held at two brokers is two assets with separate FIFO queues. The report matches sells to buys in FIFO order, per asset, (`src/utils/investmentFifo.ts`) to work out realized gains, and separates gains on holdings kept under 365 days, which Portuguese income tax treats differently.
+- The **annual report** (`/invest/reports`) can be filtered by asset. The broker is a field on each asset, so an asset belongs to one broker, and the same fund held at two brokers is two assets with separate FIFO queues. The report matches sells to buys in FIFO order per asset (`src/utils/investmentFifo.ts`) to work out realized gains, and separates gains on holdings kept under 365 days, which Portuguese income tax treats differently.
 
 ## What must always stay true
 
