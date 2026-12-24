@@ -3,7 +3,12 @@ import DateTimeUtils from './DateTimeUtils.js';
 import type { TransactionFlowData } from './ROICalculator.js';
 import { UNIT_EPSILON, compareTransactionsByTime, getUnitChange } from './investmentFifo.js';
 
-export type AssetValuationMode = 'manual' | 'cash';
+export type AssetValuationMode = 'manual' | 'cash' | 'price';
+export const VALUATION_MODES: ReadonlyArray<AssetValuationMode> = ['manual', 'cash', 'price'];
+
+/** Modes where MyFin works out each month's value ('auto' rows) instead of the user typing it. */
+export const isComputedValuationMode = (mode: string | null | undefined) =>
+  mode === 'cash' || mode === 'price';
 export type ValuationSource = 'observed' | 'carried' | 'generated' | 'legacy' | 'auto';
 export type CashValuationResult = 'add' | 'replace' | 'keep';
 

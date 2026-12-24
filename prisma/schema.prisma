@@ -145,6 +145,7 @@ model invest_asset_evo_snapshot {
   fees_taxes             BigInt        @default(0)
   observed_units         Decimal?      @db.Decimal(16, 6)
   valuation_source       String        @default("legacy") @db.VarChar(20)
+  price_used             Decimal?      @db.Decimal(20, 8)
   invest_assets          invest_assets @relation(fields: [invest_assets_asset_id], references: [asset_id], onDelete: NoAction, onUpdate: NoAction, map: "invest_asset_evo_snapshot_invest_assets_asset_id_fk")
 
   @@id([month, year, invest_assets_asset_id])
@@ -163,6 +164,11 @@ model invest_assets {
   updated_at                BigInt?
   users_user_id             BigInt
   valuation_mode            String                      @default("manual") @db.VarChar(20)
+  price_symbol              String?                     @db.VarChar(32)
+  price_currency            String?                     @db.VarChar(8)
+  price_status              String?                     @db.VarChar(20)
+  price_synced_at           BigInt?
+  price_linked_at           BigInt?
   invest_asset_evo_snapshot invest_asset_evo_snapshot[]
   invest_transactions       invest_transactions[]
 
@@ -471,4 +477,29 @@ model mcp_tokens {
   grant              mcp_grants @relation(fields: [grant_id], references: [grant_id], onDelete: Cascade, onUpdate: NoAction, map: "mcp_tokens_grant_id_fk")
 
   @@index([grant_id], map: "mcp_tokens_grant_idx")
+}
+
+/// Daily closing prices from a market data provider, shared by every user (no user data).
+/// Closes are real prices on that day, not adjusted for later splits.
+model market_prices {
+  provider   String  @db.VarChar(20)
+  symbol     String  @db.VarChar(32)
+  date       String  @db.Char(10)
+  close      Decimal @db.Decimal(20, 8)
+  currency   String  @db.VarChar(8)
+  fetched_at BigInt
+
+  @@id([provider, symbol, date])
+}
+
+/// Stock splits reported by a market data provider, shared by every user.
+model market_splits {
+  provider    String  @db.VarChar(20)
+  symbol      String  @db.VarChar(32)
+  date        String  @db.Char(10)
+  numerator   Decimal @db.Decimal(12, 4)
+  denominator Decimal @db.Decimal(12, 4)
+  fetched_at  BigInt
+
+  @@id([provider, symbol, date])
 }

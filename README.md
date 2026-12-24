@@ -102,6 +102,22 @@ variable, so existing installs keep working after an upgrade. Profile then shows
 with a link to the setup guide (with `MCP_ENABLED=false` the section is hidden instead). A URL that is set but
 invalid stops the API from starting.
 
+## Market prices
+
+ETFs, stocks, crypto, index funds and investment funds can be set to **Market price**: their value
+each month is the units held × the month's last closing price on Yahoo Finance. Prices are public,
+so they are stored once per symbol for the whole server (`market_prices`, `market_splits`) and the
+nightly job (22:30 server time) fetches each symbol in use once, about one request a second.
+Only symbols are sent to Yahoo Finance, never user data. Only listings in the user's main
+currency can be picked.
+
+| Env var               | Default | Meaning                                                                    |
+|-----------------------|---------|----------------------------------------------------------------------------|
+| `MARKET_DATA_ENABLED` | `true`  | Set to `false` to turn market prices off for every user: the option is hidden and nothing is fetched. |
+
+The Yahoo requests are all in `src/services/marketData/yahooProvider.ts`. Another source can be
+added by implementing the `MarketDataProvider` interface in `src/services/marketData/types.ts`.
+
 ## Tools
 
 Every connection can use the read tools. The write tools are only offered to connections with full access (the

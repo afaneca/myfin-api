@@ -394,7 +394,16 @@ class BackupManager {
           units: asset.units,
           type: asset.type,
           broker: asset.broker,
-          valuation_mode: asset.valuation_mode === 'cash' ? 'cash' : 'manual',
+          valuation_mode:
+            asset.valuation_mode === 'cash' ||
+            (asset.valuation_mode === 'price' && asset.price_symbol)
+              ? asset.valuation_mode
+              : 'manual',
+          price_symbol: asset.price_symbol ?? null,
+          price_currency: asset.price_currency ?? null,
+          price_status: asset.price_status ?? null,
+          price_synced_at: asset.price_synced_at ?? null,
+          price_linked_at: asset.price_linked_at ?? null,
           created_at: asset.created_at,
           updated_at: asset.updated_at,
           users_user_id: userId,
@@ -595,6 +604,7 @@ class BackupManager {
           cost_amount: snapshot.cost_amount ?? 0,
           fees_taxes: snapshot.fees_taxes ?? 0,
           observed_units: snapshot.observed_units ?? null,
+          price_used: snapshot.price_used ?? null,
           // Older backups have no source: their values count as typed, as before.
           valuation_source: RESTORABLE_VALUATION_SOURCES.includes(snapshot.valuation_source)
             ? snapshot.valuation_source

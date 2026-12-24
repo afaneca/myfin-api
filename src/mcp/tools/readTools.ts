@@ -602,6 +602,9 @@ const getInvestments = defineTool({
           units: snap ? amount(snap.units) : null,
           // Cash-like assets get their value from their transactions; values entered by hand still win.
           value_from_transactions: asset.valuation_mode === 'cash' || undefined,
+          // Market-priced assets: units held × the month's closing price of this symbol.
+          market_price_symbol:
+            asset.valuation_mode === 'price' ? asset.price_symbol || undefined : undefined,
         };
       }),
       distribution_by_type: (stats?.current_value_distribution ?? []).map((row: Json) => ({

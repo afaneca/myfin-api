@@ -5,6 +5,7 @@ import type { invest_transactions_type } from '../generated/prisma/client.js';
 import DateTimeUtils from '../utils/DateTimeUtils.js';
 import ConvertUtils from '../utils/convertUtils.js';
 import InvestAssetService from './investAssetService.js';
+import MarketValuationService from './marketValuationService.js';
 
 const getAllTransactionsForUser = async (userId: bigint, dbClient = prisma) =>
   dbClient.$queryRaw`SELECT transaction_id, date_timestamp, invest_transactions.type as 'trx_type', invest_assets.type as 'asset_type', note, (total_price/100) as 'total_price', invest_transactions.units, invest_assets_asset_id, name, ticker, broker, invest_assets.asset_id, (fees_taxes_amount / 100) as 'fees_taxes_amount', fees_taxes_units
@@ -169,11 +170,14 @@ const updateTransaction = async (
     // The trx moved to another asset, so the original asset must drop it from its old date onwards
     await recalculateAssetSnapshotsFrom(oldAssetId, oldDateTimestamp);
     await recalculateAssetSnapshotsFrom(assetId, dateTimestamp);
+    await MarketValuationService.afterTransactionChange(oldAssetId, oldDateTimestamp);
+    await MarketValuationService.afterTransactionChange(assetId, dateTimestamp);
   } else {
     // Recalculate snapshot from the earlier of the old and new dates, so a trx moved
     // to a later date is removed from the months it no longer belongs to
     const fromTimestamp = dateTimestamp < oldDateTimestamp ? dateTimestamp : oldDateTimestamp;
     await recalculateAssetSnapshotsFrom(assetId, fromTimestamp);
+    await MarketValuationService.afterTransactionChange(assetId, fromTimestamp);
   }
 };
 
@@ -185,6 +189,7 @@ const recalculateAssetSnapshotsFrom = async (assetId: bigint, fromTimestamp: big
     prisma
   );
   await InvestAssetService.recalculateCashValuationFrom(assetId, fromTimestamp, prisma);
+  await MarketValuationService.recalculateFrom(assetId, fromTimestamp, prisma);
 
   await prisma.invest_assets.update({
     where: {
@@ -197,6 +202,36 @@ const recalculateAssetSnapshotsFrom = async (assetId: bigint, fromTimestamp: big
 };
 
 const createTransaction = async (
+  userId: bigint,
+  assetId: bigint,
+  dateTimestamp: bigint,
+  note: string,
+  totalPrice: number,
+  units: number,
+  feesAmount: number,
+  feesUnits: number,
+  type: invest_transactions_type,
+  dbClient = undefined
+) => {
+  await createTransactionInDb(
+    userId,
+    assetId,
+    dateTimestamp,
+    note,
+    totalPrice,
+    units,
+    feesAmount,
+    feesUnits,
+    type,
+    dbClient
+  );
+  // Only outside a caller's own database transaction: this may fetch missing prices.
+  if (dbClient === undefined) {
+    await MarketValuationService.afterTransactionChange(assetId, dateTimestamp);
+  }
+};
+
+const createTransactionInDb = async (
   userId: bigint,
   assetId: bigint,
   dateTimestamp: bigint,
@@ -238,6 +273,7 @@ const createTransaction = async (
       prismaTx
     );
     await InvestAssetService.recalculateCashValuationFrom(assetId, dateTimestamp, prismaTx);
+    await MarketValuationService.recalculateFrom(assetId, dateTimestamp, prismaTx);
     //Logger.addLog(`Latest snapshot: ${JSON.stringify(latestSnapshot)}`);
     await prismaTx.invest_assets.update({
       where: {
@@ -276,6 +312,15 @@ const deleteTransaction = async (userId: bigint, trxId: bigint, dbClient = undef
     transaction.invest_assets_asset_id,
     transaction.date_timestamp,
     prisma
+  );
+  await MarketValuationService.recalculateFrom(
+    transaction.invest_assets_asset_id,
+    transaction.date_timestamp,
+    prisma
+  );
+  await MarketValuationService.afterTransactionChange(
+    transaction.invest_assets_asset_id,
+    transaction.date_timestamp
   );
   //Logger.addLog(`Latest snapshot: ${JSON.stringify(latestSnapshot)}`);
   await prisma.invest_assets.update({
