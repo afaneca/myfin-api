@@ -259,6 +259,17 @@ describe('Market price valuation', () => {
     expect(provider.historyCalls).toHaveLength(1);
   });
 
+  test("a buy this month updates this month's value right away from the stored price", async () => {
+    await linkToSymbol('TEST.DE');
+    expect((await valuesByMonth())[6]).toEqual([720, 'auto']);
+
+    await addTrx(day(2026, 6, 15), 'B', 120, 2);
+
+    // 14 units × 60, with no new request to the provider.
+    expect((await valuesByMonth())[6]).toEqual([840, 'auto']);
+    expect(provider.historyCalls).toHaveLength(1);
+  });
+
   test('a late transaction values the months again from stored prices', async () => {
     await linkToSymbol('TEST.DE');
     await MarketValuationService.apply(user.user_id, assetId);
