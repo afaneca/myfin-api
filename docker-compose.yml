@@ -54,6 +54,9 @@ services:
       - MCP_ENABLED=true
       - MCP_PUBLIC_URL=http://localhost:8081
       - MYFIN_WEB_URL=http://localhost:5173
+      # Market prices for "Market price" assets, from Yahoo Finance once a night (see README).
+      # Set to false to stop fetching market prices (e.g. offline instances).
+      - MARKET_DATA_ENABLED=true
     depends_on:
       db:
         condition: service_healthy
