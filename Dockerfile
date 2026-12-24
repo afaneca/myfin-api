@@ -20,7 +20,7 @@ RUN npm run build && \
 # Production stage
 FROM node:22.24.0-alpine
 
-ARG VERSION="5.7.0"
+ARG VERSION="5.8.0"
 
 # Add metadata
 LABEL maintainer="José Valdiviesso <me@zmiguel.me>"
