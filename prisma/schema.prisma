@@ -336,6 +336,8 @@ model goals {
   amount           BigInt
   due_date         BigInt?
   is_archived      Boolean            @default(false)
+  icon_key         String?            @db.VarChar(45)
+  color_gradient   String?            @db.VarChar(45)
   created_at       BigInt
   updated_at       BigInt?
   users_user_id    BigInt

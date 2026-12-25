@@ -458,6 +458,8 @@ const createMockGoals = async (userId: bigint, dbClient = undefined) =>
           amount: 5000_00,
           description: "Wine ain't cheap!",
           priority: 1,
+          icon_key: 'travel',
+          color_gradient: 'teal-color',
           funding_accounts: [
             {
               account_id: ACCOUNT_SAVINGS1_ID,
