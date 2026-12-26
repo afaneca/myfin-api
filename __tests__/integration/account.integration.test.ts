@@ -30,7 +30,7 @@ describe('Account tests', () => {
       user.user_id
     );
 
-    const accounts = await AccountService.getAccountsForUserWithAmounts(user.user_id, false);
+    const accounts = await AccountService.getAllAccountsForUserWithAmounts(user.user_id, false);
     expect(accounts).not.toBeNull();
     expect((accounts as Array<any>).length).toBe(1);
 

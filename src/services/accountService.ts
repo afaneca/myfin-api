@@ -91,22 +91,6 @@ class AccountService {
     });
   }
 
-  static async getAccountsForUserWithAmounts(userId: bigint, onlyActive = false) {
-    const onlyActiveExcerpt = onlyActive ? `AND a.status = ${MYFIN.ACCOUNT_STATUS.ACTIVE}` : '';
-
-    return prisma.$queryRaw`SELECT a.account_id,
-                                   a.name,
-                                   a.type,
-                                   a.description,
-                                   a.status,
-                                   a.color_gradient,
-                                   a.exclude_from_budgets,
-                                   (a.current_balance / 100) as 'balance', a.users_user_id
-                            FROM accounts a
-                            WHERE users_user_id = ${userId} || ${onlyActiveExcerpt}
-                            ORDER BY abs(balance) DESC, case when a.status = ${MYFIN.TRX_TYPES.EXPENSE} then 1 else 0 end`;
-  }
-
   static async doesAccountBelongToUser(userId: bigint, accountId: bigint, dbClient = prisma) {
     const result = await dbClient.accounts.findUnique({
       where: {

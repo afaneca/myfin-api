@@ -480,7 +480,7 @@ describe('User tests', () => {
       expect(finalCounters.nr_of_trx).toBe(17n);
 
       // Check account balances are correct
-      const balances = (await AccountService.getAccountsForUserWithAmounts(user.user_id)) as {
+      const balances = (await AccountService.getAllAccountsForUserWithAmounts(user.user_id)) as {
         name: string;
         balance: number;
       }[];
@@ -598,7 +598,7 @@ describe('User tests', () => {
       expect(finalCounters.nr_of_trx).toBe(17n);
 
       // Check account balances are correct
-      const balances = (await AccountService.getAccountsForUserWithAmounts(user.user_id)) as {
+      const balances = (await AccountService.getAllAccountsForUserWithAmounts(user.user_id)) as {
         name: string;
         balance: number;
       }[];
