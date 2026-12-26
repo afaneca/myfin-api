@@ -32,10 +32,6 @@ if (!process.env.LOGGING?.trim()) {
   process.env.LOGGING = 'false';
 }
 
-if (!process.env.BYPASS_SESSION_CHECK?.trim()) {
-  process.env.BYPASS_SESSION_CHECK = 'false';
-}
-
 if (!process.env.ENABLE_USER_SIGNUP?.trim()) {
   process.env.ENABLE_USER_SIGNUP = 'true';
 }
