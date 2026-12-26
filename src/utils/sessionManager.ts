@@ -56,6 +56,16 @@ const generateNewSessionKeyForUser = async (username: string, mobile = false) =>
   return { sessionkey, trustlimit };
 };
 
+/**
+ * Signs the user out of both web and mobile sessions.
+ */
+const endAllSessionsForUser = async (userId: bigint, dbClient = prisma) => {
+  await dbClient.users.update({
+    where: { user_id: userId },
+    data: { sessionkey: null, sessionkey_mobile: null, trustlimit: 0, trustlimit_mobile: 0 },
+  });
+};
+
 const checkIfSessionKeyIsValid = async (
   key: string,
   username: string,
@@ -79,4 +89,4 @@ const checkIfSessionKeyIsValid = async (
   throw APIError.notAuthorized();
 };
 
-export default { checkIfSessionKeyIsValid, generateNewSessionKeyForUser };
+export default { checkIfSessionKeyIsValid, generateNewSessionKeyForUser, endAllSessionsForUser };

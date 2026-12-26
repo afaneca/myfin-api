@@ -1,15 +1,18 @@
 import { once } from 'node:events';
 import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { prisma } from '../../src/config/prisma.js';
-import { UserErrorCodes } from '../../src/errorHandling/apiError.js';
+import APIError, { UserErrorCodes } from '../../src/errorHandling/apiError.js';
 import { i18n } from '../../src/middlewares/i18n.js';
 import AccountService from '../../src/services/accountService.js';
+import EmailService from '../../src/services/emailService.js';
+import McpAuthService from '../../src/services/mcpAuthService.js';
 import StatsService from '../../src/services/statsService.js';
 import UserService from '../../src/services/userService.js';
+import Logger from '../../src/utils/Logger.js';
 import BackupManager from '../../src/utils/backupManager.js';
 import DemoAccountScheduler from '../../src/utils/demoAccountScheduler.js';
 import DemoDataManager from '../../src/utils/demoDataManager.js';
-import Logger from '../../src/utils/Logger.js';
+import SessionManager from '../../src/utils/sessionManager.js';
 import userBackupMock from './mock/user-backup.mock.json';
 import userBackupHugeVersionMock from './mock/user-backup_999999_major_version.mock.json';
 import { expectThrowErrorCode, expectThrowErrorRationale } from './utils/testUtils.js';
@@ -167,6 +170,11 @@ describe('User tests', () => {
         ).toBe(401);
         // Missing session key
         expect(await getAccountsStatus(baseUrl, { authusername: user.username })).toBe(401);
+        // Unknown or missing username
+        expect(
+          await getAccountsStatus(baseUrl, { authusername: 'nobody', sessionkey: webToken })
+        ).toBe(401);
+        expect(await getAccountsStatus(baseUrl, { sessionkey: webToken })).toBe(401);
         expect(
           await getAccountsStatus(baseUrl, { authusername: user.username, mobile: 'true' })
         ).toBe(401);
@@ -277,10 +285,55 @@ describe('User tests', () => {
       await setDemoFlag(user.user_id, true);
 
       await expectThrowErrorRationale(
-        () => UserService.changeUserPassword(user.user_id, '123', '456', false),
+        () => UserService.changeUserPassword(user.user_id, '123', '456'),
         403,
         UserErrorCodes.DemoPasswordChangeNotAllowed
       );
+    });
+
+    test('Spaces around a new password are ignored, as at login', async () => {
+      const session = await UserService.attemptLogin('demo', '123', false);
+      await withTestServer(async (baseUrl) => {
+        const response = await fetch(`${baseUrl}/users/changePW`, {
+          method: 'PUT',
+          headers: {
+            authusername: 'demo',
+            sessionkey: session.sessionkey as string,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ current_password: ' 123 ', new_password: ' 456 ' }),
+        });
+        await response.text();
+        expect(response.status).toBe(200);
+
+        const login = await fetch(`${baseUrl}/auth`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'demo', password: ' 456 ' }),
+        });
+        await login.text();
+        expect(login.status).toBe(200);
+      });
+      await UserService.attemptLogin('demo', '456', false);
+    });
+
+    test('A restore upload is refused before it is read when the session is not valid', async () => {
+      const session = await UserService.attemptLogin('demo', '123', false);
+      await withTestServer(async (baseUrl) => {
+        const upload = async (sessionkey: string) => {
+          const response = await fetch(`${baseUrl}/user/restore`, {
+            method: 'PUT',
+            headers: { authusername: 'demo', sessionkey, 'Content-Type': 'application/json' },
+            body: '{"not json',
+          });
+          await response.text();
+          return response.status;
+        };
+
+        // The body can't be parsed, so only a check that runs first gives 401
+        expect(await upload('invalid')).toBe(401);
+        expect(await upload(session.sessionkey as string)).not.toBe(401);
+      });
     });
 
     test('Password recovery change should be blocked for demo accounts', async () => {
@@ -302,6 +355,117 @@ describe('User tests', () => {
         403,
         UserErrorCodes.DemoPasswordChangeNotAllowed
       );
+    });
+  });
+
+  test('Changing the password signs out web and mobile sessions', async () => {
+    const isSessionValid = (sessionkey: string, mobile: boolean) =>
+      SessionManager.checkIfSessionKeyIsValid(sessionkey, 'demo', false, mobile).catch(() => false);
+    const web = await UserService.attemptLogin('demo', '123', false);
+    const mobile = await UserService.attemptLogin('demo', '123', true);
+
+    await UserService.changeUserPassword(user.user_id, '123', '456');
+
+    expect(await isSessionValid(web.sessionkey as string, false)).toBe(false);
+    expect(await isSessionValid(mobile.sessionkey_mobile as string, true)).toBe(false);
+    await UserService.attemptLogin('demo', '456', true);
+  });
+
+  describe('password recovery', () => {
+    const requestOtp = async (username = 'demo') => {
+      const sendEmail = vi.spyOn(EmailService, 'sendEmail').mockResolvedValue(true);
+      try {
+        await UserService.sendOtpForRecovery(username, i18n.t);
+        if (!sendEmail.mock.calls.length) return null;
+        const otp = String(sendEmail.mock.calls[0][2]).match(/>(\d{6})</)?.[1];
+        expect(otp).toBeDefined();
+        return otp as string;
+      } finally {
+        sendEmail.mockRestore();
+      }
+    };
+
+    const wrongOtpFor = (otp: string) => (otp === '000000' ? '111111' : '000000');
+
+    const isSessionValid = (sessionkey: string, mobile: boolean) =>
+      SessionManager.checkIfSessionKeyIsValid(sessionkey, 'demo', false, mobile).catch(() => false);
+
+    test('A recovery code works only once', async () => {
+      const otp = await requestOtp();
+      await UserService.setNewPassword('demo', otp, 'new-password');
+
+      await expectThrowErrorCode(() => UserService.setNewPassword('demo', otp, 'other'), 401);
+      await UserService.attemptLogin('demo', 'new-password', false);
+    });
+
+    test('A recovery code stops working after too many wrong tries', async () => {
+      const otp = await requestOtp();
+      for (let i = 0; i < 5; i++) {
+        await expectThrowErrorCode(
+          () => UserService.setNewPassword('demo', wrongOtpFor(otp), 'new-password'),
+          401
+        );
+      }
+
+      await expectThrowErrorCode(
+        () => UserService.setNewPassword('demo', otp, 'new-password'),
+        401
+      );
+      await UserService.attemptLogin('demo', '123', false);
+    });
+
+    test('A recovery code still works after a few wrong tries', async () => {
+      const otp = await requestOtp();
+      for (let i = 0; i < 4; i++) {
+        await expectThrowErrorCode(
+          () => UserService.setNewPassword('demo', wrongOtpFor(otp), 'new-password'),
+          401
+        );
+      }
+
+      await UserService.setNewPassword('demo', otp, 'new-password');
+      await UserService.attemptLogin('demo', 'new-password', false);
+    });
+
+    test('Unknown usernames get the same answers as known ones', async () => {
+      const loginError = (username: string) =>
+        UserService.attemptLogin(username, 'wrong', false).catch((e) => e);
+      const known = await loginError('demo');
+      const unknown = await loginError('nobody');
+      expect(unknown).toBeInstanceOf(APIError);
+      expect([unknown.code, unknown.message]).toEqual([known.code, known.message]);
+
+      expect(await requestOtp('nobody')).toBeNull();
+
+      await expectThrowErrorCode(
+        () => UserService.setNewPassword('nobody', '123456', 'new-password'),
+        401
+      );
+    });
+
+    test('Resetting the password signs out web and mobile sessions', async () => {
+      const web = await UserService.attemptLogin('demo', '123', false);
+      const mobile = await UserService.attemptLogin('demo', '123', true);
+      expect(await isSessionValid(web.sessionkey as string, false)).toBe(true);
+      expect(await isSessionValid(mobile.sessionkey_mobile as string, true)).toBe(true);
+
+      const otp = await requestOtp();
+      await UserService.setNewPassword('demo', otp, 'new-password');
+
+      expect(await isSessionValid(web.sessionkey as string, false)).toBe(false);
+      expect(await isSessionValid(mobile.sessionkey_mobile as string, true)).toBe(false);
+    });
+
+    test('Resetting the password disconnects MCP apps', async () => {
+      await McpAuthService.setMcpEnabled(user.user_id, true);
+      const { token } = await McpAuthService.createManualToken(user.user_id, 'Agent', 'full');
+      expect(await McpAuthService.verifyAccessToken(token)).not.toBeNull();
+
+      const otp = await requestOtp();
+      await UserService.setNewPassword('demo', otp, 'new-password');
+
+      expect(await McpAuthService.verifyAccessToken(token)).toBeNull();
+      expect(await prisma.mcp_grants.count({ where: { revoked_timestamp: null } })).toBe(0);
     });
   });
 
@@ -334,7 +498,7 @@ describe('User tests', () => {
       expect(finalCounters.nr_of_trx).toBe(17n);
 
       // Check account balances are correct
-      const balances = (await AccountService.getAccountsForUserWithAmounts(user.user_id)) as {
+      const balances = (await AccountService.getAllAccountsForUserWithAmounts(user.user_id)) as {
         name: string;
         balance: number;
       }[];
@@ -452,7 +616,7 @@ describe('User tests', () => {
       expect(finalCounters.nr_of_trx).toBe(17n);
 
       // Check account balances are correct
-      const balances = (await AccountService.getAccountsForUserWithAmounts(user.user_id)) as {
+      const balances = (await AccountService.getAllAccountsForUserWithAmounts(user.user_id)) as {
         name: string;
         balance: number;
       }[];

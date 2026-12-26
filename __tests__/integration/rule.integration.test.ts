@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, test } from 'vitest';
+import { prisma } from '../../src/config/prisma.js';
 import { MYFIN } from '../../src/consts.js';
 import CategoryService from '../../src/services/categoryService.js';
 import EntityService, { type Entity } from '../../src/services/entityService.js';
 import RuleService from '../../src/services/ruleService.js';
 import TransactionService from '../../src/services/transactionService.js';
 import UserService from '../../src/services/userService.js';
+import { expectThrowErrorCode } from './utils/testUtils.js';
 
 describe('Rule tests', () => {
   let user: { user_id: bigint; username: string };
@@ -3036,6 +3038,52 @@ describe('Rule tests', () => {
       expect(result.matching_rule).toBeUndefined();
       expect(result.selectedEntityID).toBeUndefined();
       expect(result.selectedCategoryID).toBeUndefined();
+    });
+  });
+
+  describe('Ownership', () => {
+    test('A rule can only assign categories, entities and accounts of its own user', async () => {
+      const other = await UserService.createUser({
+        username: 'other',
+        password: '123',
+        email: 'other@afaneca.com',
+      });
+      const foreignCategory = await prisma.categories.create({
+        data: { name: 'Other', type: 'M', users_user_id: other.user_id },
+      });
+      const foreignEntity = await prisma.entities.create({
+        data: { name: 'Other', users_user_id: other.user_id },
+      });
+      const foreignAccount = await prisma.accounts.create({
+        data: {
+          name: 'Other',
+          type: MYFIN.ACCOUNT_TYPES.CHECKING,
+          description: '',
+          exclude_from_budgets: false,
+          status: MYFIN.ACCOUNT_STATUS.ACTIVE,
+          users_user_id: other.user_id,
+          current_balance: 0n,
+        },
+      });
+      for (const assigned of [
+        { assign_category_id: foreignCategory.category_id },
+        { assign_entity_id: foreignEntity.entity_id },
+        { assign_account_from_id: foreignAccount.account_id },
+        { assign_account_to_id: foreignAccount.account_id },
+      ]) {
+        await expectThrowErrorCode(
+          () => RuleService.assertAssignedIdsBelongToUser(user.user_id, assigned),
+          401
+        );
+        await expect(
+          RuleService.assertAssignedIdsBelongToUser(other.user_id, assigned)
+        ).resolves.toBeUndefined();
+      }
+      await expect(
+        RuleService.assertAssignedIdsBelongToUser(user.user_id, {
+          assign_entity_id: matchedEntity.entity_id,
+        })
+      ).resolves.toBeUndefined();
     });
   });
 });

@@ -592,13 +592,21 @@ const setMcpEnabled = async (userId: bigint, enabled: boolean) => {
   // user id under the user's lock, so nothing issued concurrently can survive it.
   await withUserMcpLock(userId, async (tx) => {
     await tx.users.update({ where: { user_id: userId }, data: { mcp_enabled: false } });
-    await tx.mcp_grants.updateMany({
-      where: { users_user_id: userId, revoked_timestamp: null },
-      data: { revoked_timestamp: now() },
-    });
-    await tx.mcp_tokens.deleteMany({ where: { grant: { users_user_id: userId } } });
-    await tx.mcp_auth_codes.deleteMany({ where: { users_user_id: userId } });
+    await revokeAllForUser(userId, tx);
   });
+};
+
+/**
+ * Disconnects every app of the user and revokes every token and pending approval. Run it in a
+ * transaction that holds the user's row lock, so nothing issued at the same time survives it.
+ */
+const revokeAllForUser = async (userId: bigint, tx: Tx) => {
+  await tx.mcp_grants.updateMany({
+    where: { users_user_id: userId, revoked_timestamp: null },
+    data: { revoked_timestamp: now() },
+  });
+  await tx.mcp_tokens.deleteMany({ where: { grant: { users_user_id: userId } } });
+  await tx.mcp_auth_codes.deleteMany({ where: { users_user_id: userId } });
 };
 
 const findActiveGrantForUser = async (userId: bigint, grantId: bigint) => {
@@ -675,6 +683,7 @@ export default {
   markGrantUsed,
   getMcpStatus,
   setMcpEnabled,
+  revokeAllForUser,
   setGrantAccessMode,
   revokeGrant,
   createManualToken,

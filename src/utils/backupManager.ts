@@ -34,7 +34,8 @@ export interface BackupData {
   tags?: Prisma.tagsGetPayload<object>[];
   invest_asset_evo_snapshot?: Prisma.invest_asset_evo_snapshotGetPayload<object>[];
   invest_assets?: Prisma.invest_assetsGetPayload<object>[];
-  invest_desired_allocations?: Prisma.invest_desired_allocationsGetPayload<object>[];
+  /** Only in older backups, and ignored on restore. */
+  invest_desired_allocations?: Array<Record<string, unknown>>;
   invest_transactions?: Prisma.invest_transactionsGetPayload<object>[];
   rules?: Prisma.rulesGetPayload<object>[];
   goals?: Prisma.goalsGetPayload<object>[];
@@ -57,7 +58,6 @@ class BackupManager {
       tags,
       investAssetEvoSnapshot,
       investAssets,
-      investDesiredAllocations,
       investTransactions,
       rules,
       goals,
@@ -111,11 +111,6 @@ class BackupManager {
 
       // Invest assets
       dbClient.invest_assets.findMany({
-        where: { users_user_id: userId },
-      }),
-
-      // Desired allocations
-      dbClient.invest_desired_allocations.findMany({
         where: { users_user_id: userId },
       }),
 
@@ -187,7 +182,6 @@ class BackupManager {
       tags,
       invest_asset_evo_snapshot: investAssetEvoSnapshot,
       invest_assets: investAssets,
-      invest_desired_allocations: investDesiredAllocations,
       invest_transactions: investTransactions,
       rules,
       goals,

@@ -13,12 +13,15 @@ import AccountService from './accountService.js';
 import CategoryService from './categoryService.js';
 import EmailService from './emailService.js';
 import EntityService from './entityService.js';
+import McpAuthService from './mcpAuthService.js';
 import InvestAssetService from './investAssetService.js';
 import InvestTransactionsService from './investTransactionsService.js';
 import TagService from './tagService.js';
 import TransactionService from './transactionService.js';
 
 const User = prisma.users;
+
+const MAX_OTP_FAILED_ATTEMPTS = 5;
 
 interface CategoriesEntitiesTagsOutput {
   categories?: Array<{ category_id: bigint; name: string; type: string }>;
@@ -57,8 +60,19 @@ const normalizeDbBoolean = (value: boolean | number | bigint | null | undefined)
   return value === true || value === 1 || value === 1n;
 };
 
-const getLoginUserRecordByUsername = async (
+let dummyPasswordHash: string | undefined;
+const getDummyPasswordHash = () => {
+  dummyPasswordHash ??= cryptoUtils.hashPassword(cryptoUtils.generateUuid());
+  return dummyPasswordHash;
+};
+
+/**
+ * Returns the user only if the password matches. Unknown usernames get the same error
+ * as a wrong password.
+ */
+const getLoginUserRecordWithCredentials = async (
   username: string,
+  password: string,
   dbClient = prisma
 ): Promise<LoginUserRecord> => {
   const users = await performDatabaseRequest(async (prismaTx) => {
@@ -81,13 +95,19 @@ const getLoginUserRecordByUsername = async (
   }, dbClient);
 
   if (!users.length) {
-    throw APIError.notAuthorized('User Not Found');
+    // Same answer and timing as a wrong password
+    cryptoUtils.verifyPassword(password, getDummyPasswordHash());
+    throw APIError.notAuthorized('Wrong Credentials');
   }
 
-  return {
+  const user = {
     ...users[0],
     is_demo: normalizeDbBoolean(users[0].is_demo),
   };
+  if (!cryptoUtils.verifyPassword(password, user.password)) {
+    throw APIError.notAuthorized('Wrong Credentials');
+  }
+  return user;
 };
 
 const getPasswordUserRecordByUserId = async (
@@ -113,10 +133,10 @@ const getPasswordUserRecordByUserId = async (
   };
 };
 
-const getRecoveryUserRecordByUsername = async (
+const findRecoveryUserRecordByUsername = async (
   username: string,
   dbClient = prisma
-): Promise<RecoveryUserRecord> => {
+): Promise<RecoveryUserRecord | null> => {
   const users = await performDatabaseRequest(async (prismaTx) => {
     return prismaTx.$queryRaw<RecoveryUserRecord[]>`
       SELECT user_id, username, email, is_demo
@@ -126,9 +146,7 @@ const getRecoveryUserRecordByUsername = async (
     `;
   }, dbClient);
 
-  if (!users.length) {
-    throw APIError.notFound('User Not Found');
-  }
+  if (!users.length) return null;
 
   return {
     ...users[0],
@@ -150,10 +168,7 @@ const userService = {
     }, dbClient);
   },
   attemptLogin: async (username: string, password: string, mobile: boolean, dbClient = prisma) => {
-    const data = await getLoginUserRecordByUsername(username, dbClient);
-    if (!cryptoUtils.verifyPassword(password, data.password)) {
-      throw APIError.notAuthorized('Wrong Credentials');
-    }
+    const data = await getLoginUserRecordWithCredentials(username, password, dbClient);
 
     const userAccounts = await AccountService.getAccountsForUser(data.user_id, undefined, dbClient);
     const accounts = userAccounts.map((account) => ({
@@ -189,7 +204,8 @@ const userService = {
       where: whereCondition,
       select: selectCondition,
     });
-    return (user as { user_id: bigint }).user_id;
+    if (!user) throw APIError.notAuthorized();
+    return user.user_id as bigint;
   },
   setupLastUpdateTimestamp: async (userId, timestamp, prismaClient = prisma) => {
     return prismaClient.users.update({
@@ -201,7 +217,6 @@ const userService = {
     userId: bigint,
     currentPassword: string,
     newPassword: string,
-    mobile: boolean,
     dbClient = prisma
   ) => {
     /* Check if the current password is valid */
@@ -226,7 +241,7 @@ const userService = {
       data: { password: hashedPassword },
     });
 
-    await SessionManager.generateNewSessionKeyForUser(data.username as string, mobile);
+    await SessionManager.endAllSessionsForUser(userId, dbClient);
   },
   getFirstUserTransactionDate: async (
     userId: bigint,
@@ -317,7 +332,9 @@ const userService = {
   sendOtpForRecovery: async (username: string, translator: Translator, dbClient = undefined) =>
     performDatabaseRequest(async (prismaTx) => {
       // Get user
-      const data = await getRecoveryUserRecordByUsername(username, prismaTx);
+      const data = await findRecoveryUserRecordByUsername(username, prismaTx);
+      // Unknown usernames get the same answer as known ones
+      if (!data) return;
 
       if (data.is_demo) {
         throw APIError.forbidden(
@@ -381,10 +398,11 @@ const userService = {
     otp: string,
     newPassword: string,
     dbClient = undefined
-  ) =>
-    performDatabaseRequest(async (prismaTx) => {
+  ) => {
+    const passwordWasChanged = await performDatabaseRequest(async (prismaTx) => {
       // Get user
-      const data = await getRecoveryUserRecordByUsername(username, prismaTx);
+      const data = await findRecoveryUserRecordByUsername(username, prismaTx);
+      if (!data) return false;
 
       if (data.is_demo) {
         throw APIError.forbidden(
@@ -394,22 +412,30 @@ const userService = {
       }
 
       // Validate otp
-      const code = await prismaTx.otp_codes
-        .findFirstOrThrow({
-          where: {
-            users_user_id: data.user_id,
-            expires_at: {
-              gte: DateTimeUtils.getCurrentUnixTimestamp(),
-            },
+      const code = await prismaTx.otp_codes.findFirst({
+        where: {
+          users_user_id: data.user_id,
+          expires_at: {
+            gte: DateTimeUtils.getCurrentUnixTimestamp(),
           },
-        })
-        .catch(() => {
-          throw APIError.notAuthorized('OTP Not Valid');
-        });
+        },
+      });
+      if (!code) return false;
 
       if (!cryptoUtils.verifyPassword(otp, code.code)) {
-        throw APIError.notAuthorized('OTP Not Valid');
+        // Wrong codes are counted, and the code stops working after too many
+        const updatedCode = await prismaTx.otp_codes.update({
+          where: { otp_id: code.otp_id },
+          data: { failed_attempts: { increment: 1 } },
+        });
+        if (updatedCode.failed_attempts >= MAX_OTP_FAILED_ATTEMPTS) {
+          await prismaTx.otp_codes.delete({ where: { otp_id: code.otp_id } });
+        }
+        return false;
       }
+
+      // A code works only once
+      await prismaTx.otp_codes.deleteMany({ where: { users_user_id: data.user_id } });
 
       // Update password
       const hashedPassword = cryptoUtils.hashPassword(newPassword);
@@ -417,7 +443,18 @@ const userService = {
         where: { user_id: data.user_id },
         data: { password: hashedPassword },
       });
-    }, dbClient),
+
+      // The password update above holds the user's row lock, as revokeAllForUser needs
+      await SessionManager.endAllSessionsForUser(data.user_id, prismaTx);
+      await McpAuthService.revokeAllForUser(data.user_id, prismaTx);
+      return true;
+    }, dbClient);
+
+    // Thrown after the transaction so that the failed attempt is saved
+    if (!passwordWasChanged) {
+      throw APIError.notAuthorized('OTP Not Valid');
+    }
+  },
   changeCurrency: async (userId: bigint, currency: string, dbClient = undefined) => {
     const supportedCurrencyCodes = Object.values(MYFIN.CURRENCIES).map((currency) => currency.code);
     if (!supportedCurrencyCodes.includes(currency)) {

@@ -40,6 +40,7 @@ const createRule = async (req, res, next) => {
   try {
     const sessionData = await CommonsController.checkAuthSessionValidity(req);
     const rule = await createRuleSchema.validateAsync(req.body);
+    await RuleService.assertAssignedIdsBelongToUser(sessionData.userId, rule);
     await RuleService.createRule(sessionData.userId, {
       ...rule,
       assign_is_essential: rule.assign_essential,
@@ -93,6 +94,7 @@ const updateRule = async (req, res, next) => {
   try {
     const sessionData = await CommonsController.checkAuthSessionValidity(req);
     const rule = await updateRuleSchema.validateAsync(req.body);
+    await RuleService.assertAssignedIdsBelongToUser(sessionData.userId, rule);
     await RuleService.updatedRule({
       ...rule,
       assign_is_essential: rule.assign_essential,

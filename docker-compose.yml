@@ -42,7 +42,6 @@ services:
       # Application Configuration
       - PORT=3001
       - LOGGING=false
-      - BYPASS_SESSION_CHECK=false
       - ENABLE_USER_SIGNUP=false
       # Reverse proxy trust for Express
       # - TRUST_PROXY=1 trusts the first proxy hop (Traefik / Nginx proxy in front)

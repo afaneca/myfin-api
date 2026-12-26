@@ -12,7 +12,7 @@ import CommonsController from './commonsController.js';
 // READ
 const getAllBudgetsForUserSchema = joi
   .object({
-    status: joi.string().allow('C', 'O').empty('').optional(),
+    status: joi.string().valid('C', 'O').empty('').optional(),
   })
   .unknown(true);
 
@@ -37,7 +37,7 @@ const getFilteredBudgetsForUserByPageSchema = joi
       .max(MYFIN.DEFAULT_TRANSACTIONS_FETCH_LIMIT)
       .optional(),
     query: joi.string().empty('').default('').optional(),
-    status: joi.string().allow('C', 'O').empty('').optional(),
+    status: joi.string().valid('C', 'O').empty('').optional(),
   })
   .unknown(true);
 

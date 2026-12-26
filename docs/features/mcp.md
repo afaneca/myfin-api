@@ -31,5 +31,6 @@ Tests: `__tests__/integration/mcp.integration.test.ts` and `__tests__/unit/mcp`.
 - **Turning a grant to read only always wins** over the scope of tokens already issued.
 - **Using a code or refresh token twice revokes the whole grant,** because the token may have been stolen.
 - **Turning MCP off revokes every grant, token and pending approval of the user under the user's row lock,** so nothing issued at the same moment survives it.
+- **A password reset revokes them the same way** (`revokeAllForUser`), but leaves MCP turned on.
 - **Browser requests to `/mcp` from origins that aren't allowed are refused** (the web app, the API itself and `MCP_ALLOWED_ORIGINS` are allowed), against DNS rebinding and other sites. Requests without an `Origin` header come from native apps and pass.
 - **Client id metadata URLs pointing at loopback, private or reserved addresses are refused,** so a client id can't make the server fetch internal addresses.

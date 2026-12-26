@@ -305,16 +305,51 @@ const assertCategoriesAndEntitiesBelongToUser = async (
   }
 };
 
+/**
+ * Throws if the type isn't expense, income or transfer, or if its accounts don't fit it. An expense
+ * keeps only its source account and an income only its destination account.
+ */
+const checkTypeAndAccounts = <T extends bigint | number | null | undefined>(
+  type: string,
+  accountFromId: T,
+  accountToId: T
+) => {
+  const validTypes: string[] = [
+    MYFIN.TRX_TYPES.EXPENSE,
+    MYFIN.TRX_TYPES.INCOME,
+    MYFIN.TRX_TYPES.TRANSFER,
+  ];
+  if (!validTypes.includes(type)) {
+    throw APIError.badRequest('The transaction type must be E, I or T.');
+  }
+  const accounts = {
+    accountFromId: type === MYFIN.TRX_TYPES.INCOME ? undefined : accountFromId,
+    accountToId: type === MYFIN.TRX_TYPES.EXPENSE ? undefined : accountToId,
+  };
+  const problem = accountProblem(type, accounts.accountFromId, accounts.accountToId);
+  if (problem) throw APIError.badRequest(problem);
+  return accounts;
+};
+
 const createTransaction = async (
   userId: bigint,
   trx: CreateTransactionType,
   dbClient = undefined
 ) => {
   //Logger.addStringifiedLog(trx);
+  // Every account sent must belong to the user, also one the type doesn't use
+  const sentAccountIds = [trx.account_from_id, trx.account_to_id];
+  const { accountFromId, accountToId } = checkTypeAndAccounts(
+    trx.type,
+    trx.account_from_id,
+    trx.account_to_id
+  );
+  trx.account_from_id = accountFromId;
+  trx.account_to_id = accountToId;
   trx.amount = ConvertUtils.convertFloatToBigInteger(trx.amount);
   return performDatabaseRequest(async (prismaTx) => {
     // Make sure account(s), category and entity belong to user
-    await assertAccountsBelongToUser(userId, [trx.account_from_id, trx.account_to_id], prismaTx);
+    await assertAccountsBelongToUser(userId, sentAccountIds, prismaTx);
     await assertCategoriesAndEntitiesBelongToUser(
       userId,
       [trx.category_id],
@@ -525,6 +560,12 @@ const deleteTransaction = async (userId: bigint, transactionId: number, dbClient
   }, undefined);
 };
 
+/**
+ * An edit with a split recalculates balances twice and saves tags, which can take longer than
+ * Prisma's default 5 second limit for an interactive transaction.
+ */
+const UPDATE_TRANSACTION_CONFIG = { maxWait: 10_000, timeout: 30_000 };
+
 export type UpdatedTrxType = {
   new_amount: number;
   new_type: string;
@@ -555,10 +596,17 @@ const updateTransaction = async (
   updatedTrx: UpdatedTrxType,
   dbClient = undefined
 ) => {
+  const { accountFromId, accountToId } = checkTypeAndAccounts(
+    updatedTrx.new_type,
+    updatedTrx.new_account_from_id,
+    updatedTrx.new_account_to_id
+  );
   const trx = {
     ...updatedTrx,
     ...{
       new_amount: ConvertUtils.convertFloatToBigInteger(updatedTrx.new_amount),
+      new_account_from_id: accountFromId,
+      new_account_to_id: accountToId,
     },
   };
   /* trx.amount = ConvertUtils.convertFloatToBigInteger(trx.amount); */
@@ -621,8 +669,8 @@ const updateTransaction = async (
     await assertAccountsBelongToUser(
       userId,
       [
-        trx.new_account_from_id,
-        trx.new_account_to_id,
+        updatedTrx.new_account_from_id,
+        updatedTrx.new_account_to_id,
         trx.split_account_from,
         trx.split_account_to,
       ],
@@ -666,45 +714,44 @@ const updateTransaction = async (
       );
       await AccountService.setNewAccountBalance(userId, accountId, newBalance, prismaTx);
     }
-  }, dbClient);
 
-  // Replace the tags. Left out (undefined), the transaction's tags stay as they are; the REST
-  // route always sends a list, so only internal callers can leave them out.
-  if (updatedTrx.tags !== undefined) {
-    await TagService.deleteAllTagsFromTransaction(userId, updatedTrx.transaction_id, dbClient);
-  }
-  if (Array.isArray(updatedTrx.tags)) {
-    const promises = [];
-    updatedTrx.tags?.forEach((tagName) => {
-      promises.push(
-        TagService.addTagToTransactionByName(
+    // Replace the tags. Left out (undefined), the transaction's tags stay as they are; the REST
+    // route always sends a list, so only internal callers can leave them out.
+    if (updatedTrx.tags !== undefined) {
+      await TagService.deleteAllTagsFromTransaction(userId, updatedTrx.transaction_id, prismaTx);
+    }
+    if (Array.isArray(updatedTrx.tags)) {
+      for (const tagName of updatedTrx.tags) {
+        await TagService.addTagToTransactionByName(
           userId,
           updatedTrx.transaction_id,
           tagName,
           true,
-          dbClient
-        )
+          prismaTx
+        );
+      }
+    }
+
+    // SPLIT HANDLING: saved with the edit, so a failed split leaves the original as it was
+    if (trx.is_split === true) {
+      await createTransaction(
+        userId,
+        {
+          date_timestamp: trx.new_date_timestamp,
+          amount: trx.split_amount,
+          type: trx.split_type,
+          description: trx.split_description,
+          entity_id: trx.split_entity,
+          category_id: trx.split_category,
+          account_from_id: trx.split_account_from,
+          account_to_id: trx.split_account_to,
+          is_essential: trx.split_is_essential,
+          tags: trx.split_tags,
+        },
+        prismaTx
       );
-    });
-
-    await Promise.all(promises);
-  }
-
-  // SPLIT HANDLING
-  if (trx.is_split === true) {
-    await createTransaction(userId, {
-      date_timestamp: trx.new_date_timestamp,
-      amount: trx.split_amount,
-      type: trx.split_type,
-      description: trx.split_description,
-      entity_id: trx.split_entity,
-      category_id: trx.split_category,
-      account_from_id: trx.split_account_from,
-      account_to_id: trx.split_account_to,
-      is_essential: trx.split_is_essential,
-      tags: trx.split_tags,
-    });
-  }
+    }
+  }, dbClient, UPDATE_TRANSACTION_CONFIG);
 };
 
 /** Expenses leave an account, income arrives in one, transfers need two different accounts. */
@@ -852,7 +899,7 @@ const getAllTransactionsForUserInCategoryAndInMonth = async (
                               AND transactions.date_timestamp >= ${DateTimeUtils.getUnixTimestampFromDate(
                                 minDate
                               )}
-                              AND transactions.date_timestamp <= ${DateTimeUtils.getUnixTimestampFromDate(
+                              AND transactions.date_timestamp < ${DateTimeUtils.getUnixTimestampFromDate(
                                 maxDate
                               )}
                             GROUP BY transaction_id

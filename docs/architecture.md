@@ -19,7 +19,7 @@ How the API is put together, and the rules and decisions that apply everywhere. 
 - **Every query is scoped to the session's user.** Services take `userId` from the session and filter by it, and check that every id in the request (account, category, entity, asset) belongs to that user. A foreign id is rejected as not authorized.
 - **Dates are Unix timestamps in seconds**, and the server runs in UTC (`process.env.TZ` is set in `src/server.ts`). So the month and year of a timestamp, used for every monthly figure, are taken in UTC.
 - **Raw SQL numbers need converting.** `$queryRaw` can return `BigInt` or `number` for the same expression depending on the database (MySQL 8.0, 8.4 or MariaDB), so convert with `Number()` before comparing. `BigInt` values are made JSON-safe by a patch in `src/config/prisma.ts`.
-- **Sessions**: web and mobile clients get separate session keys (`sessionkey` and `sessionkey_mobile`), sent with `authusername` in request headers. Each key has its own expiry (`trustlimit`), extended on use. MCP requests act through an internal session for the authorized user.
+- **Sessions**: web and mobile clients get separate session keys (`sessionkey` and `sessionkey_mobile`), sent with `authusername` in request headers. Each key has its own expiry (`trustlimit`), extended on use. Changing or resetting the password signs out both. MCP requests act through an internal session for the authorized user.
 - **Demo accounts** (`users.is_demo`) are filled by `src/utils/demoDataManager.ts` and reset every night by `src/utils/demoAccountScheduler.ts`. They can't change their password.
 
 ## Decisions

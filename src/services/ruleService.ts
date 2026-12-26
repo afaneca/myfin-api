@@ -1,5 +1,6 @@
 import { prisma } from '../config/prisma.js';
 import { MYFIN } from '../consts.js';
+import APIError from '../errorHandling/apiError.js';
 import Logger from '../utils/Logger.js';
 import ConvertUtils from '../utils/convertUtils.js';
 import AccountService from './accountService.js';
@@ -51,6 +52,34 @@ const getAllRulesForUser = async (userId: bigint) => {
     entities,
     accounts,
   };
+};
+
+/**
+ * Throws if the category, entity or accounts the rule assigns don't belong to the user.
+ */
+const assertAssignedIdsBelongToUser = async (userId: bigint, rule: Rule, dbClient = prisma) => {
+  const ownedBy = { users_user_id: userId };
+  const isOwned = [
+    async () =>
+      rule.assign_category_id == null ||
+      (await dbClient.categories.count({
+        where: { ...ownedBy, category_id: BigInt(rule.assign_category_id) },
+      })) > 0,
+    async () =>
+      rule.assign_entity_id == null ||
+      (await dbClient.entities.count({
+        where: { ...ownedBy, entity_id: BigInt(rule.assign_entity_id) },
+      })) > 0,
+    ...[rule.assign_account_from_id, rule.assign_account_to_id].map(
+      (accountId) => async () =>
+        accountId == null ||
+        (await dbClient.accounts.count({ where: { ...ownedBy, account_id: BigInt(accountId) } })) >
+          0
+    ),
+  ];
+  for (const check of isOwned) {
+    if (!(await check())) throw APIError.notAuthorized();
+  }
 };
 
 const createRule = async (userId: bigint, rule: Rule, dbClient = prisma) =>
@@ -509,6 +538,7 @@ const getRuleForTransaction = async (
 
 export default {
   getAllRulesForUser,
+  assertAssignedIdsBelongToUser,
   createRule,
   deleteRule,
   updatedRule,

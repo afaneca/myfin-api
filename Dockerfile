@@ -69,7 +69,6 @@ ENV NODE_ENV=production \
     # Application Configuration
     PORT="3001" \
     LOGGING="false" \
-    BYPASS_SESSION_CHECK="false" \
     ENABLE_USER_SIGNUP="true" \
     TRUST_PROXY="1"
 

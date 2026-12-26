@@ -183,7 +183,7 @@ const transactionsForUserInCategoryAndInMonthSchema = joi
     cat_id: joi.number().required(),
     type: joi
       .string()
-      .allow(MYFIN.TRX_TYPES.EXPENSE, MYFIN.TRX_TYPES.INCOME, MYFIN.TRX_TYPES.TRANSFER),
+      .valid(MYFIN.TRX_TYPES.EXPENSE, MYFIN.TRX_TYPES.INCOME, MYFIN.TRX_TYPES.TRANSFER),
   })
   .unknown(true);
 const getAllTransactionsForUserInCategoryAndInMonth = async (
@@ -213,7 +213,7 @@ const autoCategorizeTransactionSchema = joi.object({
   amount: joi.number().required(),
   type: joi
     .string()
-    .allow(MYFIN.TRX_TYPES.EXPENSE, MYFIN.TRX_TYPES.INCOME, MYFIN.TRX_TYPES.TRANSFER),
+    .valid(MYFIN.TRX_TYPES.EXPENSE, MYFIN.TRX_TYPES.INCOME, MYFIN.TRX_TYPES.TRANSFER),
   account_from_id: joi.number().required(),
   account_to_id: joi.number().required(),
 });

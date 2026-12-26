@@ -57,8 +57,8 @@ const checkSessionValidity = async (req, res, next) => {
 
 const changeUserPasswordSchema = joi
   .object({
-    current_password: joi.string().required(),
-    new_password: joi.string().required(),
+    current_password: joi.string().trim().required(),
+    new_password: joi.string().trim().required(),
   })
   .unknown(true);
 const changeUserPassword = async (req: Request, res: Response, next: NextFunction) => {
@@ -68,8 +68,7 @@ const changeUserPassword = async (req: Request, res: Response, next: NextFunctio
     await UserService.changeUserPassword(
       sessionData.userId,
       input.current_password,
-      input.new_password,
-      sessionData.mobile
+      input.new_password
     );
 
     res.json('User password changed with success.');
@@ -118,8 +117,8 @@ const sendOtpForRecovery = async (req: Request, res: Response, next: NextFunctio
 const setNewPasswordSchema = joi.object({
   username: joi.string().trim().required(),
   otp: joi.string().required(),
-  new_password1: joi.string().required(),
-  new_password2: joi.string().required(),
+  new_password1: joi.string().trim().required(),
+  new_password2: joi.string().trim().required(),
 });
 const setNewPassword = async (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -231,10 +230,11 @@ const restoreUserSchema = joi.object({
     .items(joi.object().pattern(joi.string(), joi.any()))
     .required(),
   invest_assets: joi.array().items(joi.object().pattern(joi.string(), joi.any())).required(),
+  // Only in older backups, and ignored
   invest_desired_allocations: joi
     .array()
     .items(joi.object().pattern(joi.string(), joi.any()))
-    .required(),
+    .optional(),
   invest_transactions: joi.array().items(joi.object().pattern(joi.string(), joi.any())).required(),
   rules: joi.array().items(joi.object().pattern(joi.string(), joi.any())).required(),
   goals: joi.array().items(joi.object().pattern(joi.string(), joi.any())).required(),

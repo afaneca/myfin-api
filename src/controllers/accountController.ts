@@ -37,7 +37,10 @@ const createAccount = async (req, res, next) => {
 const getAllAccountsForUser = async (req, res, next) => {
   try {
     const sessionData = await CommonsController.checkAuthSessionValidity(req);
-    const accsList = await AccountService.getAccountsForUserWithAmounts(sessionData.userId, false);
+    const accsList = await AccountService.getAllAccountsForUserWithAmounts(
+      sessionData.userId,
+      false
+    );
     res.send(accsList);
   } catch (err) {
     Logger.addLog(err);
