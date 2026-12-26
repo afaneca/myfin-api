@@ -1,7 +1,7 @@
 import { once } from 'node:events';
 import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { prisma } from '../../src/config/prisma.js';
-import { UserErrorCodes } from '../../src/errorHandling/apiError.js';
+import APIError, { UserErrorCodes } from '../../src/errorHandling/apiError.js';
 import { i18n } from '../../src/middlewares/i18n.js';
 import AccountService from '../../src/services/accountService.js';
 import EmailService from '../../src/services/emailService.js';
@@ -374,6 +374,22 @@ describe('User tests', () => {
 
       await UserService.setNewPassword('demo', otp, 'new-password');
       await UserService.attemptLogin('demo', 'new-password', false);
+    });
+
+    test('Unknown usernames get the same answers as known ones', async () => {
+      const loginError = (username: string) =>
+        UserService.attemptLogin(username, 'wrong', false).catch((e) => e);
+      const known = await loginError('demo');
+      const unknown = await loginError('nobody');
+      expect(unknown).toBeInstanceOf(APIError);
+      expect([unknown.code, unknown.message]).toEqual([known.code, known.message]);
+
+      expect(await requestOtp('nobody')).toBeNull();
+
+      await expectThrowErrorCode(
+        () => UserService.setNewPassword('nobody', '123456', 'new-password'),
+        401
+      );
     });
 
     test('Resetting the password signs out web and mobile sessions', async () => {

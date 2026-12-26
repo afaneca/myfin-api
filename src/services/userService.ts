@@ -59,8 +59,19 @@ const normalizeDbBoolean = (value: boolean | number | bigint | null | undefined)
   return value === true || value === 1 || value === 1n;
 };
 
-const getLoginUserRecordByUsername = async (
+let dummyPasswordHash: string | undefined;
+const getDummyPasswordHash = () => {
+  dummyPasswordHash ??= cryptoUtils.hashPassword(cryptoUtils.generateUuid());
+  return dummyPasswordHash;
+};
+
+/**
+ * Returns the user only if the password matches. Unknown usernames get the same error
+ * as a wrong password.
+ */
+const getLoginUserRecordWithCredentials = async (
   username: string,
+  password: string,
   dbClient = prisma
 ): Promise<LoginUserRecord> => {
   const users = await performDatabaseRequest(async (prismaTx) => {
@@ -83,13 +94,19 @@ const getLoginUserRecordByUsername = async (
   }, dbClient);
 
   if (!users.length) {
-    throw APIError.notAuthorized('User Not Found');
+    // Same answer and timing as a wrong password
+    cryptoUtils.verifyPassword(password, getDummyPasswordHash());
+    throw APIError.notAuthorized('Wrong Credentials');
   }
 
-  return {
+  const user = {
     ...users[0],
     is_demo: normalizeDbBoolean(users[0].is_demo),
   };
+  if (!cryptoUtils.verifyPassword(password, user.password)) {
+    throw APIError.notAuthorized('Wrong Credentials');
+  }
+  return user;
 };
 
 const getPasswordUserRecordByUserId = async (
@@ -115,10 +132,10 @@ const getPasswordUserRecordByUserId = async (
   };
 };
 
-const getRecoveryUserRecordByUsername = async (
+const findRecoveryUserRecordByUsername = async (
   username: string,
   dbClient = prisma
-): Promise<RecoveryUserRecord> => {
+): Promise<RecoveryUserRecord | null> => {
   const users = await performDatabaseRequest(async (prismaTx) => {
     return prismaTx.$queryRaw<RecoveryUserRecord[]>`
       SELECT user_id, username, email, is_demo
@@ -128,9 +145,7 @@ const getRecoveryUserRecordByUsername = async (
     `;
   }, dbClient);
 
-  if (!users.length) {
-    throw APIError.notFound('User Not Found');
-  }
+  if (!users.length) return null;
 
   return {
     ...users[0],
@@ -152,10 +167,7 @@ const userService = {
     }, dbClient);
   },
   attemptLogin: async (username: string, password: string, mobile: boolean, dbClient = prisma) => {
-    const data = await getLoginUserRecordByUsername(username, dbClient);
-    if (!cryptoUtils.verifyPassword(password, data.password)) {
-      throw APIError.notAuthorized('Wrong Credentials');
-    }
+    const data = await getLoginUserRecordWithCredentials(username, password, dbClient);
 
     const userAccounts = await AccountService.getAccountsForUser(data.user_id, undefined, dbClient);
     const accounts = userAccounts.map((account) => ({
@@ -318,7 +330,9 @@ const userService = {
   sendOtpForRecovery: async (username: string, translator: Translator, dbClient = undefined) =>
     performDatabaseRequest(async (prismaTx) => {
       // Get user
-      const data = await getRecoveryUserRecordByUsername(username, prismaTx);
+      const data = await findRecoveryUserRecordByUsername(username, prismaTx);
+      // Unknown usernames get the same answer as known ones
+      if (!data) return;
 
       if (data.is_demo) {
         throw APIError.forbidden(
@@ -385,7 +399,8 @@ const userService = {
   ) => {
     const passwordWasChanged = await performDatabaseRequest(async (prismaTx) => {
       // Get user
-      const data = await getRecoveryUserRecordByUsername(username, prismaTx);
+      const data = await findRecoveryUserRecordByUsername(username, prismaTx);
+      if (!data) return false;
 
       if (data.is_demo) {
         throw APIError.forbidden(
