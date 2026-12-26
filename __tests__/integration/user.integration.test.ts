@@ -285,6 +285,32 @@ describe('User tests', () => {
       );
     });
 
+    test('Spaces around a new password are ignored, as at login', async () => {
+      const session = await UserService.attemptLogin('demo', '123', false);
+      await withTestServer(async (baseUrl) => {
+        const response = await fetch(`${baseUrl}/users/changePW`, {
+          method: 'PUT',
+          headers: {
+            authusername: 'demo',
+            sessionkey: session.sessionkey as string,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ current_password: ' 123 ', new_password: ' 456 ' }),
+        });
+        await response.text();
+        expect(response.status).toBe(200);
+
+        const login = await fetch(`${baseUrl}/auth`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'demo', password: ' 456 ' }),
+        });
+        await login.text();
+        expect(login.status).toBe(200);
+      });
+      await UserService.attemptLogin('demo', '456', false);
+    });
+
     test('Password recovery change should be blocked for demo accounts', async () => {
       await setDemoFlag(user.user_id, true);
 
