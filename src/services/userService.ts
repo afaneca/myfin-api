@@ -13,6 +13,7 @@ import AccountService from './accountService.js';
 import CategoryService from './categoryService.js';
 import EmailService from './emailService.js';
 import EntityService from './entityService.js';
+import McpAuthService from './mcpAuthService.js';
 import InvestAssetService from './investAssetService.js';
 import InvestTransactionsService from './investTransactionsService.js';
 import TagService from './tagService.js';
@@ -443,7 +444,9 @@ const userService = {
         data: { password: hashedPassword },
       });
 
+      // The password update above holds the user's row lock, as revokeAllForUser needs
       await SessionManager.endAllSessionsForUser(data.user_id, prismaTx);
+      await McpAuthService.revokeAllForUser(data.user_id, prismaTx);
       return true;
     }, dbClient);
 

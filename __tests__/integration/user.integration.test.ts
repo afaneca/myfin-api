@@ -5,6 +5,7 @@ import APIError, { UserErrorCodes } from '../../src/errorHandling/apiError.js';
 import { i18n } from '../../src/middlewares/i18n.js';
 import AccountService from '../../src/services/accountService.js';
 import EmailService from '../../src/services/emailService.js';
+import McpAuthService from '../../src/services/mcpAuthService.js';
 import StatsService from '../../src/services/statsService.js';
 import UserService from '../../src/services/userService.js';
 import Logger from '../../src/utils/Logger.js';
@@ -453,6 +454,18 @@ describe('User tests', () => {
 
       expect(await isSessionValid(web.sessionkey as string, false)).toBe(false);
       expect(await isSessionValid(mobile.sessionkey_mobile as string, true)).toBe(false);
+    });
+
+    test('Resetting the password disconnects MCP apps', async () => {
+      await McpAuthService.setMcpEnabled(user.user_id, true);
+      const { token } = await McpAuthService.createManualToken(user.user_id, 'Agent', 'full');
+      expect(await McpAuthService.verifyAccessToken(token)).not.toBeNull();
+
+      const otp = await requestOtp();
+      await UserService.setNewPassword('demo', otp, 'new-password');
+
+      expect(await McpAuthService.verifyAccessToken(token)).toBeNull();
+      expect(await prisma.mcp_grants.count({ where: { revoked_timestamp: null } })).toBe(0);
     });
   });
 
