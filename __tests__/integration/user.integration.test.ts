@@ -279,7 +279,7 @@ describe('User tests', () => {
       await setDemoFlag(user.user_id, true);
 
       await expectThrowErrorRationale(
-        () => UserService.changeUserPassword(user.user_id, '123', '456', false),
+        () => UserService.changeUserPassword(user.user_id, '123', '456'),
         403,
         UserErrorCodes.DemoPasswordChangeNotAllowed
       );
@@ -305,6 +305,19 @@ describe('User tests', () => {
         UserErrorCodes.DemoPasswordChangeNotAllowed
       );
     });
+  });
+
+  test('Changing the password signs out web and mobile sessions', async () => {
+    const isSessionValid = (sessionkey: string, mobile: boolean) =>
+      SessionManager.checkIfSessionKeyIsValid(sessionkey, 'demo', false, mobile).catch(() => false);
+    const web = await UserService.attemptLogin('demo', '123', false);
+    const mobile = await UserService.attemptLogin('demo', '123', true);
+
+    await UserService.changeUserPassword(user.user_id, '123', '456');
+
+    expect(await isSessionValid(web.sessionkey as string, false)).toBe(false);
+    expect(await isSessionValid(mobile.sessionkey_mobile as string, true)).toBe(false);
+    await UserService.attemptLogin('demo', '456', true);
   });
 
   describe('password recovery', () => {

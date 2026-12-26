@@ -68,8 +68,7 @@ const changeUserPassword = async (req: Request, res: Response, next: NextFunctio
     await UserService.changeUserPassword(
       sessionData.userId,
       input.current_password,
-      input.new_password,
-      sessionData.mobile
+      input.new_password
     );
 
     res.json('User password changed with success.');

@@ -203,7 +203,6 @@ const userService = {
     userId: bigint,
     currentPassword: string,
     newPassword: string,
-    mobile: boolean,
     dbClient = prisma
   ) => {
     /* Check if the current password is valid */
@@ -228,7 +227,7 @@ const userService = {
       data: { password: hashedPassword },
     });
 
-    await SessionManager.generateNewSessionKeyForUser(data.username as string, mobile);
+    await SessionManager.endAllSessionsForUser(userId, dbClient);
   },
   getFirstUserTransactionDate: async (
     userId: bigint,
