@@ -1,7 +1,7 @@
 import { normalizeItems, validateCents } from '../services/budgetAllocationService.js';
 import { createRequire } from 'node:module';
 import { prisma } from '../config/prisma.js';
-import { MYFIN } from '../consts.js';
+import { GOAL_COLOR_GRADIENTS, GOAL_ICON_KEYS, MYFIN } from '../consts.js';
 import { RestoreUserErrorCodes } from '../controllers/userController.js';
 import APIError from '../errorHandling/apiError.js';
 import type { Prisma } from '../generated/prisma/client.js';
@@ -445,6 +445,11 @@ class BackupManager {
           due_date: goal.due_date,
           priority: goal.priority,
           is_archived: goal.is_archived,
+          // Older backups have no icon or colour; unknown values fall back to the defaults.
+          icon_key: GOAL_ICON_KEYS.includes(goal.icon_key) ? goal.icon_key : null,
+          color_gradient: GOAL_COLOR_GRADIENTS.includes(goal.color_gradient)
+            ? goal.color_gradient
+            : null,
         },
       });
 

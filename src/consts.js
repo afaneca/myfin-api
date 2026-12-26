@@ -329,6 +329,49 @@ const CATEGORY_ICON_KEYS = [
 const normalizeCategoryIconKey = (iconKey) =>
   CATEGORY_ICON_KEYS.includes(iconKey) ? iconKey : DEFAULT_CATEGORY_ICON_KEY;
 
+// Goals reuse the category icons, plus a goal-only target icon used when none is chosen.
+const DEFAULT_GOAL_ICON_KEY = 'goal';
+
+const GOAL_ICON_KEYS = [DEFAULT_GOAL_ICON_KEY, ...CATEGORY_ICON_KEYS];
+
+// Every colour key the web and Android apps can draw.
+const GOAL_COLOR_GRADIENTS = [
+  ...COLOR_GRADIENTS,
+  'light-gray-gradient',
+  'dull-gradient',
+  'aqua-color',
+  'blue-color',
+  'green-color',
+  'teal-color',
+  'coral-color',
+  'yellow-color',
+  'orange-color',
+  'pale-color',
+  'pink-color',
+  'brown-color',
+  'red-color',
+];
+
+// Goals with no saved colour get one of these, picked from the goal id so it never changes.
+const GOAL_AUTO_COLOR_GRADIENTS = [
+  'blue-color',
+  'teal-color',
+  'pink-color',
+  'orange-color',
+  'green-color',
+  'coral-color',
+  'aqua-color',
+  'yellow-color',
+];
+
+const resolveGoalIconKey = (iconKey) =>
+  GOAL_ICON_KEYS.includes(iconKey) ? iconKey : DEFAULT_GOAL_ICON_KEY;
+
+const resolveGoalColorGradient = (colorGradient, goalId) =>
+  GOAL_COLOR_GRADIENTS.includes(colorGradient)
+    ? colorGradient
+    : GOAL_AUTO_COLOR_GRADIENTS[Number(BigInt(goalId) % BigInt(GOAL_AUTO_COLOR_GRADIENTS.length))];
+
 export {
   HTTP_STATUS_CODE,
   MYFIN,
@@ -336,4 +379,10 @@ export {
   CATEGORY_ICON_KEYS,
   DEFAULT_CATEGORY_ICON_KEY,
   normalizeCategoryIconKey,
+  DEFAULT_GOAL_ICON_KEY,
+  GOAL_ICON_KEYS,
+  GOAL_COLOR_GRADIENTS,
+  GOAL_AUTO_COLOR_GRADIENTS,
+  resolveGoalIconKey,
+  resolveGoalColorGradient,
 };

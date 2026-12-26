@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'vitest';
+import { GOAL_AUTO_COLOR_GRADIENTS } from '../../src/consts.js';
 import GoalService from '../../src/services/goalService.js';
 import { mockedPrisma } from './prisma.mock.js';
 
@@ -327,6 +328,78 @@ describe('goalService', () => {
         )
       ).rejects.toMatchObject({ code: 401 });
       expect(mockedPrisma.goals.update).not.toHaveBeenCalled();
+    });
+
+    const runUpdate = async (fields: {
+      icon_key?: string | null;
+      color_gradient?: string | null;
+    }) => {
+      mockedPrisma.$transaction.mockImplementation(async (callback: unknown) =>
+        (callback as (tx: typeof mockedPrisma) => Promise<unknown>)(mockedPrisma)
+      );
+      await GoalService.updateGoal(
+        {
+          goal_id: 1n,
+          name: 'Goal',
+          priority: 1,
+          amount: 1000,
+          is_archived: false,
+          funding_accounts: [],
+          ...fields,
+        },
+        1n,
+        mockedPrisma
+      );
+      return mockedPrisma.goals.update.mock.calls[0][0].data;
+    };
+
+    test('keeps the saved icon and colour when the request leaves them out', async () => {
+      const data = await runUpdate({});
+
+      expect(data).not.toHaveProperty('icon_key');
+      expect(data).not.toHaveProperty('color_gradient');
+    });
+
+    test('saves a new icon and colour, and null resets them', async () => {
+      expect(await runUpdate({ icon_key: 'travel', color_gradient: 'teal-color' })).toMatchObject({
+        icon_key: 'travel',
+        color_gradient: 'teal-color',
+      });
+      mockedPrisma.goals.update.mockClear();
+      expect(await runUpdate({ icon_key: null, color_gradient: null })).toMatchObject({
+        icon_key: null,
+        color_gradient: null,
+      });
+    });
+  });
+
+  describe('goal icon and colour', () => {
+    test('returns the saved icon and colour', async () => {
+      mockedPrisma.goals.findMany.mockResolvedValue([
+        { ...goal(1n, 1, 1000n, []), icon_key: 'travel', color_gradient: 'red-gradient' },
+      ] as never);
+      mockedPrisma.accounts.findMany.mockResolvedValue([] as never);
+
+      const result = await GoalService.getGoalsForUser(1n, false, mockedPrisma);
+
+      expect(result.goals[0]).toMatchObject({ icon_key: 'travel', color_gradient: 'red-gradient' });
+    });
+
+    test('fills in the target icon and a colour picked from the goal id when none is saved', async () => {
+      mockedPrisma.goals.findMany.mockResolvedValue([
+        { ...goal(1n, 1, 1000n, []), icon_key: null, color_gradient: null },
+        { ...goal(2n, 1, 1000n, []), icon_key: 'unknown', color_gradient: 'unknown' },
+        { ...goal(9n, 1, 1000n, []), icon_key: null, color_gradient: null },
+      ] as never);
+      mockedPrisma.accounts.findMany.mockResolvedValue([] as never);
+
+      const result = await GoalService.getGoalsForUser(1n, false, mockedPrisma);
+
+      expect(result.goals.map((g) => [g.icon_key, g.color_gradient])).toEqual([
+        ['goal', GOAL_AUTO_COLOR_GRADIENTS[1]],
+        ['goal', GOAL_AUTO_COLOR_GRADIENTS[2]],
+        ['goal', GOAL_AUTO_COLOR_GRADIENTS[1]],
+      ]);
     });
   });
 });

@@ -1,5 +1,6 @@
 import type { NextFunction, Request, Response } from 'express';
 import joi from 'joi';
+import { GOAL_COLOR_GRADIENTS, GOAL_ICON_KEYS } from '../consts.js';
 import APIError from '../errorHandling/apiError.js';
 import GoalService from '../services/goalService.js';
 import Logger from '../utils/Logger.js';
@@ -28,6 +29,20 @@ const validateFundingAccounts = (
   }
 };
 
+// Optional on create and update. On update, a missing field keeps the saved value and null resets it.
+const goalIconKeySchema = joi
+  .string()
+  .trim()
+  .valid(...GOAL_ICON_KEYS)
+  .allow(null)
+  .optional();
+const goalColorGradientSchema = joi
+  .string()
+  .trim()
+  .valid(...GOAL_COLOR_GRADIENTS)
+  .allow(null)
+  .optional();
+
 // CREATE
 const fundingAccountSchema = joi.object({
   account_id: joi.number().integer().positive().required(),
@@ -41,6 +56,8 @@ const createGoalSchema = joi.object({
   priority: joi.number().integer().min(1).required(),
   amount: joi.number().positive().required(),
   due_date: joi.number().integer().allow(null).optional(),
+  icon_key: goalIconKeySchema,
+  color_gradient: goalColorGradientSchema,
   funding_accounts: joi.array().items(fundingAccountSchema).required(),
 });
 
@@ -88,6 +105,8 @@ const updateGoalBodySchema = joi.object({
   amount: joi.number().positive().required(),
   due_date: joi.number().integer().allow(null).optional(),
   is_archived: joi.boolean().optional(),
+  icon_key: goalIconKeySchema,
+  color_gradient: goalColorGradientSchema,
   funding_accounts: joi.array().items(fundingAccountSchema).required(),
 });
 

@@ -1,5 +1,5 @@
 import { performDatabaseRequest, prisma } from '../config/prisma.js';
-import { MYFIN } from '../consts.js';
+import { MYFIN, resolveGoalColorGradient, resolveGoalIconKey } from '../consts.js';
 import APIError from '../errorHandling/apiError.js';
 import ConvertUtils from '../utils/convertUtils.js';
 
@@ -18,6 +18,8 @@ export type CreateGoalType = {
   priority: number;
   amount: number;
   due_date?: number;
+  icon_key?: string | null;
+  color_gradient?: string | null;
   funding_accounts: FundingAccount[];
 };
 
@@ -29,6 +31,9 @@ export type UpdateGoalType = {
   amount: number;
   due_date?: number;
   is_archived: boolean;
+  // Left out: the saved value stays. null: back to the default.
+  icon_key?: string | null;
+  color_gradient?: string | null;
   funding_accounts: FundingAccount[];
 };
 
@@ -40,6 +45,8 @@ export type GoalWithFunding = {
   amount: number;
   due_date: number | null;
   is_archived: boolean;
+  icon_key: string;
+  color_gradient: string;
   currently_funded_amount: number;
   funding_accounts: FundingAccount[];
   is_underfunded: boolean;
@@ -98,6 +105,8 @@ class GoalService {
         priority: goal.priority,
         amount: ConvertUtils.convertFloatToBigInteger(goal.amount),
         due_date: goal.due_date ? BigInt(goal.due_date) : null,
+        icon_key: goal.icon_key ?? null,
+        color_gradient: goal.color_gradient ?? null,
         created_at: BigInt(timestamp),
         updated_at: BigInt(timestamp),
         users_user_id: userId,
@@ -175,6 +184,8 @@ class GoalService {
       amount: ConvertUtils.convertBigIntegerToFloat(goal.amount),
       due_date: goal.due_date ? Number(goal.due_date) : null,
       is_archived: goal.is_archived,
+      icon_key: resolveGoalIconKey(goal.icon_key),
+      color_gradient: resolveGoalColorGradient(goal.color_gradient, goal.goal_id),
       currently_funded_amount: 0,
       funding_accounts: goal.goal_has_account.map((gha) => ({
         account_id: Number(gha.accounts_account_id),
@@ -364,6 +375,9 @@ class GoalService {
       amount: ConvertUtils.convertFloatToBigInteger(goal.amount),
       due_date: goal.due_date ? BigInt(goal.due_date) : null,
       is_archived: goal.is_archived ?? false,
+      // Older clients don't send these, so only change them when the request has them.
+      ...(goal.icon_key !== undefined ? { icon_key: goal.icon_key } : {}),
+      ...(goal.color_gradient !== undefined ? { color_gradient: goal.color_gradient } : {}),
       updated_at: BigInt(timestamp),
     };
 
