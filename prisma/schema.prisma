@@ -310,13 +310,14 @@ model transaction_has_tags {
 }
 
 model otp_codes {
-  otp_id        BigInt  @id @default(autoincrement())
-  users_user_id BigInt
-  code          String  @unique(map: "otp_codes_pk_2") @db.VarChar(200)
-  used          Boolean
-  created_at    BigInt
-  expires_at    BigInt
-  users         users   @relation(fields: [users_user_id], references: [user_id], onDelete: NoAction, onUpdate: NoAction, map: "otp_codes_users_user_id_fk")
+  otp_id          BigInt  @id @default(autoincrement())
+  users_user_id   BigInt
+  code            String  @unique(map: "otp_codes_pk_2") @db.VarChar(200)
+  used            Boolean
+  created_at      BigInt
+  expires_at      BigInt
+  failed_attempts Int     @default(0)
+  users           users   @relation(fields: [users_user_id], references: [user_id], onDelete: NoAction, onUpdate: NoAction, map: "otp_codes_users_user_id_fk")
 
   @@index([users_user_id], map: "otp_codes_users_user_id_fk")
 }

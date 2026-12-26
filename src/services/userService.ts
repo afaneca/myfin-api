@@ -20,6 +20,8 @@ import TransactionService from './transactionService.js';
 
 const User = prisma.users;
 
+const MAX_OTP_FAILED_ATTEMPTS = 5;
+
 interface CategoriesEntitiesTagsOutput {
   categories?: Array<{ category_id: bigint; name: string; type: string }>;
   entities?: Array<{ entity_id: bigint; name: string }>;
@@ -381,8 +383,8 @@ const userService = {
     otp: string,
     newPassword: string,
     dbClient = undefined
-  ) =>
-    performDatabaseRequest(async (prismaTx) => {
+  ) => {
+    const passwordWasChanged = await performDatabaseRequest(async (prismaTx) => {
       // Get user
       const data = await getRecoveryUserRecordByUsername(username, prismaTx);
 
@@ -394,22 +396,30 @@ const userService = {
       }
 
       // Validate otp
-      const code = await prismaTx.otp_codes
-        .findFirstOrThrow({
-          where: {
-            users_user_id: data.user_id,
-            expires_at: {
-              gte: DateTimeUtils.getCurrentUnixTimestamp(),
-            },
+      const code = await prismaTx.otp_codes.findFirst({
+        where: {
+          users_user_id: data.user_id,
+          expires_at: {
+            gte: DateTimeUtils.getCurrentUnixTimestamp(),
           },
-        })
-        .catch(() => {
-          throw APIError.notAuthorized('OTP Not Valid');
-        });
+        },
+      });
+      if (!code) return false;
 
       if (!cryptoUtils.verifyPassword(otp, code.code)) {
-        throw APIError.notAuthorized('OTP Not Valid');
+        // Wrong codes are counted, and the code stops working after too many
+        const updatedCode = await prismaTx.otp_codes.update({
+          where: { otp_id: code.otp_id },
+          data: { failed_attempts: { increment: 1 } },
+        });
+        if (updatedCode.failed_attempts >= MAX_OTP_FAILED_ATTEMPTS) {
+          await prismaTx.otp_codes.delete({ where: { otp_id: code.otp_id } });
+        }
+        return false;
       }
+
+      // A code works only once
+      await prismaTx.otp_codes.deleteMany({ where: { users_user_id: data.user_id } });
 
       // Update password
       const hashedPassword = cryptoUtils.hashPassword(newPassword);
@@ -417,7 +427,16 @@ const userService = {
         where: { user_id: data.user_id },
         data: { password: hashedPassword },
       });
-    }, dbClient),
+
+      await SessionManager.endAllSessionsForUser(data.user_id, prismaTx);
+      return true;
+    }, dbClient);
+
+    // Thrown after the transaction so that the failed attempt is saved
+    if (!passwordWasChanged) {
+      throw APIError.notAuthorized('OTP Not Valid');
+    }
+  },
   changeCurrency: async (userId: bigint, currency: string, dbClient = undefined) => {
     const supportedCurrencyCodes = Object.values(MYFIN.CURRENCIES).map((currency) => currency.code);
     if (!supportedCurrencyCodes.includes(currency)) {

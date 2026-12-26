@@ -4,12 +4,14 @@ import { prisma } from '../../src/config/prisma.js';
 import { UserErrorCodes } from '../../src/errorHandling/apiError.js';
 import { i18n } from '../../src/middlewares/i18n.js';
 import AccountService from '../../src/services/accountService.js';
+import EmailService from '../../src/services/emailService.js';
 import StatsService from '../../src/services/statsService.js';
 import UserService from '../../src/services/userService.js';
+import Logger from '../../src/utils/Logger.js';
 import BackupManager from '../../src/utils/backupManager.js';
 import DemoAccountScheduler from '../../src/utils/demoAccountScheduler.js';
 import DemoDataManager from '../../src/utils/demoDataManager.js';
-import Logger from '../../src/utils/Logger.js';
+import SessionManager from '../../src/utils/sessionManager.js';
 import userBackupMock from './mock/user-backup.mock.json';
 import userBackupHugeVersionMock from './mock/user-backup_999999_major_version.mock.json';
 import { expectThrowErrorCode, expectThrowErrorRationale } from './utils/testUtils.js';
@@ -302,6 +304,76 @@ describe('User tests', () => {
         403,
         UserErrorCodes.DemoPasswordChangeNotAllowed
       );
+    });
+  });
+
+  describe('password recovery', () => {
+    const requestOtp = async (username = 'demo') => {
+      const sendEmail = vi.spyOn(EmailService, 'sendEmail').mockResolvedValue(true);
+      try {
+        await UserService.sendOtpForRecovery(username, i18n.t);
+        if (!sendEmail.mock.calls.length) return null;
+        const otp = String(sendEmail.mock.calls[0][2]).match(/>(\d{6})</)?.[1];
+        expect(otp).toBeDefined();
+        return otp as string;
+      } finally {
+        sendEmail.mockRestore();
+      }
+    };
+
+    const wrongOtpFor = (otp: string) => (otp === '000000' ? '111111' : '000000');
+
+    const isSessionValid = (sessionkey: string, mobile: boolean) =>
+      SessionManager.checkIfSessionKeyIsValid(sessionkey, 'demo', false, mobile).catch(() => false);
+
+    test('A recovery code works only once', async () => {
+      const otp = await requestOtp();
+      await UserService.setNewPassword('demo', otp, 'new-password');
+
+      await expectThrowErrorCode(() => UserService.setNewPassword('demo', otp, 'other'), 401);
+      await UserService.attemptLogin('demo', 'new-password', false);
+    });
+
+    test('A recovery code stops working after too many wrong tries', async () => {
+      const otp = await requestOtp();
+      for (let i = 0; i < 5; i++) {
+        await expectThrowErrorCode(
+          () => UserService.setNewPassword('demo', wrongOtpFor(otp), 'new-password'),
+          401
+        );
+      }
+
+      await expectThrowErrorCode(
+        () => UserService.setNewPassword('demo', otp, 'new-password'),
+        401
+      );
+      await UserService.attemptLogin('demo', '123', false);
+    });
+
+    test('A recovery code still works after a few wrong tries', async () => {
+      const otp = await requestOtp();
+      for (let i = 0; i < 4; i++) {
+        await expectThrowErrorCode(
+          () => UserService.setNewPassword('demo', wrongOtpFor(otp), 'new-password'),
+          401
+        );
+      }
+
+      await UserService.setNewPassword('demo', otp, 'new-password');
+      await UserService.attemptLogin('demo', 'new-password', false);
+    });
+
+    test('Resetting the password signs out web and mobile sessions', async () => {
+      const web = await UserService.attemptLogin('demo', '123', false);
+      const mobile = await UserService.attemptLogin('demo', '123', true);
+      expect(await isSessionValid(web.sessionkey as string, false)).toBe(true);
+      expect(await isSessionValid(mobile.sessionkey_mobile as string, true)).toBe(true);
+
+      const otp = await requestOtp();
+      await UserService.setNewPassword('demo', otp, 'new-password');
+
+      expect(await isSessionValid(web.sessionkey as string, false)).toBe(false);
+      expect(await isSessionValid(mobile.sessionkey_mobile as string, true)).toBe(false);
     });
   });
 
