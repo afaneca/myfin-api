@@ -169,6 +169,11 @@ describe('User tests', () => {
         ).toBe(401);
         // Missing session key
         expect(await getAccountsStatus(baseUrl, { authusername: user.username })).toBe(401);
+        // Unknown or missing username
+        expect(
+          await getAccountsStatus(baseUrl, { authusername: 'nobody', sessionkey: webToken })
+        ).toBe(401);
+        expect(await getAccountsStatus(baseUrl, { sessionkey: webToken })).toBe(401);
         expect(
           await getAccountsStatus(baseUrl, { authusername: user.username, mobile: 'true' })
         ).toBe(401);

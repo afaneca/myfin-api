@@ -203,7 +203,8 @@ const userService = {
       where: whereCondition,
       select: selectCondition,
     });
-    return (user as { user_id: bigint }).user_id;
+    if (!user) throw APIError.notAuthorized();
+    return user.user_id as bigint;
   },
   setupLastUpdateTimestamp: async (userId, timestamp, prismaClient = prisma) => {
     return prismaClient.users.update({

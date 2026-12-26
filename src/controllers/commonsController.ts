@@ -29,10 +29,10 @@ const checkAuthSessionValidity = async (req: Request, renewTrustLimit = true) =>
   const sessionkey: string = req.get('sessionkey');
   const username: string = req.get('authusername');
   const mobile: boolean = req.get('mobile') === 'true';
-  const userId: bigint = await userService.getUserIdFromUsername(username);
 
-  // Throws when the session is not valid
+  // Throws when the session is not valid, also for a missing or unknown username
   await SessionManager.checkIfSessionKeyIsValid(sessionkey, username, renewTrustLimit, mobile);
+  const userId: bigint = await userService.getUserIdFromUsername(username);
   return {
     sessionkey,
     username,
