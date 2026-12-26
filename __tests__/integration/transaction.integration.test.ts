@@ -539,4 +539,53 @@ describe('Transaction tests', () => {
     );
     expect(await prisma.transactions.count()).toBe(1);
   });
+
+  test('A split that fails leaves the original transaction and its tags as they were', async () => {
+    const date = DateTimeUtils.getUnixTimestampFromDate(new Date(2025, 5, 10, 9));
+    const original = await TransactionService.createTransaction(user.user_id, {
+      type: MYFIN.TRX_TYPES.EXPENSE,
+      amount: 100,
+      account_from_id: account1.account_id,
+      account_to_id: null,
+      category_id: null,
+      entity_id: null,
+      date_timestamp: date,
+      description: 'Groceries',
+      is_essential: false,
+      tags: ['food'],
+    });
+
+    await expectThrowErrorCode(
+      () =>
+        TransactionService.updateTransaction(user.user_id, {
+          transaction_id: original.transaction_id,
+          new_type: MYFIN.TRX_TYPES.EXPENSE,
+          new_amount: 60,
+          new_description: 'Groceries',
+          new_date_timestamp: date,
+          new_account_from_id: account1.account_id,
+          new_account_to_id: undefined,
+          new_category_id: undefined,
+          new_entity_id: undefined,
+          new_is_essential: false,
+          tags: ['home'],
+          is_split: true,
+          split_amount: 40,
+          split_type: MYFIN.TRX_TYPES.TRANSFER,
+          split_account_from: account1.account_id,
+          split_description: 'Split part',
+          split_tags: [],
+        }),
+      400
+    );
+
+    const stored = await prisma.transactions.findUniqueOrThrow({
+      where: { transaction_id: original.transaction_id },
+      include: { transaction_has_tags: { include: { tags: true } } },
+    });
+    expect(Number(stored.amount)).toBe(100_00);
+    expect(stored.transaction_has_tags.map((link) => link.tags.name)).toEqual(['food']);
+    expect(await prisma.transactions.count()).toBe(1);
+    await assertCurrentAccountBalance(account1.account_id, -100);
+  });
 });
