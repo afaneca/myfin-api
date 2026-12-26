@@ -6,7 +6,11 @@ import TransactionService from '../../src/services/transactionService.js';
 import UserService from '../../src/services/userService.js';
 import DateTimeUtils from '../../src/utils/DateTimeUtils.js';
 import ConvertUtils from '../../src/utils/convertUtils.js';
-import { assertAccountBalanceAtMonth, assertCurrentAccountBalance } from './utils/testUtils.js';
+import {
+  assertAccountBalanceAtMonth,
+  assertCurrentAccountBalance,
+  expectThrowErrorCode,
+} from './utils/testUtils.js';
 
 describe('Transaction tests', () => {
   let user: { user_id: bigint; username: string };
@@ -465,5 +469,74 @@ describe('Transaction tests', () => {
     // A later transaction starts from the months that the delete rebuilt
     await addIncome(account1.account_id, 1, new Date(2026, 6, 10, 12));
     await assertCurrentAccountBalance(account1.account_id, 148);
+  });
+
+  test('Each type keeps only the accounts it uses, and bad types or accounts are refused', async () => {
+    const base = {
+      amount: 10,
+      category_id: null,
+      date_timestamp: DateTimeUtils.getUnixTimestampFromDate(new Date(2025, 5, 10, 9)),
+      description: 'Type check',
+      entity_id: null,
+      is_essential: false,
+      tags: [],
+    };
+    const expense = await TransactionService.createTransaction(user.user_id, {
+      ...base,
+      type: MYFIN.TRX_TYPES.EXPENSE,
+      account_from_id: account1.account_id,
+      account_to_id: account2.account_id,
+    });
+    expect(expense.accounts_account_to_id).toBeNull();
+    await assertCurrentAccountBalance(account1.account_id, -10);
+    await assertCurrentAccountBalance(account2.account_id, 0);
+
+    await TransactionService.updateTransaction(user.user_id, {
+      transaction_id: expense.transaction_id,
+      new_type: MYFIN.TRX_TYPES.INCOME,
+      new_amount: 10,
+      new_description: 'Type check',
+      new_date_timestamp: base.date_timestamp,
+      new_account_from_id: account1.account_id,
+      new_account_to_id: account2.account_id,
+      new_category_id: undefined,
+      new_entity_id: undefined,
+      new_is_essential: false,
+      is_split: false,
+      split_tags: [],
+    });
+    const income = await prisma.transactions.findUniqueOrThrow({
+      where: { transaction_id: expense.transaction_id },
+    });
+    expect(income.accounts_account_from_id).toBeNull();
+    await assertCurrentAccountBalance(account1.account_id, 0);
+    await assertCurrentAccountBalance(account2.account_id, 10);
+
+    const refused = [
+      { type: 'X', account_from_id: account1.account_id, account_to_id: account2.account_id },
+      { type: MYFIN.TRX_TYPES.EXPENSE, account_from_id: null, account_to_id: account2.account_id },
+      { type: MYFIN.TRX_TYPES.INCOME, account_from_id: account1.account_id, account_to_id: null },
+      { type: MYFIN.TRX_TYPES.TRANSFER, account_from_id: account1.account_id, account_to_id: null },
+      {
+        type: MYFIN.TRX_TYPES.TRANSFER,
+        account_from_id: account1.account_id,
+        account_to_id: account1.account_id,
+      },
+    ];
+    for (const fields of refused) {
+      await expectThrowErrorCode(
+        () => TransactionService.createTransaction(user.user_id, { ...base, ...fields }),
+        400
+      );
+    }
+    await expectThrowErrorCode(
+      () =>
+        TransactionService.createTransactionsInBulk(user.user_id, [
+          { ...base, type: MYFIN.TRX_TYPES.EXPENSE, account_from_id: account1.account_id },
+          { ...base, ...refused[0] },
+        ]),
+      400
+    );
+    expect(await prisma.transactions.count()).toBe(1);
   });
 });

@@ -305,16 +305,51 @@ const assertCategoriesAndEntitiesBelongToUser = async (
   }
 };
 
+/**
+ * Throws if the type isn't expense, income or transfer, or if its accounts don't fit it. An expense
+ * keeps only its source account and an income only its destination account.
+ */
+const checkTypeAndAccounts = <T extends bigint | number | null | undefined>(
+  type: string,
+  accountFromId: T,
+  accountToId: T
+) => {
+  const validTypes: string[] = [
+    MYFIN.TRX_TYPES.EXPENSE,
+    MYFIN.TRX_TYPES.INCOME,
+    MYFIN.TRX_TYPES.TRANSFER,
+  ];
+  if (!validTypes.includes(type)) {
+    throw APIError.badRequest('The transaction type must be E, I or T.');
+  }
+  const accounts = {
+    accountFromId: type === MYFIN.TRX_TYPES.INCOME ? undefined : accountFromId,
+    accountToId: type === MYFIN.TRX_TYPES.EXPENSE ? undefined : accountToId,
+  };
+  const problem = accountProblem(type, accounts.accountFromId, accounts.accountToId);
+  if (problem) throw APIError.badRequest(problem);
+  return accounts;
+};
+
 const createTransaction = async (
   userId: bigint,
   trx: CreateTransactionType,
   dbClient = undefined
 ) => {
   //Logger.addStringifiedLog(trx);
+  // Every account sent must belong to the user, also one the type doesn't use
+  const sentAccountIds = [trx.account_from_id, trx.account_to_id];
+  const { accountFromId, accountToId } = checkTypeAndAccounts(
+    trx.type,
+    trx.account_from_id,
+    trx.account_to_id
+  );
+  trx.account_from_id = accountFromId;
+  trx.account_to_id = accountToId;
   trx.amount = ConvertUtils.convertFloatToBigInteger(trx.amount);
   return performDatabaseRequest(async (prismaTx) => {
     // Make sure account(s), category and entity belong to user
-    await assertAccountsBelongToUser(userId, [trx.account_from_id, trx.account_to_id], prismaTx);
+    await assertAccountsBelongToUser(userId, sentAccountIds, prismaTx);
     await assertCategoriesAndEntitiesBelongToUser(
       userId,
       [trx.category_id],
@@ -555,10 +590,17 @@ const updateTransaction = async (
   updatedTrx: UpdatedTrxType,
   dbClient = undefined
 ) => {
+  const { accountFromId, accountToId } = checkTypeAndAccounts(
+    updatedTrx.new_type,
+    updatedTrx.new_account_from_id,
+    updatedTrx.new_account_to_id
+  );
   const trx = {
     ...updatedTrx,
     ...{
       new_amount: ConvertUtils.convertFloatToBigInteger(updatedTrx.new_amount),
+      new_account_from_id: accountFromId,
+      new_account_to_id: accountToId,
     },
   };
   /* trx.amount = ConvertUtils.convertFloatToBigInteger(trx.amount); */
@@ -621,8 +663,8 @@ const updateTransaction = async (
     await assertAccountsBelongToUser(
       userId,
       [
-        trx.new_account_from_id,
-        trx.new_account_to_id,
+        updatedTrx.new_account_from_id,
+        updatedTrx.new_account_to_id,
         trx.split_account_from,
         trx.split_account_to,
       ],
