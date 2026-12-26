@@ -20,7 +20,7 @@ const createTransactionSchema = joi.object({
   asset_id: joi.number().required(),
   type: joi
     .string()
-    .allow(
+    .valid(
       MYFIN.INVEST.TRX_TYPE.BUY,
       MYFIN.INVEST.TRX_TYPE.SELL,
       MYFIN.INVEST.TRX_TYPE.COST,
@@ -100,7 +100,7 @@ const updateTransactionSchema = joi.object({
   asset_id: joi.number().required(),
   type: joi
     .string()
-    .allow(
+    .valid(
       MYFIN.INVEST.TRX_TYPE.BUY,
       MYFIN.INVEST.TRX_TYPE.SELL,
       MYFIN.INVEST.TRX_TYPE.INCOME,
