@@ -361,9 +361,9 @@ class AccountService {
     return performDatabaseRequest(async (prismaTx) => {
       const nextMonth = month < 12 ? month + 1 : 1;
       const nextMonthsYear = month < 12 ? year : year + 1;
-      const toDate = DateTimeUtils.getUnixTimestampFromDate(
-        new Date(nextMonthsYear, nextMonth - 1, 1)
-      );
+      // The month ends one second before the next month starts
+      const toDate =
+        DateTimeUtils.getUnixTimestampFromDate(new Date(nextMonthsYear, nextMonth - 1, 1)) - 1;
       const fromDate = DateTimeUtils.getUnixTimestampFromDate(new Date(year, month - 1, 1));
 
       const amounts =

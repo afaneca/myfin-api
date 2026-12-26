@@ -296,9 +296,9 @@ const getAmountForTagInMonth = async (
 ): Promise<CalculatedEntityAmounts> => {
   const nextMonth = month < 12 ? month + 1 : 1;
   const nextMonthsYear = month < 12 ? year : year + 1;
-  const maxDate = DateTimeUtils.getUnixTimestampFromDate(
-    new Date(nextMonthsYear, nextMonth - 1, 1)
-  );
+  // The month ends one second before the next month starts
+  const maxDate =
+    DateTimeUtils.getUnixTimestampFromDate(new Date(nextMonthsYear, nextMonth - 1, 1)) - 1;
   const minDate = DateTimeUtils.getUnixTimestampFromDate(new Date(year, month - 1, 1));
   /* Logger.addLog(`cat id: ${categoryId} | month: ${month} | year: ${year} | minDate: ${minDate} | maxDate: ${maxDate}`); */
   const amounts = await getAmountForTagInPeriod(

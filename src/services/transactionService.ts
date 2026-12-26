@@ -852,7 +852,7 @@ const getAllTransactionsForUserInCategoryAndInMonth = async (
                               AND transactions.date_timestamp >= ${DateTimeUtils.getUnixTimestampFromDate(
                                 minDate
                               )}
-                              AND transactions.date_timestamp <= ${DateTimeUtils.getUnixTimestampFromDate(
+                              AND transactions.date_timestamp < ${DateTimeUtils.getUnixTimestampFromDate(
                                 maxDate
                               )}
                             GROUP BY transaction_id
