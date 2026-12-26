@@ -311,6 +311,25 @@ describe('User tests', () => {
       await UserService.attemptLogin('demo', '456', false);
     });
 
+    test('A restore upload is refused before it is read when the session is not valid', async () => {
+      const session = await UserService.attemptLogin('demo', '123', false);
+      await withTestServer(async (baseUrl) => {
+        const upload = async (sessionkey: string) => {
+          const response = await fetch(`${baseUrl}/user/restore`, {
+            method: 'PUT',
+            headers: { authusername: 'demo', sessionkey, 'Content-Type': 'application/json' },
+            body: '{"not json',
+          });
+          await response.text();
+          return response.status;
+        };
+
+        // The body can't be parsed, so only a check that runs first gives 401
+        expect(await upload('invalid')).toBe(401);
+        expect(await upload(session.sessionkey as string)).not.toBe(401);
+      });
+    });
+
     test('Password recovery change should be blocked for demo accounts', async () => {
       await setDemoFlag(user.user_id, true);
 

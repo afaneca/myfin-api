@@ -3,6 +3,7 @@ import cors from 'cors';
 import express from 'express';
 import helmet from 'helmet';
 import { buildInfo } from './config/buildInfo.js';
+import CommonsController from './controllers/commonsController.js';
 import { buildOpenApiDocument, registerSwagger } from './docs/openApi.js';
 import { registerMcp } from './mcp/index.js';
 import { mcpOriginGuard } from './mcp/server.js';
@@ -26,7 +27,15 @@ app.use(helmet());
 app.use(i18n.middleware());
 app.use(headerInjector);
 
-// payload size exception for /user/restore endpoint
+// payload size exception for /user/restore endpoint, read only for a signed-in user
+app.use('/user/restore', async (req, _res, next) => {
+  try {
+    await CommonsController.checkAuthSessionValidity(req, false);
+    next();
+  } catch (err) {
+    next(err);
+  }
+});
 app.use('/user/restore', express.json({ limit: '100mb' }));
 app.use(
   '/user/restore',
