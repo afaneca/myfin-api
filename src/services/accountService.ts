@@ -146,6 +146,9 @@ class AccountService {
           }
         }
 
+        // Tag and goal links point at the rows being deleted, so they go first
+        await prismaTx.transaction_has_tags.deleteMany({ where: { transactions: accountTrxFilter } });
+        await prismaTx.goal_has_account.deleteMany({ where: { accounts_account_id: accountId } });
         await prismaTx.transactions.deleteMany({ where: accountTrxFilter });
         await prismaTx.balances_snapshot.deleteMany({ where: { accounts_account_id: accountId } });
         await prismaTx.accounts.delete({ where: { account_id: accountId } });
