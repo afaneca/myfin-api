@@ -230,10 +230,11 @@ const restoreUserSchema = joi.object({
     .items(joi.object().pattern(joi.string(), joi.any()))
     .required(),
   invest_assets: joi.array().items(joi.object().pattern(joi.string(), joi.any())).required(),
+  // Only in older backups, and ignored
   invest_desired_allocations: joi
     .array()
     .items(joi.object().pattern(joi.string(), joi.any()))
-    .required(),
+    .optional(),
   invest_transactions: joi.array().items(joi.object().pattern(joi.string(), joi.any())).required(),
   rules: joi.array().items(joi.object().pattern(joi.string(), joi.any())).required(),
   goals: joi.array().items(joi.object().pattern(joi.string(), joi.any())).required(),

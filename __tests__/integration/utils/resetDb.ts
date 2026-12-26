@@ -15,7 +15,6 @@ export default async () => {
     prisma.balances_snapshot.deleteMany(),
     prisma.budgets_has_categories.deleteMany(),
     prisma.invest_asset_evo_snapshot.deleteMany(),
-    prisma.invest_desired_allocations.deleteMany(),
     prisma.invest_transactions.deleteMany(),
     prisma.invest_assets.deleteMany(),
     prisma.rules.deleteMany(),

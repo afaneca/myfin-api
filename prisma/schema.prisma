@@ -176,17 +176,6 @@ model invest_assets {
   @@index([users_user_id], map: "fk_invest_assets_users1_idx")
 }
 
-model invest_desired_allocations {
-  desired_allocations_id BigInt @unique(map: "desired_allocations_id_UNIQUE") @default(autoincrement())
-  type                   String @unique(map: "type_UNIQUE") @db.VarChar(75)
-  alloc_percentage       Float? @db.Float
-  users_user_id          BigInt
-  users                  users  @relation(fields: [users_user_id], references: [user_id], onDelete: NoAction, onUpdate: NoAction, map: "invest_desired_allocations_users_user_id_fk")
-
-  @@id([desired_allocations_id, type])
-  @@index([users_user_id], map: "fk_invest_desired_allocations_users1_idx")
-}
-
 model invest_transactions {
   transaction_id         BigInt                   @id @unique(map: "transaction_id_UNIQUE") @default(autoincrement())
   date_timestamp         BigInt
@@ -269,7 +258,6 @@ model users {
   budgets_has_categories     budgets_has_categories[]
   categories                 categories[]
   entities                   entities[]
-  invest_desired_allocations invest_desired_allocations[]
   otp_codes                  otp_codes[]
   rules                      rules[]
   tags                       tags[]
