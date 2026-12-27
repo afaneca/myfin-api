@@ -305,6 +305,18 @@ const buildOperation = (
     tags: [group.tag],
   };
 
+  if (route.handlerName === 'getYearAllocationSummary') {
+    operation.description =
+      'One row per UTC year with activity, newest first. Amounts in currency units. Saved is income minus spending. Allocated is net savings deposits plus net investments. Remaining is saved minus allocated.';
+  }
+  if (route.handlerName === 'getYearAllocationTransactions') {
+    operation.description =
+      'Zero-based pages ordered newest first. Filter by category id for income or spending (0 for uncategorized) or account id for savings or investments. Omit id for the whole group. Count and signed total cover all matching pages. Each result includes the original amount and signed_amount, negative for withdrawals.';
+  }
+  if (route.handlerName === 'getYearByYearIncomeExpenseDistribution') {
+    operation.description =
+      'Includes allocation by income and expense category and by savings and investment account. Transfers across account types count once on each applicable side, regardless of budget exclusions. Remaining cash is income less expenses and net deposits.';
+  }
   if (group.basePath === '/invest/trx' && schemas.body) {
     operation.description =
       'For COST and INCOME supply exactly one positive amount (total_price) or unit quantity (units). Set the other field to zero.';

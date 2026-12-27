@@ -4,6 +4,7 @@ import APIError from '../errorHandling/apiError.js';
 import DateTimeUtils from '../utils/DateTimeUtils.js';
 import Logger from '../utils/Logger.js';
 import ConvertUtils from '../utils/convertUtils.js';
+import { yearlyTransactionOwnershipFilter } from '../utils/yearlyTransactionOwnershipFilter.js';
 import AccountService from './accountService.js';
 import CategoryService from './categoryService.js';
 import EntityService from './entityService.js';
@@ -1028,18 +1029,13 @@ const getYearOfFirstTransactionForUser = async (
   userId: bigint,
   dbClient = prisma
 ): Promise<number> => {
-  const result = await dbClient.$queryRaw`SELECT YEAR(FROM_UNIXTIME(date_timestamp)) as 'year'
-                                          FROM transactions
-                                                 LEFT JOIN accounts account_from
-                                                            ON account_from.account_id = transactions.accounts_account_from_id
-                                                 LEFT JOIN accounts account_to
-                                                            ON account_to.account_id = transactions.accounts_account_to_id
-                                          WHERE account_from.users_user_id = ${userId}
-                                             OR account_to.users_user_id = ${userId}
-                                          ORDER BY date_timestamp ASC
-                                          LIMIT 1`;
-
-  return Number(result[0].year);
+  const [first] = await dbClient.$queryRaw<{ earliest: bigint | null }[]>`
+    SELECT MIN(date_timestamp) AS earliest
+    FROM transactions
+    WHERE type IN ('I', 'E', 'T') ${yearlyTransactionOwnershipFilter(userId)}`;
+  return first.earliest === null
+    ? new Date().getUTCFullYear()
+    : new Date(Number(first.earliest) * 1000).getUTCFullYear();
 };
 
 const getDateTimestampOfFirstTransactionForUser = async (

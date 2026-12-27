@@ -2,6 +2,10 @@ import type { NextFunction, Request, Response } from 'express';
 import joi from 'joi';
 import APIError from '../errorHandling/apiError.js';
 import StatsService from '../services/statsService.js';
+import {
+  compareYearAllocations,
+  getAllocationTransactions,
+} from '../services/yearAllocationService.js';
 import Logger from '../utils/Logger.js';
 import CommonsController from './commonsController.js';
 
@@ -119,7 +123,7 @@ const getCategoryEntityTagIncomeEvolution = async (
 
 const getYearByYearIncomeExpenseDistributionSchema = joi
   .object({
-    year: joi.number().required(),
+    year: joi.number().integer().min(1000).max(9999).required(),
   })
   .unknown(true);
 
@@ -138,6 +142,38 @@ const getYearByYearIncomeExpenseDistribution = async (
     res.json(data);
   } catch (err) {
     Logger.addLog(err);
+    next(err || APIError.internalServerError());
+  }
+};
+
+const getYearAllocationSummary = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const session = await CommonsController.checkAuthSessionValidity(req);
+    const data = await compareYearAllocations(session.userId);
+    res.json(data);
+  } catch (err) {
+    next(err || APIError.internalServerError());
+  }
+};
+
+const getYearAllocationTransactionsSchema = joi
+  .object({
+    year: joi.number().integer().min(1000).max(9999).required(),
+    kind: joi.string().valid('income', 'spending', 'savings', 'investments').required(),
+    id: joi.number().integer().min(0),
+    direction: joi.string().valid('all', 'deposits', 'withdrawals').default('all'),
+    page: joi.number().integer().min(0).max(10000000).default(0),
+    page_size: joi.number().integer().min(1).max(100).default(10),
+  })
+  .unknown(true);
+
+const getYearAllocationTransactions = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const session = await CommonsController.checkAuthSessionValidity(req);
+    const input = await getYearAllocationTransactionsSchema.validateAsync(req.query);
+    const data = await getAllocationTransactions(session.userId, input);
+    res.json(data);
+  } catch (err) {
     next(err || APIError.internalServerError());
   }
 };
@@ -161,6 +197,8 @@ const getMonthByMonthData = async (req: Request, res: Response, next: NextFuncti
 };
 
 export default {
+  getYearAllocationSummary,
+  getYearAllocationTransactions,
   getExpensesIncomeDistributionForMonth,
   getUserCounterStats,
   getMonthlyPatrimonyProjections,
