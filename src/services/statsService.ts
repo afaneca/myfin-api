@@ -12,6 +12,7 @@ import GoalService from './goalService.js';
 import RuleService from './ruleService.js';
 import TagService, { type CalculatedTagAmounts } from './tagService.js';
 import TransactionService from './transactionService.js';
+import { getYearAllocation } from './yearAllocationService.js';
 
 const getExpensesIncomeDistributionForMonth = async (
   userId: bigint,
@@ -490,6 +491,7 @@ interface ExpandedTagWithYearlyAmounts {
 }
 
 export interface YearByYearIncomeDistributionOutput {
+  allocation?: Awaited<ReturnType<typeof getYearAllocation>>;
   year_of_first_trx?: number;
   categories?: Array<ExpandedCategoryWithYearlyAmounts>;
   entities?: Array<ExpandedEntityWithYearlyAmounts>;
@@ -503,6 +505,7 @@ const getYearByYearIncomeExpenseDistribution = async (
 ): Promise<YearByYearIncomeDistributionOutput> =>
   performDatabaseRequest(async (prismaTx) => {
     const output: YearByYearIncomeDistributionOutput = {};
+    output.allocation = await getYearAllocation(prismaTx, userId, year);
     output.year_of_first_trx = await TransactionService.getYearOfFirstTransactionForUser(
       userId,
       prismaTx

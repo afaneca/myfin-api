@@ -207,6 +207,16 @@ export const routeGroups: RouteGroup[] = [
         path: '/year-by-year-income-expense-distribution',
         handlerName: 'getYearByYearIncomeExpenseDistribution',
       },
+      {
+        method: 'get',
+        path: '/year-allocation/summary',
+        handlerName: 'getYearAllocationSummary',
+      },
+      {
+        method: 'get',
+        path: '/year-allocation/transactions',
+        handlerName: 'getYearAllocationTransactions',
+      },
       { method: 'get', path: '/dashboard/month-by-month', handlerName: 'getMonthByMonthData' },
     ],
   },
