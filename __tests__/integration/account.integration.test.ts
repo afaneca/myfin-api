@@ -16,6 +16,68 @@ describe('Account tests', () => {
     });
   });
 
+  test('Pages matching accounts by status, absolute balance and id for one user', async () => {
+    const other = await UserService.createUser({
+      username: 'other',
+      password: '123',
+      email: 'other@example.com',
+    });
+    const add = (
+      name: string,
+      balance: number,
+      type = 'CHEAC',
+      status = 'Ativa',
+      owner = user.user_id,
+      description = ''
+    ) =>
+      AccountService.createAccount(
+        {
+          name,
+          type,
+          status,
+          description,
+          exclude_from_budgets: false,
+          current_balance: balance,
+          users_user_id: owner,
+        },
+        owner
+      );
+    await add('Bank% closed', 500, 'CHEAC', 'Inativa');
+    await add('Bank% first', -25.25);
+    await add('Bank% second', 25.25, 'SAVAC');
+    await add('Bank% small', 10);
+    await add('Bank% credit', 500, 'CREAC');
+    await add('Bank other', 500, 'CHEAC', 'Ativa', user.user_id, 'My Bank% notes');
+    await add('Bank% private', 500, 'CHEAC', 'Ativa', other.user_id);
+
+    const options = { search: 'BANK%', types: ['CHEAC', 'SAVAC'], page_size: 2 };
+    const getPage = (page: number) =>
+      AccountService.getAccountPage(user.user_id, { ...options, page });
+    expect(await getPage(0)).toMatchObject({
+      count: 4,
+      results: [{ name: 'Bank% first' }, { name: 'Bank% second' }],
+    });
+    expect(await getPage(1)).toMatchObject({
+      count: 4,
+      results: [{ name: 'Bank% small' }, { name: 'Bank% closed' }],
+    });
+    expect(await getPage(2)).toEqual({ count: 4, results: [] });
+    const withNotes = await AccountService.getAccountPage(user.user_id, {
+      ...options,
+      search_description: true,
+    });
+    expect(withNotes).toMatchObject({
+      count: 5,
+      results: [{ name: 'Bank other' }, { name: 'Bank% first' }],
+    });
+    const activePage = await AccountService.getAccountPage(user.user_id, {
+      ...options,
+      page: 1,
+      include_inactive: false,
+    });
+    expect(activePage).toMatchObject({ count: 3, results: [{ name: 'Bank% small' }] });
+  });
+
   test('Balance is zero when account is created', async () => {
     await AccountService.createAccount(
       {
