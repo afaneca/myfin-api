@@ -61,6 +61,12 @@ describe('Account tests', () => {
       results: [{ name: 'Bank% small' }, { name: 'Bank% closed' }],
     });
     expect(await getPage(2)).toEqual({ count: 4, results: [] });
+    const activePage = await AccountService.getAccountPage(user.user_id, {
+      ...options,
+      page: 1,
+      include_inactive: false,
+    });
+    expect(activePage).toMatchObject({ count: 3, results: [{ name: 'Bank% small' }] });
   });
 
   test('Balance is zero when account is created', async () => {

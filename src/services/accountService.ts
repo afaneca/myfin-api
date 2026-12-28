@@ -566,17 +566,20 @@ class AccountService {
     {
       page = 0,
       page_size = 20,
+      include_inactive = true,
       search,
       types,
     }: {
       page?: number;
       page_size?: number;
+      include_inactive?: boolean;
       search?: string;
       types?: string[];
     }
   ) {
     return performDatabaseRequest(async (dbTx) => {
       const where = Prisma.sql`WHERE users_user_id = ${userId}
+        ${include_inactive ? Prisma.empty : Prisma.sql`AND status = ${MYFIN.ACCOUNT_STATUS.ACTIVE}`}
         ${search ? Prisma.sql`AND LOCATE(LOWER(${search}), LOWER(name)) > 0` : Prisma.empty}
         ${types?.length ? Prisma.sql`AND type IN (${Prisma.join(types)})` : Prisma.empty}`;
       const [total] = await dbTx.$queryRaw<{ count: bigint }[]>`

@@ -36,6 +36,7 @@ const createAccount = async (req, res, next) => {
 // READ
 const accountPageSchema = joi
   .object({
+    include_inactive: joi.boolean(),
     page: joi.number().integer().min(0).max(2147483647),
     page_size: joi.number().integer().min(1).max(100),
     search: joi.string().allow(''),
