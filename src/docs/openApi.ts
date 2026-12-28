@@ -307,7 +307,7 @@ const buildOperation = (
 
   if (route.handlerName === 'getAllAccountsForUser') {
     operation.description =
-      'Returns all accounts as an array. Supply page (zero-based) or page_size (default 20) for { results, count }. Set include_inactive=false to return only active accounts. Search by name and repeat types for account types. Count covers all matches. Active accounts come first, then largest absolute balances within each status.';
+      'Returns all accounts as an array. Supply page (zero-based) or page_size (default 20) for { results, count }. Set include_inactive=false to return only active accounts. Search by name, optionally including descriptions with search_description=true. Repeat types for account types. Count covers all matches. Active accounts come first, then largest absolute balances within each status.';
   }
   if (route.handlerName === 'getYearAllocationSummary') {
     operation.description =
