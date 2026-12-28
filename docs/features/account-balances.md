@@ -31,9 +31,3 @@ Integration tests for these cases are in `__tests__/integration/transaction.inte
 - **A rebuild deletes every later snapshot before replaying,** so no month keeps a value from an older state (fixed with PR #317).
 - **Deleting an account rebuilds the accounts on the other side of its transfers,** because deleting the transfers changes their balances too (PR #317).
 - **Accounts marked "exclude from budgets" still keep normal balances.** The flag only changes budget figures: transfers into such an account count as expenses there, which suits credit cards and loans.
-
-## Year-by-year allocation
-
-The annual allocation and its transaction lists share the filters in `src/services/yearAllocationService.ts`. Income and spending include uncategorized income and expense entries. Transfers count separately, based on the current account types even for categories excluded from budgets. Transfers between accounts of the same type are internal. A transfer from savings to investments reduces savings and increases investments by the same amount. Remaining cash is the year's income less expenses and net transfers into savings and investments. It is a flow for the year, independent of opening balances and market values.
-
-The existing category, entity and tag tables keep their budget rules, including transfers to accounts excluded from budgets.
