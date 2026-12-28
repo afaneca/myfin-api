@@ -311,7 +311,7 @@ const buildOperation = (
   }
   if (route.handlerName === 'getYearAllocationSummary') {
     operation.description =
-      'One row per UTC year with activity, newest first. Amounts in currency units. Saved is income minus spending. Allocated is net savings deposits plus net investments. Remaining is saved minus allocated.';
+      'One row per UTC year with activity, newest first. Amounts in currency units. Saved is income minus spending. Allocated is the money added to savings plus the money added to investments. Remaining is saved minus allocated.';
   }
   if (route.handlerName === 'getYearAllocationTransactions') {
     operation.description =
@@ -319,7 +319,7 @@ const buildOperation = (
   }
   if (route.handlerName === 'getYearByYearIncomeExpenseDistribution') {
     operation.description =
-      'Includes allocation by income and expense category and by savings and investment account. Transfers across account types count once on each applicable side, regardless of budget exclusions. Remaining cash is income less expenses and net deposits.';
+      'Includes allocation by income and expense category and by savings and investment account. Savings and investments count transfers across account types once on each applicable side, regardless of budget exclusions, plus income and expenses recorded on those accounts. Remaining cash is income less expenses and the money added to savings and investments.';
   }
   if (group.basePath === '/invest/trx' && schemas.body) {
     operation.description =

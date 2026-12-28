@@ -5,7 +5,7 @@ import { Prisma, type PrismaClient } from '../generated/prisma/client.js';
 import ConvertUtils from '../utils/convertUtils.js';
 
 type Kind = 'income' | 'spending' | 'savings' | 'investments';
-type Filter = {
+type TransactionFilter = {
   year: number;
   kind: Kind;
   id?: number;
@@ -17,10 +17,19 @@ const accountTypes = {
   savings: MYFIN.ACCOUNT_TYPES.SAVINGS,
   investments: MYFIN.ACCOUNT_TYPES.INVESTING,
 };
-const money = ConvertUtils.convertBigIntegerToFloat;
+const centsToAmount = ConvertUtils.convertBigIntegerToFloat;
 
-// Summary and drill-down use the same transaction boundaries and sign convention.
-function scope(userId: bigint, year: number | null, kind: Kind) {
+/**
+ * The transactions that make up one kind of the annual allocation. The summary, the comparison
+ * and the transaction list all build on this, so they always agree.
+ *
+ * Income and spending are every income and expense, whatever the account. Savings and
+ * investments are the money added to accounts of that type: transfers from other account types,
+ * plus income and expenses recorded on those accounts (such as interest, dividends and fees).
+ * That keeps remaining cash (income - spending - savings - investments) to what is left in the
+ * other accounts.
+ */
+function kindQuery(userId: bigint, year: number | null, kind: Kind) {
   const period =
     year === null
       ? Prisma.empty
@@ -39,28 +48,32 @@ function scope(userId: bigint, year: number | null, kind: Kind) {
         : Prisma.sql`t.type='E' AND src.account_id IS NOT NULL`;
     return {
       from: Prisma.sql`${from} AND ${condition}`,
-      id: Prisma.sql`c.category_id`,
-      name: Prisma.sql`c.name`,
-      incoming: Prisma.sql`TRUE`,
+      groupId: Prisma.sql`c.category_id`,
+      groupName: Prisma.sql`c.name`,
+      isDeposit: Prisma.sql`TRUE`,
     };
   }
   const type = accountTypes[kind];
-  const incoming = Prisma.sql`dst.type = ${type}`;
+  // Null-safe, so an expense (which has no destination) counts as a withdrawal, not as unknown.
+  const isDeposit = Prisma.sql`(dst.type <=> ${type})`;
   return {
-    from: Prisma.sql`${from} AND t.type='T' AND src.type <> dst.type AND (src.type = ${type} OR ${incoming})`,
-    id: Prisma.sql`IF(${incoming},dst.account_id,src.account_id)`,
-    name: Prisma.sql`IF(${incoming},dst.name,src.name)`,
-    incoming,
+    from: Prisma.sql`${from} AND (
+      (t.type='T' AND src.type <> dst.type AND (src.type = ${type} OR dst.type = ${type}))
+      OR (t.type='I' AND dst.type = ${type})
+      OR (t.type='E' AND src.type = ${type}))`,
+    groupId: Prisma.sql`IF(${isDeposit},dst.account_id,src.account_id)`,
+    groupName: Prisma.sql`IF(${isDeposit},dst.name,src.name)`,
+    isDeposit,
   };
 }
 
-type Group = {
+type GroupRow = {
   group_id: bigint | null;
   group_name: string | null;
   deposits: bigint;
   withdrawals: bigint;
 };
-export function summarize(rows: Group[]) {
+export function summarize(rows: GroupRow[]) {
   let deposits = 0n;
   let withdrawals = 0n;
   const items = rows.map((row) => {
@@ -71,34 +84,36 @@ export function summarize(rows: Group[]) {
     return {
       id: row.group_id,
       name: row.group_name,
-      deposits: money(added),
-      withdrawals: money(removed),
-      net: money(added - removed),
+      deposits: centsToAmount(added),
+      withdrawals: centsToAmount(removed),
+      net: centsToAmount(added - removed),
     };
   });
   return {
     cents: deposits - withdrawals,
     data: {
       items,
-      deposits: money(deposits),
-      withdrawals: money(withdrawals),
-      net: money(deposits - withdrawals),
+      deposits: centsToAmount(deposits),
+      withdrawals: centsToAmount(withdrawals),
+      net: centsToAmount(deposits - withdrawals),
     },
   };
 }
 
 export async function getYearAllocation(db: PrismaClient, userId: bigint, year: number) {
-  async function group(kind: Kind) {
-    const { id, name, incoming, from } = scope(userId, year, kind);
-    const rows = await db.$queryRaw<Group[]>`SELECT ${id} AS group_id, ${name} AS group_name,
-      SUM(IF(${incoming},t.amount,0)) AS deposits, SUM(IF(${incoming},0,t.amount)) AS withdrawals
+  async function summarizeKind(kind: Kind) {
+    const { groupId, groupName, isDeposit, from } = kindQuery(userId, year, kind);
+    const rows = await db.$queryRaw<
+      GroupRow[]
+    >`SELECT ${groupId} AS group_id, ${groupName} AS group_name,
+      SUM(IF(${isDeposit},t.amount,0)) AS deposits, SUM(IF(${isDeposit},0,t.amount)) AS withdrawals
       ${from} GROUP BY group_id, group_name ORDER BY deposits DESC, group_id`;
     return summarize(rows);
   }
-  const income = await group('income');
-  const spending = await group('spending');
-  const savings = await group('savings');
-  const investments = await group('investments');
+  const income = await summarizeKind('income');
+  const spending = await summarizeKind('spending');
+  const savings = await summarizeKind('savings');
+  const investments = await summarizeKind('investments');
 
   return {
     income: income.data,
@@ -112,17 +127,21 @@ export async function getYearAllocation(db: PrismaClient, userId: bigint, year: 
 function totals(income: bigint, spending: bigint, savings: bigint, investments: bigint) {
   const saved = income - spending;
   const allocated = savings + investments;
-  return { remaining: money(saved - allocated), saved: money(saved), allocated: money(allocated) };
+  return {
+    remaining: centsToAmount(saved - allocated),
+    saved: centsToAmount(saved),
+    allocated: centsToAmount(allocated),
+  };
 }
 
 export const compareYearAllocations = (userId: bigint) =>
   performDatabaseRequest(async (db) => {
     const kinds: Kind[] = ['income', 'spending', 'savings', 'investments'];
     const queries = kinds.map((kind) => {
-      const { from, incoming } = scope(userId, null, kind);
+      const { from, isDeposit } = kindQuery(userId, null, kind);
       // Add seconds to a UTC epoch so the database session timezone cannot shift New Year's Eve.
       return Prisma.sql`SELECT YEAR(TIMESTAMPADD(SECOND,t.date_timestamp,'1970-01-01')) AS calendar_year,
-        ${kind} AS kind, SUM(IF(${incoming},t.amount,-t.amount)) AS net
+        ${kind} AS kind, SUM(IF(${isDeposit},t.amount,-t.amount)) AS net
         ${from} GROUP BY calendar_year`;
     });
     const rows = await db.$queryRaw<{ calendar_year: number; kind: Kind; net: bigint }[]>(
@@ -139,29 +158,29 @@ export const compareYearAllocations = (userId: bigint) =>
       .sort(([a], [b]) => b - a)
       .map(([year, { income, spending, savings, investments }]) => ({
         year,
-        income: money(income),
-        spending: money(spending),
-        savings: money(savings),
-        investments: money(investments),
+        income: centsToAmount(income),
+        spending: centsToAmount(spending),
+        savings: centsToAmount(savings),
+        investments: centsToAmount(investments),
         ...totals(income, spending, savings, investments),
       }));
   });
 
-type Row = {
+type TransactionRow = {
   transaction_id: bigint;
   amount: bigint;
   date_timestamp: bigint;
-  incoming: number;
+  is_deposit: number;
   is_essential: boolean;
 };
-export const getAllocationTransactions = (userId: bigint, filter: Filter) =>
+export const getAllocationTransactions = (userId: bigint, filter: TransactionFilter) =>
   performDatabaseRequest(async (db) => {
     const { kind, year, page, page_size, direction } = filter;
-    const { id, incoming, from } = scope(userId, year, kind);
-    const account = kind === 'savings' || kind === 'investments';
-    // Zero selects uncategorized income or spending. An omitted id selects the whole group.
+    const { groupId, isDeposit, from } = kindQuery(userId, year, kind);
+    const byAccount = kind === 'savings' || kind === 'investments';
+    // Zero selects uncategorized income or spending. An omitted id selects the whole kind.
     if (filter.id !== undefined) {
-      const owned = account
+      const owned = byAccount
         ? await db.accounts.findFirst({
             where: {
               account_id: BigInt(filter.id),
@@ -177,27 +196,27 @@ export const getAllocationTransactions = (userId: bigint, filter: Filter) =>
           }));
       if (!owned) throw APIError.notAuthorized();
     }
-    const group =
+    const groupFilter =
       filter.id === undefined
         ? Prisma.empty
         : filter.id === 0
-          ? Prisma.sql`AND ${id} IS NULL`
-          : Prisma.sql`AND ${id}=${filter.id}`;
-    const sign =
+          ? Prisma.sql`AND ${groupId} IS NULL`
+          : Prisma.sql`AND ${groupId}=${filter.id}`;
+    const directionFilter =
       direction === 'all'
         ? Prisma.empty
-        : Prisma.sql`AND (${incoming})=${direction === 'deposits' ? 1 : 0}`;
-    const query = Prisma.sql`${from} ${group} ${sign}`;
+        : Prisma.sql`AND ${isDeposit}=${direction === 'deposits' ? 1 : 0}`;
+    const query = Prisma.sql`${from} ${groupFilter} ${directionFilter}`;
     const [sum] = await db.$queryRaw<
       { n: bigint; total: bigint }[]
-    >`SELECT COUNT(*) AS n, COALESCE(SUM(IF(${incoming},t.amount,-t.amount)),0) AS total ${query}`;
+    >`SELECT COUNT(*) AS n, COALESCE(SUM(IF(${isDeposit},t.amount,-t.amount)),0) AS total ${query}`;
     const rows = await db.$queryRaw<
-      Row[]
+      TransactionRow[]
     >`SELECT t.transaction_id,t.date_timestamp,t.amount,t.type,t.description,t.is_essential,
       src.account_id AS accounts_account_from_id, dst.account_id AS accounts_account_to_id,
       src.name AS account_from_name,dst.name AS account_to_name,c.category_id AS categories_category_id,c.name AS category_name,
       e.entity_id, e.name AS entity_name,
-      (${incoming}) AS incoming ${query}
+      ${isDeposit} AS is_deposit ${query}
       ORDER BY t.date_timestamp DESC,t.transaction_id DESC LIMIT ${page_size} OFFSET ${page * page_size}`;
     const tags = await db.transaction_has_tags.findMany({
       where: {
@@ -208,13 +227,13 @@ export const getAllocationTransactions = (userId: bigint, filter: Filter) =>
     });
     return {
       count: Number(sum.n),
-      total: money(BigInt(sum.total)),
-      results: rows.map(({ incoming: positive, ...row }) => ({
+      total: centsToAmount(BigInt(sum.total)),
+      results: rows.map(({ is_deposit, ...row }) => ({
         ...row,
         date_timestamp: Number(row.date_timestamp),
         is_essential: Number(row.is_essential),
-        amount: money(row.amount),
-        signed_amount: money(Number(positive) ? row.amount : -row.amount),
+        amount: centsToAmount(row.amount),
+        signed_amount: centsToAmount(Number(is_deposit) ? row.amount : -row.amount),
         tags: tags
           .filter((t) => t.transactions_transaction_id === row.transaction_id)
           .map((t) => t.tags),
