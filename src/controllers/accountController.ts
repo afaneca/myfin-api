@@ -34,9 +34,29 @@ const createAccount = async (req, res, next) => {
 };
 
 // READ
+const accountPageSchema = joi
+  .object({
+    include_inactive: joi.boolean(),
+    search_description: joi.boolean(),
+    page: joi.number().integer().min(0).max(2147483647),
+    page_size: joi.number().integer().min(1).max(100),
+    search: joi.string().allow(''),
+    types: joi
+      .array()
+      .items(joi.string().valid('CHEAC', 'SAVAC', 'INVAC', 'CREAC', 'OTHAC', 'WALLET', 'MEALAC'))
+      .single()
+      .max(7),
+  })
+  .unknown(true);
+
 const getAllAccountsForUser = async (req, res, next) => {
   try {
     const sessionData = await CommonsController.checkAuthSessionValidity(req);
+    const query = await accountPageSchema.validateAsync(req.query);
+    if (query.page !== undefined || query.page_size !== undefined) {
+      res.send(await AccountService.getAccountPage(sessionData.userId, query));
+      return;
+    }
     const accsList = await AccountService.getAllAccountsForUserWithAmounts(
       sessionData.userId,
       false
