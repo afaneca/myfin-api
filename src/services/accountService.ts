@@ -1,6 +1,6 @@
 import { performDatabaseRequest, prisma } from '../config/prisma.js';
 import { MYFIN } from '../consts.js';
-import type { Prisma } from '../generated/prisma/client.js';
+import { Prisma } from '../generated/prisma/client.js';
 import DateTimeUtils from '../utils/DateTimeUtils.js';
 import ConvertUtils from '../utils/convertUtils.js';
 import UserService from './userService.js';
@@ -559,6 +559,36 @@ class AccountService {
 
       await Promise.all(promises);
     }, dbClient);
+  }
+
+  static async getAccountPage(
+    userId: bigint,
+    {
+      page = 0,
+      page_size = 20,
+      search,
+      types,
+    }: {
+      page?: number;
+      page_size?: number;
+      search?: string;
+      types?: string[];
+    }
+  ) {
+    return performDatabaseRequest(async (dbTx) => {
+      const where = Prisma.sql`WHERE users_user_id = ${userId}
+        ${search ? Prisma.sql`AND LOCATE(LOWER(${search}), LOWER(name)) > 0` : Prisma.empty}
+        ${types?.length ? Prisma.sql`AND type IN (${Prisma.join(types)})` : Prisma.empty}`;
+      const [total] = await dbTx.$queryRaw<{ count: bigint }[]>`
+        SELECT COUNT(*) AS count FROM accounts ${where}`;
+      const results = await dbTx.$queryRaw`
+        SELECT account_id, name, type, description, status, color_gradient,
+               exclude_from_budgets, current_balance / 100 AS balance, users_user_id
+        FROM accounts ${where}
+        ORDER BY status, ABS(current_balance) DESC, account_id
+        LIMIT ${page_size} OFFSET ${page * page_size}`;
+      return { results, count: Number(total.count) };
+    });
   }
 
   static async getAllAccountsForUserWithAmounts(
