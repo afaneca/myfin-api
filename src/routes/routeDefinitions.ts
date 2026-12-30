@@ -105,6 +105,18 @@ export const routeGroups: RouteGroup[] = [
         path: '/recalculate-balance/all',
         handlerName: 'recalculateAllUserAccountsBalances',
       },
+      { method: 'get', path: '/:id/asset-value', handlerName: 'getAccountAssetValue' },
+      { method: 'post', path: '/:id/asset-value', handlerName: 'updateToAssetValue' },
+      {
+        method: 'get',
+        path: '/:id/asset-value/older-updates',
+        handlerName: 'getOlderAssetValueUpdates',
+      },
+      {
+        method: 'post',
+        path: '/:id/asset-value/older-updates',
+        handlerName: 'moveOlderAssetValueUpdates',
+      },
     ],
   },
   {

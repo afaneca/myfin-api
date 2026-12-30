@@ -71,7 +71,8 @@ class BudgetService {
                              AND (budgets_budget_id = ${budgetId})) b
       RIGHT JOIN categories ON categories.category_id = b.categories_category_id
       WHERE users_user_id = ${userId}
-        AND status = ${MYFIN.CATEGORY_STATUS.ACTIVE}`;
+        AND status = ${MYFIN.CATEGORY_STATUS.ACTIVE}
+        AND categories.system_key IS NULL`;
   }
 
   static async calculateBudgetBalance(
@@ -554,7 +555,10 @@ class BudgetService {
   }
 
   static async getCategoryDataForNewBudget(userId: bigint) {
-    const categories = await CategoryService.getAllCategoriesForUser(userId);
+    // Market changes are not income or expenses, so budgets don't show them
+    const categories = (await CategoryService.getAllCategoriesForUser(userId)).filter(
+      (category) => !category.system_key
+    );
 
     for await (const category of categories) {
       const monthToUse = DateTimeUtils.getMonthNumberFromTimestamp();

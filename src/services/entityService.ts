@@ -2,6 +2,7 @@ import { prisma } from '../config/prisma.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import DateTimeUtils from '../utils/DateTimeUtils.js';
 import { buildExcludedAccountsSqlFilter } from '../utils/excludedAccountsSqlFilter.js';
+import { notMarketChangeSql } from '../utils/marketChangesSql.js';
 import { yearlyTransactionOwnershipFilter } from '../utils/yearlyTransactionOwnershipFilter.js';
 
 export interface Entity {
@@ -86,6 +87,7 @@ const getAmountForEntityInPeriod = async (
                                   FROM transactions
                                   WHERE date_timestamp between ${fromDate} AND ${toDate}
                                     AND entities_entity_id = ${entityId}
+                                    AND ${notMarketChangeSql()}
                                     ${yearlyTransactionOwnershipFilter(userId)}`;
   }
 
@@ -94,6 +96,7 @@ const getAmountForEntityInPeriod = async (
                             FROM transactions
                             WHERE date_timestamp between ${fromDate} AND ${toDate}
                               AND entities_entity_id = ${entityId}
+                              AND ${notMarketChangeSql()}
                               ${yearlyTransactionOwnershipFilter(userId)}`;
 };
 

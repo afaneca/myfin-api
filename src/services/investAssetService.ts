@@ -58,6 +58,7 @@ export type InvestAssetWithCalculatedAmounts = CalculatedAssetAmounts & {
   price_currency?: string | null;
   price_status?: string | null;
   price_synced_at?: number | null;
+  account_id?: bigint | null;
   return_metrics?: AssetReturnMetrics;
 };
 
@@ -438,6 +439,8 @@ class InvestAssetService {
       price_status: (asset.price_status as string | null | undefined) ?? null,
       price_synced_at:
         asset.price_synced_at == null ? null : Number(asset.price_synced_at as bigint | number),
+      // The investment account that follows this asset's value, if any
+      account_id: (asset as { accounts_account_id?: bigint | null }).accounts_account_id ?? null,
       ...calculateHoldings(assetTransactions, currentValue),
       net_cash_invested: Number((flows.totalNetFlows - flows.totalIncome).toFixed(2)),
       mixed_transaction_count: mixed,

@@ -16,5 +16,8 @@
   "budgetBreakdown": {
     "invalid": "Use nonblank labels and nonnegative amounts with at most two decimal places.",
     "conflict": "The planned amount conflicts with its breakdown. Edit the items or switch to a single amount."
+  },
+  "accountAssetValue": {
+    "marketChangesCategory": "Market changes"
   }
 }

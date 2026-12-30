@@ -307,7 +307,27 @@ const buildOperation = (
 
   if (route.handlerName === 'getAllAccountsForUser') {
     operation.description =
-      'Returns all accounts as an array. Supply page (zero-based) or page_size (default 20) for { results, count }. Set include_inactive=false to return only active accounts. Search by name, optionally including descriptions with search_description=true. Repeat types for account types. Count covers all matches. Active accounts come first, then largest absolute balances within each status.';
+      'Returns all accounts as an array. Supply page (zero-based) or page_size (default 20) for { results, count }. Set include_inactive=false to return only active accounts. Search by name, optionally including descriptions with search_description=true. Repeat types for account types. Count covers all matches. Active accounts come first, then largest absolute balances within each status. Every account has follows_asset_value. Accounts that follow their assets also have linked_assets (asset_id, name, ticker, value, value_month, value_year, is_outdated), assets_value and asset_value_difference (assets value minus balance).';
+  }
+  if (route.handlerName === 'createAccount' || route.handlerName === 'updateAccount') {
+    operation.description =
+      'follows_asset_value and asset_ids are optional. Leaving them out keeps the stored links. Only investment accounts (INVAC) can follow assets, and an asset belongs to one account at most. Changing the type away from INVAC removes the links.';
+  }
+  if (route.handlerName === 'getAccountAssetValue') {
+    operation.description =
+      'For an account that follows its assets: the balance, each linked asset with its latest value, the total and the difference (assets value minus balance), plus the Market changes category if it exists.';
+  }
+  if (route.handlerName === 'updateToAssetValue') {
+    operation.description =
+      'Adds the difference as a transaction in the Market changes category: an income for a gain, an expense for a loss. expected_difference is the difference the user confirmed; the server computes it again and answers 409 if it changed, or 400 when the balance already matches.';
+  }
+  if (route.handlerName === 'getOlderAssetValueUpdates') {
+    operation.description =
+      'Income and expenses of the account that are not in Market changes yet, newest first, optionally filtered by category_id and by text in the description. amount is signed: positive for income, negative for expenses.';
+  }
+  if (route.handlerName === 'moveOlderAssetValueUpdates') {
+    operation.description =
+      'Moves the given income and expenses of the account to the Market changes category, all or none. Balances do not change.';
   }
   if (route.handlerName === 'getYearAllocationSummary') {
     operation.description =

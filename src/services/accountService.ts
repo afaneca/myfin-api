@@ -2,10 +2,9 @@ import { performDatabaseRequest, prisma } from '../config/prisma.js';
 import { MYFIN } from '../consts.js';
 import { Prisma } from '../generated/prisma/client.js';
 import DateTimeUtils from '../utils/DateTimeUtils.js';
+import { notMarketChangeSql } from '../utils/marketChangesSql.js';
 import ConvertUtils from '../utils/convertUtils.js';
 import UserService from './userService.js';
-
-const Account = prisma.accounts;
 
 interface BalanceSnapshot {
   month: number;
@@ -54,6 +53,8 @@ export type UpdateAccountType = {
   color_gradient?: string;
   users_user_id: bigint;
 };
+
+type AccountListRow = { account_id: bigint } & Record<string, unknown>;
 
 class AccountService {
   static async createAccount(account: CreateAccountType, userId: bigint, dbClient = prisma) {
@@ -133,6 +134,11 @@ class AccountService {
         // Tag and goal links point at the rows being deleted, so they go first
         await prismaTx.transaction_has_tags.deleteMany({ where: { transactions: accountTrxFilter } });
         await prismaTx.goal_has_account.deleteMany({ where: { accounts_account_id: accountId } });
+        // The assets stay; they just no longer belong to an account
+        await prismaTx.invest_assets.updateMany({
+          where: { accounts_account_id: accountId },
+          data: { accounts_account_id: null },
+        });
         await prismaTx.transactions.deleteMany({ where: accountTrxFilter });
         await prismaTx.balances_snapshot.deleteMany({ where: { accounts_account_id: accountId } });
         await prismaTx.accounts.delete({ where: { account_id: accountId } });
@@ -151,13 +157,13 @@ class AccountService {
     );
   }
 
-  static async updateAccount(account: UpdateAccountType, userId: bigint) {
+  static async updateAccount(account: UpdateAccountType, userId: bigint, dbClient = prisma) {
     const accountObj = {
       ...account,
       users_user_id: userId,
     };
 
-    return Account.update({
+    return dbClient.accounts.update({
       where: { account_id: accountObj.account_id },
       data: {
         name: accountObj.new_name,
@@ -363,7 +369,8 @@ class AccountService {
                                                       transactions.accounts_account_to_id
                                  WHERE date_timestamp between ${fromDate} AND ${toDate}
                                    AND categories_category_id = ${categoryId}
-                                   AND (accounts.type = 'INVAC' AND transactions.type != 'T') `;
+                                   AND (accounts.type = 'INVAC' AND transactions.type != 'T')
+                                   AND ${notMarketChangeSql()} `;
       return amounts[0] as { account_balance_credit: number; account_balance_debit: number };
     }, dbClient);
   }
@@ -589,7 +596,7 @@ class AccountService {
         ${types?.length ? Prisma.sql`AND type IN (${Prisma.join(types)})` : Prisma.empty}`;
       const [total] = await dbTx.$queryRaw<{ count: bigint }[]>`
         SELECT COUNT(*) AS count FROM accounts ${where}`;
-      const results = await dbTx.$queryRaw`
+      const results = await dbTx.$queryRaw<AccountListRow[]>`
         SELECT account_id, name, type, description, status, color_gradient,
                exclude_from_budgets, current_balance / 100 AS balance, users_user_id
         FROM accounts ${where}
@@ -605,7 +612,7 @@ class AccountService {
     dbClient = undefined
   ) {
     return performDatabaseRequest(async (dbTx) => {
-      return dbTx.$queryRaw`SELECT a.account_id,
+      return dbTx.$queryRaw<AccountListRow[]>`SELECT a.account_id,
                                    a.name,
                                    a.type,
                                    a.description,

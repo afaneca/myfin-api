@@ -3,6 +3,7 @@ import { MYFIN } from '../consts.js';
 import APIError from '../errorHandling/apiError.js';
 import { Prisma, type PrismaClient } from '../generated/prisma/client.js';
 import ConvertUtils from '../utils/convertUtils.js';
+import { isMarketChangeSql, notMarketChangeSql } from '../utils/marketChangesSql.js';
 
 type Kind = 'income' | 'spending' | 'savings' | 'investments';
 type TransactionFilter = {
@@ -40,7 +41,8 @@ function kindQuery(userId: bigint, year: number | null, kind: Kind) {
     LEFT JOIN accounts dst ON dst.account_id=t.accounts_account_to_id AND dst.users_user_id=${userId}
     LEFT JOIN categories c ON c.category_id=t.categories_category_id AND c.users_user_id=${userId}
     LEFT JOIN entities e ON e.entity_id=t.entities_entity_id AND e.users_user_id=${userId}
-    WHERE (t.categories_category_id IS NULL OR c.category_id IS NOT NULL) ${period}`;
+    WHERE (t.categories_category_id IS NULL OR c.category_id IS NOT NULL) ${period}
+      AND ${notMarketChangeSql('t')}`;
   if (kind === 'income' || kind === 'spending') {
     const condition =
       kind === 'income'
@@ -121,7 +123,25 @@ export async function getYearAllocation(db: PrismaClient, userId: bigint, year: 
     savings: savings.data,
     investments: investments.data,
     ...totals(income.cents, spending.cents, savings.cents, investments.cents),
+    market_changes: centsToAmount(await getMarketChangesCents(db, userId, year)),
   };
+}
+
+/**
+ * The year's net Market changes (gains less losses), which every figure above leaves out because
+ * they are not money earned, spent or added. Shown on its own so the user can see what was left out.
+ */
+async function getMarketChangesCents(db: PrismaClient, userId: bigint, year: number) {
+  const [row] = await db.$queryRaw<{ net: bigint | null }[]>`
+    SELECT SUM(IF(t.type='I', t.amount, -t.amount)) AS net
+    FROM transactions t
+    LEFT JOIN accounts src ON src.account_id=t.accounts_account_from_id AND src.users_user_id=${userId}
+    LEFT JOIN accounts dst ON dst.account_id=t.accounts_account_to_id AND dst.users_user_id=${userId}
+    WHERE t.date_timestamp >= ${Date.UTC(year, 0, 1) / 1000}
+      AND t.date_timestamp < ${Date.UTC(year + 1, 0, 1) / 1000}
+      AND ((t.type='I' AND dst.account_id IS NOT NULL) OR (t.type='E' AND src.account_id IS NOT NULL))
+      AND ${isMarketChangeSql('t')}`;
+  return BigInt(row?.net ?? 0);
 }
 
 function totals(income: bigint, spending: bigint, savings: bigint, investments: bigint) {

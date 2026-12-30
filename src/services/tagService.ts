@@ -2,6 +2,7 @@ import { performDatabaseRequest, prisma } from '../config/prisma.js';
 import APIError from '../errorHandling/apiError.js';
 import DateTimeUtils from '../utils/DateTimeUtils.js';
 import { buildExcludedAccountsSqlFilter } from '../utils/excludedAccountsSqlFilter.js';
+import { notMarketChangeSql } from '../utils/marketChangesSql.js';
 import { yearlyTransactionOwnershipFilter } from '../utils/yearlyTransactionOwnershipFilter.js';
 import type { CalculatedEntityAmounts } from './entityService.js';
 import TransactionService from './transactionService.js';
@@ -272,6 +273,7 @@ const getAmountForTagInPeriod = async (
                                                             ON transactions.transaction_id = transaction_has_tags.transactions_transaction_id
                                         WHERE transaction_has_tags.tags_tag_id = ${tagId}
                                           AND date_timestamp between ${fromDate} AND ${toDate}
+                                          AND ${notMarketChangeSql()}
                                           ${yearlyTransactionOwnershipFilter(userId)}) as transactions_tags`;
   }
 
@@ -283,6 +285,7 @@ const getAmountForTagInPeriod = async (
                                                             ON transactions.transaction_id = transaction_has_tags.transactions_transaction_id
                                         WHERE transaction_has_tags.tags_tag_id = ${tagId}
                                           AND date_timestamp between ${fromDate} AND ${toDate}
+                                          AND ${notMarketChangeSql()}
                                           ${yearlyTransactionOwnershipFilter(userId)}) as transactions_tags`;
 };
 

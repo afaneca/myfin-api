@@ -37,6 +37,10 @@ const MYFIN = {
     ACTIVE: 'Ativa',
     INACTIVE: 'Inativa',
   },
+  // Categories MyFin manages itself, found by this key and never by name
+  CATEGORY_SYSTEM_KEYS: {
+    MARKET_CHANGES: 'market_changes',
+  },
   TRX_TYPE_LABEL: {
     DEBIT: 'Débito',
     CREDIT: 'Crédito',
