@@ -218,7 +218,8 @@ export const loadYearAmounts = async (
 
   const [categories, budgets, plannedRows, actualRows, investmentRows] = await Promise.all([
     dbClient.categories.findMany({
-      where: { users_user_id: userId, status: MYFIN.CATEGORY_STATUS.ACTIVE },
+      // Market changes are not income or expenses, so budgets don't show them
+      where: { users_user_id: userId, status: MYFIN.CATEGORY_STATUS.ACTIVE, system_key: null },
       select: {
         category_id: true,
         name: true,

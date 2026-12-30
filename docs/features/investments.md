@@ -4,7 +4,7 @@ How the API tracks investment assets, their monthly values and their returns. Co
 
 ## How it works
 
-- An **asset** (`invest_assets`) has a name, type, optional ticker and broker, its current `units` and a `valuation_mode`: `manual` (the default), `cash` or `price`. Assets aren't linked to MyFin accounts.
+- An **asset** (`invest_assets`) has a name, type, optional ticker and broker, its current `units` and a `valuation_mode`: `manual` (the default), `cash` or `price`. An asset can belong to one investment account that follows its value (`accounts_account_id`, see [account asset value](account-asset-value.md)); that link never changes the asset.
 - A **transaction** (`invest_transactions`) is a BUY (`B`), SELL (`S`), INCOME (`I`) or COST (`C`). `total_price` is in cents and `units` in `Decimal(16, 6)`. `fees_taxes_amount` is a fee paid from elsewhere (external); `fees_taxes_units` are units withheld from the asset (internal).
 - An INCOME or COST has either an amount or units, never both, and the API rejects both. An INCOME with units is reinvested; an INCOME with an amount was paid out elsewhere. A COST with units removes units; a COST with an amount is money paid from elsewhere.
 - **Monthly snapshots** (`invest_asset_evo_snapshot`, one row per asset and month) hold the running totals at the end of the month: units, invested, withdrawn, income, costs, fees, and the month's `current_value` with its `valuation_source`:

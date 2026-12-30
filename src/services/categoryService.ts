@@ -1,9 +1,11 @@
 import { performDatabaseRequest, prisma } from '../config/prisma.js';
 import { MYFIN, normalizeCategoryIconKey } from '../consts.js';
+import APIError, { CategoryErrorCodes } from '../errorHandling/apiError.js';
 import { Prisma } from '../generated/prisma/client.js';
 import DateTimeUtils from '../utils/DateTimeUtils.js';
 import Logger from '../utils/Logger.js';
 import ConvertUtils from '../utils/convertUtils.js';
+import { notMarketChangeSql } from '../utils/marketChangesSql.js';
 import { yearlyTransactionOwnershipFilter } from '../utils/yearlyTransactionOwnershipFilter.js';
 import TransactionService from './transactionService.js';
 
@@ -19,6 +21,7 @@ interface Category {
   type?: string;
   exclude_from_budgets?: number;
   users_user_id?: bigint;
+  system_key?: string | null;
 }
 
 export interface CalculatedCategoryAmounts {
@@ -55,11 +58,23 @@ class CategoryService {
         exclude_from_budgets: category.exclude_from_budgets,
         type: category.type,
         users_user_id: category.users_user_id,
+        system_key: category.system_key ?? null,
       },
     });
   }
 
   static async deleteCategory(userId: bigint, categoryId: number, dbClient = prisma) {
+    const category = await dbClient.categories.findFirst({
+      where: { users_user_id: userId, category_id: categoryId },
+      select: { system_key: true },
+    });
+    // Categories MyFin manages, such as Market changes, can be renamed but never deleted
+    if (category?.system_key) {
+      throw APIError.badRequest(
+        'MyFin uses this category to keep your investment accounts in line with their assets, so it can\'t be deleted.',
+        CategoryErrorCodes.ManagedCategoryCannotBeDeleted
+      );
+    }
     const deleteBudgetHasCategoriesRefs = BudgetHasCategories.deleteMany({
       where: {
         categories_category_id: categoryId,
@@ -82,12 +97,20 @@ class CategoryService {
     category: Prisma.categoriesUpdateInput,
     dbClient = prisma
   ) {
+    const current = await dbClient.categories.findFirst({
+      where: { users_user_id: userId, category_id: categoryId },
+      select: { system_key: true },
+    });
+    // A managed category stays out of budgets, whatever the client sends
+    const data = current?.system_key
+      ? { ...category, exclude_from_budgets: 1, system_key: undefined }
+      : { ...category, system_key: undefined };
     return dbClient.categories.update({
       where: {
         users_user_id: userId,
         category_id: categoryId,
       },
-      data: category,
+      data,
     });
   }
 
@@ -180,6 +203,7 @@ class CategoryService {
           FROM transactions
           WHERE date_timestamp BETWEEN ${fromDate} AND ${toDate}
             AND categories_category_id = ${categoryId}
+            AND ${notMarketChangeSql()}
             ${yearlyTransactionOwnershipFilter(userId)}
         `;
       } else {
@@ -190,6 +214,7 @@ class CategoryService {
         FROM transactions
         WHERE date_timestamp BETWEEN ${fromDate} AND ${toDate}
           AND categories_category_id = ${categoryId}
+          AND ${notMarketChangeSql()}
           ${yearlyTransactionOwnershipFilter(userId)}`;
       }
 
@@ -309,7 +334,8 @@ class CategoryService {
                                       AND (budgets_budget_id = ${budgetId})) b
                                      RIGHT JOIN categories ON categories.category_id = b.categories_category_id
                               WHERE users_user_id = ${userId}
-                                AND status = ${MYFIN.CATEGORY_STATUS.ACTIVE}`;
+                                AND status = ${MYFIN.CATEGORY_STATUS.ACTIVE}
+                                AND categories.system_key IS NULL`;
   }
 
   static async getCountOfUserCategories(userId: bigint, dbClient = prisma) {

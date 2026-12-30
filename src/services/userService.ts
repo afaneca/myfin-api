@@ -283,6 +283,7 @@ const userService = {
         name: true,
         type: true,
         icon_key: true,
+        system_key: true,
       },
       dbClient
     );
@@ -513,6 +514,12 @@ const userService = {
     return performDatabaseRequest(
       async (prismaTx) => {
         const promises = [];
+
+        // Assets can point at accounts, and both are deleted below at the same time
+        await prismaTx.invest_assets.updateMany({
+          where: { users_user_id: userId },
+          data: { accounts_account_id: null },
+        });
 
         // Delete annual planning configuration (margins, routes and moves also cascade from categories)
         await prismaTx.annual_plan_moves.deleteMany({ where: { users_user_id: userId } });

@@ -299,6 +299,8 @@ class BackupManager {
           created_timestamp: account.created_timestamp,
           updated_timestamp: account.updated_timestamp,
           color_gradient: account.color_gradient,
+          follows_asset_value:
+            account.follows_asset_value === true && account.type === MYFIN.ACCOUNT_TYPES.INVESTING,
         },
       });
 
@@ -333,6 +335,9 @@ class BackupManager {
           icon_key: category.icon_key,
           status: category.status,
           exclude_from_budgets: category.exclude_from_budgets,
+          system_key: Object.values(MYFIN.CATEGORY_SYSTEM_KEYS).includes(category.system_key)
+            ? category.system_key
+            : null,
         },
         dbClient
       );
@@ -463,6 +468,17 @@ class BackupManager {
       ...goalPromises,
     ]);
     Logger.addLog('BackupManager > Restore | Core entities successfully imported!');
+
+    // Accounts and assets are created side by side, so assets get their account afterwards
+    for (const asset of data.invest_assets) {
+      const accountId =
+        asset.accounts_account_id == null ? undefined : accountIdMap.get(asset.accounts_account_id);
+      if (accountId === undefined) continue;
+      await dbClient.invest_assets.update({
+        where: { asset_id: assetIdMap.get(asset.asset_id) },
+        data: { accounts_account_id: accountId },
+      });
+    }
 
     // region Rules
     // check if all values are valid

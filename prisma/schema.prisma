@@ -19,11 +19,13 @@ model accounts {
   created_timestamp                                            BigInt?
   updated_timestamp                                            BigInt?
   color_gradient                                               String?             @db.VarChar(45)
+  follows_asset_value                                          Boolean             @default(false)
   users                                                        users               @relation(fields: [users_user_id], references: [user_id], onDelete: NoAction, onUpdate: NoAction, map: "accounts_users_user_id_fk")
   balances_snapshot                                            balances_snapshot[]
   transactions_transactions_accounts_account_to_idToaccounts   transactions[]      @relation("transactions_accounts_account_to_idToaccounts")
   transactions_transactions_accounts_account_from_idToaccounts transactions[]      @relation("transactions_accounts_account_from_idToaccounts")
   goal_has_account                                             goal_has_account[]
+  invest_assets                                                invest_assets[]
 
   @@unique([name, users_user_id], map: "name_UNIQUE")
   @@index([users_user_id], map: "fk_accounts_users1_idx")
@@ -105,6 +107,7 @@ model categories {
   icon_key               String                   @default("category") @db.VarChar(45)
   status                 String                   @default("Ativa") @db.VarChar(45)
   exclude_from_budgets   Int                      @default(0) @db.TinyInt
+  system_key             String?                  @db.VarChar(32)
   budgets_has_categories budgets_has_categories[]
   users                  users                    @relation(fields: [users_user_id], references: [user_id], onDelete: NoAction, onUpdate: NoAction, map: "categories_users_user_id_fk")
   transactions           transactions[]
@@ -115,6 +118,7 @@ model categories {
   annual_moves_in        annual_plan_moves[]       @relation("annual_move_destination")
 
   @@unique([users_user_id, type, name], map: "uq_name_type_user_id")
+  @@unique([users_user_id, system_key], map: "uq_categories_user_system_key")
   @@index([users_user_id], map: "fk_category_users_idx")
 }
 
@@ -169,11 +173,14 @@ model invest_assets {
   price_status              String?                     @db.VarChar(20)
   price_synced_at           BigInt?
   price_linked_at           BigInt?
+  accounts_account_id       BigInt?
+  accounts                  accounts?                   @relation(fields: [accounts_account_id], references: [account_id], onDelete: NoAction, onUpdate: NoAction, map: "invest_assets_accounts_account_id_fk")
   invest_asset_evo_snapshot invest_asset_evo_snapshot[]
   invest_transactions       invest_transactions[]
 
   @@unique([name, type, users_user_id], map: "users_user_id_type_name_unique")
   @@index([users_user_id], map: "fk_invest_assets_users1_idx")
+  @@index([accounts_account_id], map: "fk_invest_assets_accounts_idx")
 }
 
 model invest_transactions {

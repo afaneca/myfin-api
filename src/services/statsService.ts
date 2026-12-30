@@ -511,16 +511,19 @@ const getYearByYearIncomeExpenseDistribution = async (
       prismaTx
     );
 
-    // Categories
-    const categories = await CategoryService.getAllCategoriesForUser(
-      userId,
-      {
-        category_id: true,
-        name: true,
-        type: true,
-      },
-      prismaTx
-    );
+    // Categories. Market changes are not income or expenses, so they are left out here
+    const categories = (
+      await CategoryService.getAllCategoriesForUser(
+        userId,
+        {
+          category_id: true,
+          name: true,
+          type: true,
+          system_key: true,
+        },
+        prismaTx
+      )
+    ).filter((category) => !category.system_key);
 
     const calculatedCategoryAmountPromises = [];
     for (const category of categories) {
