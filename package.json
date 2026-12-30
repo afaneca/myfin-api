@@ -28,7 +28,7 @@
     "test:integration": "sh scripts/test-integration.sh"
   },
   "name": "myfin-api",
-  "version": "5.9.0",
+  "version": "5.10.0",
   "description": "NodeJS API for Myfin",
   "main": "src/server.js",
   "devDependencies": {
@@ -95,7 +95,15 @@
       "effect": "3.22.5"
     },
     "nodemon": {
-      "minimatch": "11.0.12"
+      "minimatch": "11.0.25"
     }
+  },
+  "allowScripts": {
+    "@scarf/scarf": false,
+    "@biomejs/biome@1.9.4": true,
+    "@prisma/engines@7.10.1": true,
+    "bcrypt@6.0.0": true,
+    "esbuild@0.28.1": true,
+    "prisma@7.10.1": true
   }
 }
