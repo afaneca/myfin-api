@@ -33,7 +33,7 @@ const createTransaction = async (req: Request, res: Response, next: NextFunction
   try {
     const sessionData = await CommonsController.checkAuthSessionValidity(req);
     const input = await createTransactionSchema.validateAsync(req.body);
-    await InvestTransactionsService.createTransaction(
+    const transactionId = await InvestTransactionsService.createTransaction(
       sessionData.userId,
       input.asset_id,
       input.date_timestamp,
@@ -44,6 +44,7 @@ const createTransaction = async (req: Request, res: Response, next: NextFunction
       input.fees_units,
       input.type
     );
+    res.locals.createdId = transactionId;
     res.json('Transaction successfully created!');
   } catch (err) {
     Logger.addLog(err);
@@ -67,6 +68,7 @@ const getFilteredTrxByPageSchema = joi
   .object({
     page_size: joi.number().default(MYFIN.DEFAULT_TRANSACTIONS_FETCH_LIMIT).min(1).max(300),
     query: joi.string().empty('').default(''),
+    asset_id: joi.number().integer().positive().optional(),
   })
   .unknown(true);
 
@@ -78,7 +80,8 @@ const getFilteredTrxByPage = async (req: Request, res: Response, next: NextFunct
       sessionData.userId,
       Number.parseInt(req.params.page as string),
       input.page_size,
-      input.query
+      input.query,
+      input.asset_id === undefined ? null : BigInt(input.asset_id)
     );
     res.json(data);
   } catch (err) {

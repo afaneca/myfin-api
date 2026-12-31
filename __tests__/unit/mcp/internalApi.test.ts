@@ -51,9 +51,9 @@ describe('in-process REST calls for MCP tools', () => {
     }
   });
 
-  test('deletes are limited to single transactions', async () => {
+  test('deletes are limited to single transactions and investment transactions', async () => {
     const deletes = [...MCP_WRITE_ROUTES].filter((route) => route.startsWith('DELETE '));
-    expect(deletes).toEqual(['DELETE /trxs/']);
+    expect(deletes).toEqual(['DELETE /trxs/', 'DELETE /invest/trx/:id']);
     for (const route of [
       'DELETE /accounts/',
       'DELETE /cats/',
@@ -61,6 +61,8 @@ describe('in-process REST calls for MCP tools', () => {
       'DELETE /tags/:id',
       'DELETE /budgets/',
       'DELETE /invest/assets/:id',
+      'DELETE /invest/assets/:id/value/:year/:month',
+      'PUT /invest/trx/:id',
       'POST /trxs/import/step2',
       'PUT /trxs/',
       'PUT /users/annual-planning',

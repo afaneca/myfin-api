@@ -38,6 +38,7 @@ const READ_TOOLS = [
   'get_investments',
   'list_goals',
   'suggest_category',
+  'search_investment_transactions',
 ];
 
 const WRITE_TOOLS = [
@@ -54,6 +55,9 @@ const WRITE_TOOLS = [
   'update_asset_value',
   'preview_transaction_import',
   'import_transactions',
+  'create_investment_transaction',
+  'update_investment_transaction',
+  'delete_investment_transaction',
 ];
 
 let server: Server;
@@ -1019,6 +1023,109 @@ describe('MCP write tools', () => {
     await client.close();
   });
 
+  test('investment transactions: search, create, update and delete', async () => {
+    const { client } = await connectWriter('mcp-invest-trx');
+    const assets = (await callTool(client, 'get_investments')).structuredContent.assets;
+    const [first, second] = assets;
+    const unitsOf = async (assetId: number) =>
+      Number(
+        (await prisma.invest_assets.findUniqueOrThrow({ where: { asset_id: BigInt(assetId) } }))
+          .units
+      );
+
+    const listed = await ok(client, 'search_investment_transactions', {
+      asset_id: first.asset_id,
+    });
+    expect(listed.matching_count).toBeGreaterThan(0);
+    for (const trx of listed.transactions) expect(trx.asset.asset_id).toBe(first.asset_id);
+    const unitsBefore = await unitsOf(first.asset_id);
+
+    const created = await ok(client, 'create_investment_transaction', {
+      asset_id: first.asset_id,
+      type: 'buy',
+      date: today(),
+      units: 1.5,
+      total_price: 150.25,
+      fees_amount: 1,
+      note: 'Monthly buy',
+    });
+    const trx = created.transaction;
+    expect(trx).toMatchObject({
+      date: today(),
+      type: 'buy',
+      units: 1.5,
+      total_price: 150.25,
+      fees_amount: 1,
+      note: 'Monthly buy',
+      asset: { asset_id: first.asset_id, name: first.name },
+    });
+    expect(await unitsOf(first.asset_id)).toBeCloseTo(unitsBefore + 1.5, 6);
+    const found = await ok(client, 'search_investment_transactions', { query: 'Monthly buy' });
+    expect(found.transactions.map((t: Json) => t.transaction_id)).toContain(trx.transaction_id);
+
+    const updated = await ok(client, 'update_investment_transaction', {
+      transaction_id: trx.transaction_id,
+      units: 2,
+    });
+    expect(updated.before).toMatchObject({ units: 1.5, total_price: 150.25 });
+    expect(updated.after).toMatchObject({ units: 2, total_price: 150.25, note: 'Monthly buy' });
+    expect(await unitsOf(first.asset_id)).toBeCloseTo(unitsBefore + 2, 6);
+
+    // Moving it to another asset recalculates both
+    const secondBefore = await unitsOf(second.asset_id);
+    const moved = await ok(client, 'update_investment_transaction', {
+      transaction_id: trx.transaction_id,
+      asset_id: second.asset_id,
+    });
+    expect(moved.after.asset.asset_id).toBe(second.asset_id);
+    expect(await unitsOf(first.asset_id)).toBeCloseTo(unitsBefore, 6);
+    expect(await unitsOf(second.asset_id)).toBeCloseTo(secondBefore + 2, 6);
+
+    // Income keeps either units or an amount
+    expect(
+      await refused(client, 'update_investment_transaction', {
+        transaction_id: trx.transaction_id,
+        type: 'income',
+      })
+    ).toContain('not both');
+    const income = await ok(client, 'update_investment_transaction', {
+      transaction_id: trx.transaction_id,
+      type: 'income',
+      units: 0,
+    });
+    expect(income.after).toMatchObject({ type: 'income', units: 0, total_price: 150.25 });
+
+    expect(
+      await refused(client, 'create_investment_transaction', {
+        asset_id: 99999999,
+        type: 'buy',
+        date: today(),
+        units: 1,
+      })
+    ).toContain('was not found');
+    expect(
+      await refused(client, 'update_investment_transaction', { transaction_id: 99999999, units: 1 })
+    ).toContain('was not found');
+
+    const deleted = await ok(client, 'delete_investment_transaction', {
+      transaction_id: trx.transaction_id,
+    });
+    expect(deleted.transaction).toMatchObject({ transaction_id: trx.transaction_id });
+    expect(
+      await prisma.invest_transactions.count({
+        where: { transaction_id: BigInt(trx.transaction_id) },
+      })
+    ).toBe(0);
+    expect(await unitsOf(second.asset_id)).toBeCloseTo(secondBefore, 6);
+    expect(
+      await refused(client, 'delete_investment_transaction', {
+        transaction_id: trx.transaction_id,
+      })
+    ).toContain('was not found');
+
+    await client.close();
+  });
+
   test('Year planner tools change one item and keep the rest', async () => {
     const { user, session, client } = await connectWriter('mcp-planner');
     const year = thisYear();
@@ -1220,6 +1327,36 @@ describe('MCP write tools', () => {
       asset_id: Number(victimAsset.asset_id),
       value: 1,
     });
+    const victimInvestTrx = await prisma.invest_transactions.findFirstOrThrow({
+      where: { invest_assets_asset_id: victimAsset.asset_id },
+    });
+    const investTrxCount = await prisma.invest_transactions.count();
+    const investTrxId = Number(victimInvestTrx.transaction_id);
+    await refused(client, 'create_investment_transaction', {
+      asset_id: Number(victimAsset.asset_id),
+      type: 'buy',
+      date: today(),
+      units: 1,
+    });
+    expect(
+      await refused(client, 'update_investment_transaction', {
+        transaction_id: investTrxId,
+        units: 1,
+      })
+    ).toContain('was not found');
+    expect(
+      await refused(client, 'delete_investment_transaction', { transaction_id: investTrxId })
+    ).toContain('was not found');
+    const searched = await ok(client, 'search_investment_transactions', {
+      asset_id: Number(victimAsset.asset_id),
+    });
+    expect(searched.matching_count).toBe(0);
+    expect(await prisma.invest_transactions.count()).toBe(investTrxCount);
+    expect(
+      await prisma.invest_transactions.findUniqueOrThrow({
+        where: { transaction_id: victimInvestTrx.transaction_id },
+      })
+    ).toEqual(victimInvestTrx);
 
     expect(await prisma.transactions.count()).toBe(trxCount);
     expect(
