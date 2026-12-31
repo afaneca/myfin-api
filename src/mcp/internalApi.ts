@@ -35,12 +35,14 @@ export const MCP_READ_ROUTES = new Set<RouteKey>([
   'GET /stats/stats/monthly-patrimony-projections',
   'GET /invest/assets/summary',
   'GET /invest/assets/stats',
+  'GET /invest/trx/filteredByPage/:page',
   'GET /goals/',
 ]);
 
 /**
  * Routes only write tools may call, and only for grants with full access. Deletes are limited to
- * single transactions: accounts, categories, entities, tags, budgets and assets can't be deleted.
+ * single transactions and investment transactions: accounts, categories, entities, tags, budgets
+ * and assets can't be deleted.
  */
 export const MCP_WRITE_ROUTES = new Set<RouteKey>([
   'POST /trxs/step1',
@@ -51,6 +53,8 @@ export const MCP_WRITE_ROUTES = new Set<RouteKey>([
   'PUT /budgets/:id',
   'PUT /budgets/annual/:year/config',
   'PUT /invest/assets/:id/value',
+  'POST /invest/trx/',
+  'DELETE /invest/trx/:id',
 ]);
 
 /** Never reachable from MCP, even if added to an allowlist by mistake. */

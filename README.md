@@ -140,6 +140,7 @@ checks apply, and amounts are decimals in the user's currency.
 | `get_yearly_totals`               | One year's income and expenses per category, entity and tag                |
 | `get_net_worth`                   | Month-end balances over time and projected balances                        |
 | `get_investments`                 | Assets, values and returns                                                 |
+| `search_investment_transactions`  | Buys, sells, income and costs, optionally of one asset or matching a text  |
 | `list_goals`                      | Savings goals and their progress                                           |
 | `suggest_category`                | Category, entity and accounts the rules would assign to a transaction     |
 
@@ -156,6 +157,9 @@ checks apply, and amounts are decimals in the user's currency.
 | `set_year_plan_route`    | Year planner: adds, changes or removes one surplus route                                     |
 | `move_year_plan_money`   | Year planner: moves money from a category's yearly balance to another category or out of it  |
 | `update_asset_value`     | Records an investment asset's value for a month                                              |
+| `create_investment_transaction` | Adds one buy, sell, income or cost to an asset and recalculates its values             |
+| `update_investment_transaction` | Changes fields of one investment transaction, or moves it to another asset             |
+| `delete_investment_transaction` | Deletes one investment transaction and returns what was deleted                        |
 | `preview_transaction_import` | What importing several rows would create: rules, duplicates, balances. Runs the import and undoes it, so it needs full access |
 | `import_transactions`    | Adds up to 100 transactions to one account at once, all or none, skipping likely duplicates |
 
@@ -170,7 +174,7 @@ the result lists every created transaction by id so it can be deleted.
 Both tools show each account's balance before and after; given the current balance the banking app shows
 (`bank_balance`), they also say whether MyFin's balance after the import matches it and by how much it differs, so the
 app can point out transactions that may be missing. Write tools can't delete accounts,
-categories, entities, tags, budgets or assets, restore backups, or touch users, logins, backups or setup. The Year planner tools need the Year planner turned on and
+categories, entities, tags, budgets or assets (only single transactions and investment transactions), restore backups, or touch users, logins, backups or setup. The Year planner tools need the Year planner turned on and
 keep every other margin, route and move as saved. Each write call is logged (`MCP write: tool=... user=...
 connection=... record=...`, without amounts or descriptions) and updates the connection's last used time.
 

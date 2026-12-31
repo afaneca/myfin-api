@@ -16,7 +16,8 @@ const getFilteredTrxByPage = async (
   userId: bigint,
   page: number,
   pageSize: number,
-  searchQuery: string
+  searchQuery: string,
+  assetId: bigint | null = null
 ) => {
   const query = `%${searchQuery}%`;
   const offsetValue = page * pageSize;
@@ -35,6 +36,7 @@ const getFilteredTrxByPage = async (
                                      FROM invest_transactions
                                             INNER JOIN invest_assets ON invest_assets.asset_id = invest_assets_asset_id
                                      WHERE users_user_id = ${userId}
+                                       AND (${assetId} IS NULL OR invest_assets.asset_id = ${assetId})
                                        AND (note LIKE
                                             ${query} OR
                                             invest_assets.type LIKE ${query}
@@ -62,6 +64,7 @@ const getFilteredTrxByPage = async (
                                      FROM invest_transactions
                                             INNER JOIN invest_assets ON invest_assets.asset_id = invest_assets_asset_id
                                      WHERE users_user_id = ${userId}
+                                       AND (${assetId} IS NULL OR invest_assets.asset_id = ${assetId})
                                        AND (note LIKE
                                             ${query} OR
                                             invest_assets.type LIKE ${query}
@@ -84,6 +87,7 @@ const getFilteredTrxByPage = async (
                                      FROM invest_transactions
                                             INNER JOIN invest_assets ON invest_assets.asset_id = invest_assets_asset_id
                                      WHERE users_user_id = ${userId}
+                                       AND (${assetId} IS NULL OR invest_assets.asset_id = ${assetId})
                                      GROUP BY transaction_id) trx`;
 
   const [mainQueryResult, countQueryResult, totalCountQueryResult] = await prisma.$transaction([
@@ -107,6 +111,15 @@ WHERE  transaction_id = ${trxId} AND users_user_id = ${userId}`;
     if (!result || !Array.isArray(result) || result.length < 1) return null;
     return result[0];
   }, dbClient);
+
+/** One transaction of the user, with the same fields and decimal amounts as the list routes. */
+const getTransactionDetailsForUser = async (userId: bigint, trxId: bigint, dbClient = prisma) => {
+  const rows: Array<Record<string, unknown>> =
+    await dbClient.$queryRaw`SELECT transaction_id, date_timestamp, invest_transactions.type as 'trx_type', invest_assets.type as 'asset_type', note, (total_price/100) as 'total_price', invest_transactions.units, invest_assets_asset_id, name, ticker, broker, invest_assets.asset_id, (fees_taxes_amount / 100) as 'fees_taxes_amount', fees_taxes_units
+  FROM invest_transactions INNER JOIN invest_assets ON invest_assets.asset_id = invest_assets_asset_id
+  WHERE users_user_id = ${userId} AND transaction_id = ${trxId};`;
+  return rows[0] ?? null;
+};
 
 export function validateInvestmentAmounts(
   type: invest_transactions_type,
@@ -181,6 +194,40 @@ const updateTransaction = async (
   }
 };
 
+export type InvestTransactionPatch = {
+  asset_id?: bigint;
+  date_timestamp?: bigint;
+  note?: string;
+  total_price?: number;
+  units?: number;
+  fees_amount?: number;
+  fees_units?: number;
+  type?: invest_transactions_type;
+};
+
+/**
+ * Changes some fields of a transaction and keeps the rest, then recalculates the affected assets
+ * like a full update does. Returns the transaction before and after.
+ */
+const patchTransaction = async (userId: bigint, trxId: bigint, patch: InvestTransactionPatch) => {
+  const before = await getTransactionDetailsForUser(userId, trxId);
+  if (!before) throw APIError.notFound('Investment transaction could not be found.');
+  await updateTransaction(
+    userId,
+    trxId,
+    patch.asset_id ?? BigInt(before.asset_id as bigint),
+    patch.date_timestamp ?? BigInt(before.date_timestamp as bigint),
+    patch.note ?? String(before.note ?? ''),
+    patch.total_price ?? Number(before.total_price ?? 0),
+    patch.units ?? Number(before.units ?? 0),
+    patch.fees_amount ?? Number(before.fees_taxes_amount ?? 0),
+    patch.fees_units ?? Number(before.fees_taxes_units ?? 0),
+    patch.type ?? (before.trx_type as invest_transactions_type)
+  );
+  const after = await getTransactionDetailsForUser(userId, trxId);
+  return { before, after };
+};
+
 const recalculateAssetSnapshotsFrom = async (assetId: bigint, fromTimestamp: bigint) => {
   const latestSnapshot = await InvestAssetService.recalculateSnapshotForAssetsIncrementally(
     assetId,
@@ -213,7 +260,7 @@ const createTransaction = async (
   type: invest_transactions_type,
   dbClient = undefined
 ) => {
-  await createTransactionInDb(
+  const transactionId = await createTransactionInDb(
     userId,
     assetId,
     dateTimestamp,
@@ -229,6 +276,7 @@ const createTransaction = async (
   if (dbClient === undefined) {
     await MarketValuationService.afterTransactionChange(assetId, dateTimestamp);
   }
+  return transactionId;
 };
 
 const createTransactionInDb = async (
@@ -250,7 +298,7 @@ const createTransactionInDb = async (
 
     validateInvestmentAmounts(type, units, totalPrice);
 
-    await prismaTx.invest_transactions.create({
+    const created = await prismaTx.invest_transactions.create({
       data: {
         date_timestamp: dateTimestamp,
         units,
@@ -283,6 +331,7 @@ const createTransactionInDb = async (
         units: latestSnapshot.units,
       },
     });
+    return created.transaction_id;
   }, dbClient);
 
 const deleteTransaction = async (userId: bigint, trxId: bigint, dbClient = undefined) => {
@@ -374,7 +423,9 @@ const getAllTransactionsForUserBetweenDates = async (
 export default {
   getAllTransactionsForUser,
   getFilteredTrxByPage,
+  getTransactionDetailsForUser,
   updateTransaction,
+  patchTransaction,
   createTransaction,
   deleteTransaction,
   deleteAllTransactionsForUser,

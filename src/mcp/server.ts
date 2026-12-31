@@ -14,6 +14,7 @@ import Logger from '../utils/Logger.js';
 import { getMcpConfig, protectedResourceMetadataUrl } from './config.js';
 import { InternalApiError, createInternalApi } from './internalApi.js';
 import { UNTRUSTED_TEXT_NOTE } from './tools/format.js';
+import { investTransactionTools } from './tools/investTransactions.js';
 import { readTools } from './tools/readTools.js';
 import { transactionImportTools } from './tools/transactionImport.js';
 import { type McpToolDefinition, type ToolContext, ToolInputError } from './tools/types.js';
@@ -29,6 +30,7 @@ export const allTools: McpToolDefinition[] = [
   ...readTools,
   ...writeTools,
   ...transactionImportTools,
+  ...investTransactionTools,
 ];
 export const writeToolNames = new Set(
   allTools.filter((tool) => tool.access === 'write').map((tool) => tool.name)
